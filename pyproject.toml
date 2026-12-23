@@ -13,7 +13,8 @@ authors = [{ name = "chen-aigc" }]
 keywords = ["agent", "workflow", "llm", "taskflow", "resume", "checkpoint"]
 
 [project.urls]
-Homepage = "https://github.com/chen-aigc/manju-pipeline"
+Homepage = "https://github.com/chen-aigc/agent-taskflow"
+Repository = "https://github.com/chen-aigc/agent-taskflow"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
