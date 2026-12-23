@@ -16,6 +16,9 @@ keywords = ["agent", "workflow", "llm", "taskflow", "resume", "checkpoint"]
 Homepage = "https://github.com/chen-aigc/agent-taskflow"
 Repository = "https://github.com/chen-aigc/agent-taskflow"
 
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
 [tool.setuptools]
 package-dir = { "" = "src" }
 
