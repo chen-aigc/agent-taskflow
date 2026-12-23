@@ -1,0 +1,159 @@
+# taskflow —— 通用 Agent 运行时（单机版）
+
+> 把「多步任务 + 崩溃恢复 + 重试 + 降级 + 人工确认 + 成本记账 + 轨迹」抽成 **零依赖的公共设施**。
+> 约 400 行纯 Python（标准库），一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
+
+> 📦 独立包名：`agent-taskflow`，导入名：`taskflow`。
+> 源自 [manju-pipeline](https://github.com/chen-aigc/manju-pipeline) 的 `core/taskflow`（漫剧管线与狼人杀多 Agent 实验台共用）。
+
+---
+
+## 它解决什么
+
+多步 Agent 任务真正的痛点不是「模型不够聪明」，而是这四件事：
+
+| 痛点 | 本包的做法 |
+|---|---|
+| 跑到一半崩了 → 前面几十次调用白花钱 | 每步落盘；`new Runner(...).run()` 从 `state.json` 接着跑 |
+| 某步偶发失败 → 整个任务失败 | 按 `retries` 重试；仍失败走 `fallback`；没有降级才 `failed` |
+| 出问题查不到 → 只有最终结果 | `state.json` + `events.jsonl` + `trace.jsonl`：每步输入/输出/耗时/成本 |
+| 人工要介入 → 只能靠人盯着 | 步骤返回 `WAITING` → 任务暂停落盘 → `approve()` 后继续 |
+| 重复跑又扣一遍费 | 输入指纹做幂等 key，已完成步骤自动跳过；`Cache` 缓存贵的调用 |
+
+## 特性
+
+- **纯标准库**：`cache.py / state.py / trace.py / runner.py`，约 400 行，无第三方依赖
+- **状态机极小**：`pending → running → done / waiting / failed`，没有玄学
+- **崩溃安全**：`state.json` 原子写（临时文件 + fsync + 原子替换），坏文件当作没有状态不抛异常
+- **幂等**：同输入重跑已完成步骤直接跳过；输入变了自动重跑
+- **重试 / 降级**：`Step(name, fn, retries=3, fallback=...)`
+- **人工确认**：步骤返回 `WAITING`；`approve(note)` 后从该步继续
+- **成本内建**：`StepResult(tokens=..., cost_si=...)`；任务级 `total_tokens() / total_cost_si()`；金额用整数（1 元 = 100 万微元），避免浮点误差
+- **缓存**：`Cache` 按输入指纹缓存结果（兼容旧格式 `{"h": 指纹, "r": 结果}`）
+- **轨迹**：`Trace` 写 JSONL；`RunStore.events()` 读事件流
+
+## 安装
+
+```bash
+pip install -e .
+```
+
+（仅 Python ≥ 3.9 标准库；开发/测试需 `pytest`。）
+
+## 快速开始
+
+```python
+from taskflow import Runner, Step, StepResult, WAITING
+
+def plan(payload):
+    return StepResult(data={"shots": 4})
+
+def draft(payload):
+    plan_data = (payload.get("prior") or {}).get("plan") or {}
+    if not plan_data:
+        raise RuntimeError("没有计划不能写")           # 会被重试
+    return StepResult(data={"text": "草稿"}, tokens=1200, source="llm")
+
+def review(payload):
+    if not payload.get("approved"):
+        return WAITING                           # 暂停等人工
+    return StepResult(data={"ok": True}, source="manual")
+
+steps = [
+    Step("plan", plan),
+    Step("draft", draft, retries=3),             # 失败重试 3 次
+    Step("review", review),                      # 人工确认
+]
+r = Runner(steps, workdir="runs/task-1", cache_dir="runs/task-1/cache")
+r.run()                # → waiting
+r.approve("内容可以")   # 人工确认
+r.run()                # → done
+```
+
+完整可跑示例：`python examples/demo.py`（重试 → 暂停 → 人工确认 → 新 Runner 从磁盘恢复 → 再跑零调用）。
+
+## 行为保证（都有测试钉死，10 个用例）
+
+| 场景 | 行为 |
+|---|---|
+| 同输入重跑 | 已完成步骤跳过（幂等），不重复扣费 |
+| 输入变了 | 自动重跑（不复用过期结果） |
+| 步骤抛异常 | 按 `retries` 重试；仍失败走 `fallback`；没有 → `failed` |
+| 返回 `WAITING` | 状态落盘并退出；`approve()` 后从该步继续 |
+| 进程被杀 | 下次 `new Runner(...).run()` 从 `state.json` 恢复 |
+| `state.json` 损坏 | 当作没有状态，不抛异常 |
+| 崩溃在写一半 | 原子写，旧文件/新文件二者其一 |
+
+```bash
+python -m pytest tests -q      # 10 passed
+```
+
+## 状态机
+
+```
+pending ──run()──> running ──全部步骤完成──> done
+                     │  ├─步骤失败且无降级──> failed ──run()──> 重试该步
+                     │  └─步骤返回 WAITING──> waiting ──approve()──> running
+                     └─done 之后再 run()：从 0 重扫，已完成的靠指纹跳过
+```
+
+## 核心概念
+
+| 概念 | 作用 | 一句话 |
+|---|---|---|
+| `Step` | 一个可重跑的步骤 | 普通函数：输入字典 → `StepResult` + 成本 |
+| `Runner` | 顺序执行 + 容错 + 持久化 | 负责重试/降级/跳过/暂停 |
+| `RunStore` | `state.json`（原子写）+ `events.jsonl` | 崩溃后能接着跑的关键 |
+| `Cache` / `Trace` | 动作缓存 + 轨迹 | 贵的调用只花一次；每步都有记录 |
+
+`Runner(steps, workdir, task_id="task", cache_dir=None, trace_path=None)`；`r.run()`；`r.approve(note="")`；`r.result_of(name)`；`r.cost_summary()`。
+
+## 为什么不直接用 Temporal / LangGraph
+
+| 维度 | Temporal | LangGraph | 本包 |
+|---|---|---|---|
+| 定位 | 分布式工作流 | LLM 图编排 | **单机 + 文件持久化** |
+| 部署 | 需要服务端/集群 | 库 | 零部署（一个目录） |
+| 崩溃恢复 | ✅ 强 | ✅（checkpoint） | ✅ 够用（state.json） |
+| 跨机调度 | ✅ | ❌ | ❌（明确不做） |
+| 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
+| 人工介入 | signal | interrupt | ✅ WAITING + approve |
+| 学习/维护成本 | 高 | 中 | 低（400 行） |
+
+**判断标准**：单机、一个人维护、成本敏感 → 本包够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已隔离在 `Runner` 后面。
+
+## 边界（明确不做）
+
+- 不支持并行 / DAG —— 顺序执行覆盖当前所有场景；要 DAG 再演进；
+- 不支持跨机器调度 —— 需要时换框架，不硬造；
+- 不做单步超时 —— 交给 LLM client / 外部任务自己处理；
+- `state.json` 不是数据库 —— 单写者、单任务目录；多人并发要换存储。
+
+## 已被谁用过
+
+- **漫剧生产管线**（manju）：九段产线——步骤注册、状态持久化、幂等跳过、重试/降级/人工确认；同种子重放模型调用 28 → 0、结果逐字节一致。
+- **狼人杀多 Agent 实验台**：`game/runtime.py` 是兼容层；`--cache-dir` 同一局重放零调用、结果一致。
+
+## 目录
+
+```
+taskflow/
+├─ src/taskflow/
+│  ├─ __init__.py     导出 Cache / Runner / RunStore / Step / StepResult / TaskState / Trace / WAITING
+│  ├─ runner.py       Step / StepResult / Runner / WAITING
+│  ├─ state.py        TaskState / RunStore / 原子写 / 状态常量
+│  ├─ cache.py        指纹 / Cache
+│  └─ trace.py        Trace（JSONL）
+├─ tests/test_runtime.py   10 个用例
+├─ examples/demo.py        4 步演示（重试/人工/续跑/幂等）
+├─ docs/design.md          设计说明（一页讲清）
+├─ pyproject.toml
+├─ LICENSE (MIT)
+└─ README.md
+```
+
+## 备注
+
+- 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
+- 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
+- 许可：MIT。

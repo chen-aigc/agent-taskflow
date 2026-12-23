@@ -1,0 +1,56 @@
+# -*- coding: utf-8 -*-
+"""轨迹日志（trace）：每发生一件事写一行 JSONL，供回放/归因/统计。
+
+为什么要单独一层：
+    出问题时人最想知道的是「这一步为什么失败」，而不是「最终答案对不对」。
+    结构化轨迹（谁、哪步、耗时、tokens、是否命中缓存、是否重试、错误信息）
+    就是 agent 系统里的「黑匣子」——没有它，多步任务只能靠人肉猜。
+"""
+import json
+import time
+from pathlib import Path
+
+
+class Trace:
+    """JSONL 轨迹；同时提供内存汇总，方便直接打印。"""
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else None
+        self.rows = []
+        self._fh = None
+
+    def log(self, event: str, **fields):
+        row = {"ts": round(time.time(), 3), "event": event, **fields}
+        self.rows.append(row)
+        if self.path is not None:
+            if self._fh is None:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._fh = self.path.open("a", encoding="utf-8")
+            self._fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            self._fh.flush()
+        return row
+
+    def close(self):
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def summary(self):
+        """粗粒度汇总：步数 / 重试 / 降级 / 缓存命中 / 等待人工。"""
+        out = {"events": len(self.rows), "steps": 0, "retries": 0,
+               "fallbacks": 0, "cache_hits": 0, "waits": 0, "failures": 0}
+        for r in self.rows:
+            ev = r.get("event")
+            if ev == "step_ok":
+                out["steps"] += 1
+            elif ev == "retry":
+                out["retries"] += 1
+            elif ev == "fallback":
+                out["fallbacks"] += 1
+            elif ev == "cache_hit":
+                out["cache_hits"] += 1
+            elif ev == "wait":
+                out["waits"] += 1
+            elif ev == "step_fail":
+                out["failures"] += 1
+        return out

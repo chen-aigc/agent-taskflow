@@ -1,0 +1,142 @@
+# -*- coding: utf-8 -*-
+"""通用 Agent 运行时：一页讲清为什么这么设计、怎么用、边界在哪。
+
+> 代码在 `src/taskflow/`，一个演示脚本 60 秒能跑完：
+> `python examples/demo.py`
+
+---
+
+## 一、要解决的问题
+
+多步 agent 任务的真实痛点不是「模型不够聪明」，而是这四件事：
+
+```
+① 跑到一半崩了   → 前面几十次调用白花钱，只能从头再来
+② 某步偶发失败   → 整个任务失败，而不是重试一次就好
+③ 出问题查不到   → 只有最终结果，没有「哪一步、花了多少、为什么失败」
+④ 人工要介入     → 没有「暂停等人确认」的状态，只能靠人盯着
+```
+
+这个包就是把这四件事做成**可复用的公共设施**，而不是每个业务重写一遍。
+
+## 二、状态机（刻意保持极小）
+
+```
+pending ──run()──> running ──全部步骤完成──> done
+                     │  ├─步骤失败且无降级──> failed ──run()──> 重试该步
+                     │  └─步骤返回 WAITING──> waiting ──approve()──> running
+                     └─done 之后再 run()：从 0 重扫，已完成的靠指纹跳过
+```
+
+## 三、核心概念（四个）
+
+| 概念 | 作用 | 一句话 |
+|---|---|---|
+| `Step` | 一个可重跑的步骤 | 普通函数：输入字典 → 结果 + 成本 |
+| `Runner` | 顺序执行 + 容错 + 持久化 | 负责重试/降级/跳过/暂停 |
+| `RunStore` | `state.json`（原子写）+ `events.jsonl` | 崩溃后能接着跑的关键 |
+| `Cache` / `Trace` | 动作缓存 + 轨迹 | 贵的调用只花一次；每步都有记录 |
+
+## 四、最小用法
+
+```python
+from manju.core.taskflow import Runner, Step, StepResult, WAITING
+
+def draft(payload):
+    if not payload.get("prior", {}).get("plan"):
+        raise RuntimeError("没有计划不能写")     # 会被重试
+    return StepResult(data={"text": "草稿"}, tokens=1200, source="llm")
+
+def review(payload):
+    if not payload.get("approved"):
+        return WAITING                            # 暂停等人工
+    return StepResult(data={"ok": True}, source="manual")
+
+steps = [
+    Step("plan", lambda p: StepResult(data={"shots": 4})),
+    Step("draft", draft, retries=3),              # 失败重试 3 次
+    Step("review", review),                       # 人工确认
+]
+
+r = Runner(steps, workdir="runs/task-1", cache_dir="runs/task-1/cache")
+r.run()                    # → waiting
+r.approve("内容可以")       # 人工确认
+r.run()                    # → done
+```
+
+**关键行为（都有测试）**：
+
+```
+同输入重跑          已完成的步骤直接跳过（幂等），不重复扣费
+输入变了            自动重跑（不会复用过期结果）
+步骤抛异常          按 retries 重试；仍失败则走 fallback；没有 fallback → failed
+返回 WAITING        状态落盘并退出；approve() 后从该步继续
+进程被杀            下次 new Runner(...).run() 从 state.json 恢复
+```
+
+## 五、演示脚本的输出（真实跑出来的）
+
+```
+① 第一次跑：draft 故意失败两次（演示重试），然后卡在人工确认
+   [run1] 状态=waiting  cursor=2 成本=1200 tokens     draft 实际调用次数: 3
+② 人工确认后继续（模拟进程重启：新建 Runner 从磁盘恢复状态）
+   [run2] 状态=done     cursor=4                     plan 调用次数仍为 1
+③ 再跑一遍完整流程：所有步骤已完成 → 零业务调用
+   本次新增调用: {'draft': 0, 'plan': 0}
+```
+
+## 六、和现成框架的区别（为什么不用 Temporal / LangGraph）
+
+| 维度 | Temporal | LangGraph | 本模块 |
+|---|---|---|---|
+| 定位 | 分布式工作流 | LLM 图编排 | **单机 + 文件持久化** |
+| 部署 | 需要服务端/集群 | 库 | 零部署（一个目录） |
+| 崩溃恢复 | ✅ 强 | ✅（checkpoint） | ✅ 够用（state.json） |
+| 跨机调度 | ✅ | ❌ | ❌（明确不做） |
+| 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
+| 人工介入 | signal | interrupt | ✅ WAITING + approve |
+| 学习/维护成本 | 高 | 中 | 低（400 行） |
+
+**判断标准**：单机、一个人维护、成本敏感 → 这个够用；
+团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
+
+## 七、边界（明确不做）
+
+```
+· 不支持并行 / DAG —— 顺序执行覆盖当前所有场景；要 DAG 再演进
+· 不支持跨机器调度 —— 需要时换框架，不硬造
+· 不做单步超时 —— 交给 LLM client / 外部任务自己处理
+· state.json 不是数据库 —— 单写者、单任务目录；多人并发要换存储
+```
+
+## 八、已接过的业务（示例）
+
+### 狼人杀（已接）
+
+```
+game/runtime.py 是兼容层：ActionCache / Trajectory → 底层用 Cache / Trace
+game/engine.py 的 _ask：命中缓存直接返回、空返回重试一次
+cli.py --cache-dir：同一局重放 → 零调用、结果一致（实测 28 次调用 → 0）
+```
+
+### 漫剧管线（下一步）
+
+```
+把 orchestrator 的「出图 / 出视频 / 配音 / 配乐 / 剪辑」各段包成 Step：
+  · 每段返回 StepResult(tokens=..., cost_si=...) —— 成本账本自动汇总
+  · 已有的断点续跑逻辑可以换成 Runner 的幂等跳过（减少一套状态码）
+  · 「人工审核通过再继续」→ 一个 WAITING 步骤，不用前端轮询自己判断
+风险：管线的状态文件格式已固定，迁移要写兼容层（先双写再切换）
+```
+
+## 九、文件清单
+
+```
+src/taskflow/__init__.py   导出
+src/taskflow/runner.py     Step / Runner / StepResult / WAITING
+src/taskflow/state.py      TaskState / RunStore（原子写）
+src/taskflow/cache.py      Cache（含旧格式兼容）
+src/taskflow/trace.py      Trace（JSONL 轨迹）
+tests/test_runtime.py                11 个用例：幂等/重试/降级/确认/续跑/输入变更
+tools/ops/运行时演示.py              4 步任务的完整演示
+```

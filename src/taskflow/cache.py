@@ -1,0 +1,94 @@
+# -*- coding: utf-8 -*-
+"""动作缓存：把「贵的一次调用」的结果按 key 落盘，重跑时直接复用。
+
+为什么需要：
+    多步 agent 任务里，崩在最后一步意味着前面几步的模型调用全白花。
+    把每步结果按「输入指纹」存下来，重启后同输入直接命中缓存：
+    零成本、零延迟、结果完全一致（确定性重放）。
+
+为什么用 JSONL 追加写而不是数据库：
+    单机、单写者、数据量小（一次任务几十到几百条）。追加写崩溃时最多丢最后半行，
+    读取时跳过坏行即可；换数据库反而增加了部署和备份负担。
+"""
+import hashlib
+import json
+import time
+from pathlib import Path
+
+
+def fingerprint(value) -> str:
+    """把任意输入压成稳定的短指纹（key 用）。
+
+    用「排序后的 JSON 再 sha1」而不是 Python hash()：后者每次进程启动都不同，
+    跨进程重放就永远命中不了。
+    """
+    if isinstance(value, (dict, list)):
+        raw = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    else:
+        raw = str(value)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+
+class Cache:
+    """JSONL 动作缓存（键值均为字符串/可 JSON 化对象）。"""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.data = {}
+        self.hits = 0
+        self.misses = 0
+        self._fh = None
+        self._load()
+
+    def _load(self):
+        if not self.path.exists():
+            return
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except Exception:  # noqa: BLE001  崩溃时的半行，跳过
+                continue
+            # 兼容旧格式（{"h": 指纹, "r": 结果}）：早期狼人杀缓存就是这么存的，
+            # 不兼容的话升级后旧缓存全失效，重放会白花钱。
+            if "k" in row:
+                self.data[row["k"]] = row
+            elif "h" in row:
+                self.data[row["h"]] = {"k": row["h"], "v": row.get("r", ""),
+                                       "t": row.get("t", 0), "ts": row.get("ts", 0)}
+
+    def get(self, key):
+        """命中返回缓存值（可能是任何 JSON 值），未命中返回 None。"""
+        row = self.data.get(key)
+        if row is None:
+            self.misses += 1
+            return None
+        self.hits += 1
+        return row.get("v")
+
+    def has(self, key) -> bool:
+        return key in self.data
+
+    def put(self, key, value, tokens: int = 0):
+        if key in self.data:
+            return
+        row = {"k": key, "v": value, "t": int(tokens or 0), "ts": int(time.time())}
+        self.data[key] = row
+        if self._fh is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._fh = self.path.open("a", encoding="utf-8")
+        self._fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        self._fh.flush()
+
+    def close(self):
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def stats(self):
+        total = self.hits + self.misses
+        return {"entries": len(self.data), "hits": self.hits,
+                "misses": self.misses,
+                "hit_rate": round(self.hits / total, 3) if total else 0.0}
