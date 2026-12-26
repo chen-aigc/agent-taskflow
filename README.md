@@ -20,6 +20,13 @@
 | 人工要介入 → 只能靠人盯着 | 步骤返回 `WAITING` → 任务暂停落盘 → `approve()` 后继续 |
 | 重复跑又扣一遍费 | 输入指纹做幂等 key，已完成步骤自动跳过；`Cache` 缓存贵的调用 |
 
+## 系统架构
+
+![agent-taskflow 系统架构](docs/architecture.png)
+
+> 5 层：调用方 → 对外 API → Runner 主循环 → 四个模块 → 落盘；底部是 5 态状态机与行为保证。
+> 可编辑源：`docs/architecture.html`（改完用浏览器打开截图即可，PNG 为 2× 高清）。
+
 ## 特性
 
 - **纯标准库**：`cache.py / state.py / trace.py / runner.py`，约 400 行，无第三方依赖

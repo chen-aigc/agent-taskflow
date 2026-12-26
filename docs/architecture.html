@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>agent-taskflow · 系统架构</title>
+<style>
+  :root{
+    --mono:Consolas,"Cascadia Mono","Courier New",monospace;
+    --sans:"Microsoft YaHei","Segoe UI",system-ui,sans-serif;
+    --body:#3a4652; --muted:#5b6770; --dim:#6b7682;
+    --ac-run:#c27a16; --ac-api:#6b4fd8; --ac-call:#2f6fd6; --ac-mod:#1a7fa8; --ac-data:#1f8a4c; --ac-fsm:#5c7a2a;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;background:#ffffff;}
+  body{width:2000px;height:1600px;position:relative;overflow:hidden;font-family:var(--sans);color:var(--body);-webkit-font-smoothing:antialiased;}
+  h1{margin:0;position:absolute;left:64px;top:40px;font-size:40px;line-height:1.1;font-weight:700;color:#0f172a;letter-spacing:1px;}
+  .sub{position:absolute;left:66px;top:100px;font-size:15px;color:#5b6770;letter-spacing:.2px;}
+  .meta{position:absolute;right:64px;top:54px;text-align:right;font-size:12.5px;line-height:1.8;color:#6b7682;}
+  .meta b{color:#2b3642;font-weight:600;}
+
+  .layer{position:absolute;background:var(--tint,#fff);border:1px solid var(--tint-b,#e0e6ec);border-left:3px solid var(--layer-ac,var(--ac-run));border-radius:12px;}
+  .lt{position:absolute;left:24px;top:13px;font-size:17px;font-weight:700;color:#111827;letter-spacing:.3px;line-height:1.4;}
+  .lt .no{color:var(--layer-ac,var(--ac-run));font-weight:700;margin-right:6px;}
+  .ln{position:absolute;right:24px;top:18px;font-size:11.5px;color:#5b6770;}
+
+  .card{position:absolute;background:#ffffff;border:1px solid rgba(17,24,39,.10);border-left:3px solid var(--ac);border-radius:8px;padding:10px 14px 9px 14px;color:var(--body);font-size:12.5px;line-height:1.68;}
+  .card h3{margin:0 0 4px;font-size:13.5px;line-height:1.45;font-weight:700;color:#111827;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .card h3 small{font-size:10.5px;font-weight:400;color:#6b7682;font-family:var(--mono);margin-left:2px;}
+  .card .l{display:block;}
+  .card .k{font-family:var(--mono);font-size:11.5px;color:#1e293b;}
+  .card.sm{font-size:12px;line-height:1.62;padding:8px 12px;}
+  .card.sm h3{font-size:13px;margin-bottom:4px;}
+  .card.mono h3{font-family:var(--mono);font-size:12px;font-weight:600;}
+  .card .dimtxt{color:#6b7682;}
+  .note{position:absolute;font-size:11.5px;color:#5b6770;letter-spacing:.2px;}
+  .ft{position:absolute;left:64px;top:1576px;font-size:11.5px;color:#6b7682;letter-spacing:.2px;}
+
+  svg.wires{position:absolute;left:0;top:0;width:2000px;height:1600px;pointer-events:none;}
+  svg.wires text{font-family:var(--sans);fill:#4b5661;letter-spacing:.2px;}
+  svg.wires text.mono{font-family:var(--mono);font-size:11px;fill:#3a4652;}
+  svg.wires text.strong{fill:#111827;font-weight:600;}
+</style>
+</head>
+<body>
+
+<h1>agent-taskflow · 系统架构</h1>
+<div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 400 行 · 一个目录就是数据库 · 重试 / 降级 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
+<div class="meta">
+  <div><b>github.com/chen-aigc/agent-taskflow</b> · Python ≥ 3.9 · MIT</div>
+  <div><b>0 第三方依赖</b> · 4 个模块 · 10 个测试（pytest）· 状态机 5 态</div>
+</div>
+
+<!-- ① 调用方 -->
+<div class="layer" style="left:64px;top:130px;width:1872px;height:190px;--tint:#f2f6ff;--tint-b:#d3e0f7;--layer-ac:var(--ac-call);">
+  <div class="lt"><span class="no">①</span>调用方 · 业务接入（Python 代码）</div>
+  <div class="ln">纯库 API · 无 CLI / 无守护进程 / 无第三方依赖</div>
+  <div class="card sm" style="left:24px;top:54px;width:660px;height:122px;--ac:var(--ac-call);">
+    <h3>业务代码（调用方）</h3>
+    <div class="l"><span class="k">from taskflow import Runner, Step, StepResult, WAITING</span></div>
+    <div class="l">· 把多步任务写成顺序的 <span class="k">steps = [Step(name, fn, retries, fallback), ...]</span></div>
+    <div class="l">· <span class="k">fn(payload)</span> 返回 <span class="k">StepResult(data, tokens=…, cost_si=…)</span> 或 <span class="k">WAITING</span>（暂停等人工）</div>
+    <div class="l">· <span class="k">Runner(steps, workdir, cache_dir=?, trace_path=?, context=?).run()</span></div>
+  </div>
+  <div class="card sm" style="left:704px;top:54px;width:560px;height:122px;--ac:var(--ac-call);">
+    <h3>示例 / 已接入</h3>
+    <div class="l">· <span class="k">examples/demo.py</span>：plan → draft（故意失败两次 → 重试）→ review（WAITING）→ publish</div>
+    <div class="l">· 演示：重试 → 暂停 → 人工确认 → 新 Runner 从磁盘恢复 → 再跑零调用</div>
+    <div class="l">· 已接入：<b>agent-werewolf</b>（动作缓存 / 轨迹 / 成本）；源自 manju-pipeline 的 core/taskflow</div>
+  </div>
+  <div class="card sm" style="left:1284px;top:54px;width:564px;height:122px;--ac:var(--ac-call);">
+    <h3>为什么用它</h3>
+    <div class="l">· 不引入 Temporal / LangGraph / Redis / 数据库：一个目录就是数据库</div>
+    <div class="l">· 贵的步骤（LLM / 生图 / 视频）包成 Step：成本自动汇总（整数微元，无浮点误差）</div>
+    <div class="l">· 单机 · 顺序执行 · 崩溃安全 · 幂等跳过已完成步骤</div>
+  </div>
+</div>
+
+<!-- ② API -->
+<div class="layer" style="left:64px;top:350px;width:1872px;height:190px;--tint:#f6f3ff;--tint-b:#ddd3f5;--layer-ac:var(--ac-api);">
+  <div class="lt"><span class="no">②</span>对外 API — src/taskflow/__init__.py（26 行）</div>
+  <div class="ln">四个核心概念：Runner / Step / StepResult / WAITING</div>
+  <div class="card sm" style="left:24px;top:54px;width:560px;height:122px;--ac:var(--ac-api);">
+    <h3>Runner <small>调度与容错</small></h3>
+    <div class="l"><span class="k">Runner(steps, workdir, cache_dir=None, trace_path=None, context=None)</span></div>
+    <div class="l">· <span class="k">run()</span> → 执行到完成 / 失败 / 等待人工；返回 TaskState</div>
+    <div class="l">· <span class="k">approve(note)</span> → 清 waiting + 写入批准标记；下次 run() 从该步继续</div>
+    <div class="l">· <span class="k">result_of(name)</span> · <span class="k">cost_summary()</span>（tokens / cost_si / steps / status）</div>
+  </div>
+  <div class="card sm" style="left:604px;top:54px;width:520px;height:122px;--ac:var(--ac-api);">
+    <h3>Step <small>一个步骤</small></h3>
+    <div class="l"><span class="k">Step(name, fn, retries=1, fallback=None, description="")</span></div>
+    <div class="l">· 一个步骤 = 一个函数 <span class="k">fn(payload)</span> → StepResult / WAITING / 任意 data</div>
+    <div class="l">· 异常按 <span class="k">retries</span> 重试；仍失败走 <span class="k">fallback(payload)</span>；都没有 → 任务 failed</div>
+    <div class="l">· fallback 也抛异常 → failed；WAITING 不消耗重试</div>
+  </div>
+  <div class="card sm" style="left:1144px;top:54px;width:360px;height:122px;--ac:var(--ac-api);">
+    <h3>StepResult <small>产出 + 成本</small></h3>
+    <div class="l"><span class="k">StepResult(data, tokens=0, cost_si=0, ok=True, source="")</span></div>
+    <div class="l">· source 标来源（llm / manual / …）；attempts 自动记录</div>
+    <div class="l">· 金额用整数：<b>1 元 = 100 万微元</b>，避免浮点误差</div>
+  </div>
+  <div class="card sm" style="left:1524px;top:54px;width:324px;height:122px;--ac:var(--ac-api);">
+    <h3>WAITING <small>人工确认哨兵</small></h3>
+    <div class="l">· 步骤返回 WAITING → 任务暂停，状态落盘（waiting_step / waiting_input）</div>
+    <div class="l">· 等 <span class="k">approve(note)</span> 后再 <span class="k">run()</span> 从该步继续</div>
+    <div class="l">· 不是异常，是显式的暂停信号</div>
+  </div>
+</div>
+
+<!-- ③ 主循环 -->
+<div class="layer" style="left:64px;top:570px;width:1872px;height:310px;--tint:#fff4e6;--tint-b:#f3d9b5;--layer-ac:var(--ac-run);">
+  <div class="lt"><span class="no">③</span>Runner 主循环 — runner.py（195 行）</div>
+  <div class="ln">顺序执行 · 输入指纹幂等 · 重试 / 降级 · WAITING / approve · 每步落盘</div>
+  <div class="card sm" style="left:24px;top:90px;width:360px;height:146px;--ac:var(--ac-run);">
+    <h3>1 · 取输入 + 指纹</h3>
+    <div class="l"><span class="k">_step_input()</span>：context + 前面步骤结果 + 人工确认标记</div>
+    <div class="l"><span class="k">key = fingerprint({step, context, prior})</span></div>
+    <div class="l">只取「当前步骤之前」的结果，后续步骤不会影响 key</div>
+  </div>
+  <div class="card sm" style="left:404px;top:90px;width:300px;height:146px;--ac:var(--ac-run);">
+    <h3>2 · 幂等判断</h3>
+    <div class="l">已完成（ok）且 key 相同 → <span class="k">skip_done</span>：直接复用结果、cursor+1</div>
+    <div class="l">输入变了 → 重跑</div>
+    <div class="l">同一输入不重复扣费</div>
+  </div>
+  <div class="card sm" style="left:724px;top:90px;width:380px;height:146px;--ac:var(--ac-run);">
+    <h3>3 · 执行 <span class="k">_execute()</span></h3>
+    <div class="l"><span class="k">fn(payload)</span>；异常按 <span class="k">retries</span> 重试（trace 记 retry）</div>
+    <div class="l">仍失败 → <span class="k">fallback(payload)</span>（trace 记 fallback）</div>
+    <div class="l">都没有 → failed（error 落盘）</div>
+    <div class="l">返回 WAITING → 原样上抛，不重试</div>
+  </div>
+  <div class="card sm" style="left:1124px;top:90px;width:380px;height:146px;--ac:var(--ac-run);">
+    <h3>4 · 结果分支</h3>
+    <div class="l"><span class="k">StepResult</span> → 写 StepState（key / ok / data / attempts / tokens / cost_si / source）→ cursor+1 → 存盘 + 事件 + 轨迹</div>
+    <div class="l"><span class="k">WAITING</span> → 状态落盘、退出循环，等 approve()</div>
+    <div class="l">失败 → failed；每步后 cursor 前进都落盘</div>
+  </div>
+  <div class="card sm" style="left:1524px;top:90px;width:300px;height:146px;--ac:var(--ac-run);">
+    <h3>5 · 结束 / 重跑</h3>
+    <div class="l">cursor 到头 → <span class="k">done</span>（汇总 tokens / cost_si）</div>
+    <div class="l">DONE 后再 run()：cursor 归零，已完成按 key 跳过，新增步骤照跑</div>
+    <div class="l">WAITING 时再 run()：只记 still_waiting，直接返回</div>
+  </div>
+</div>
+
+<!-- ④ 模块 -->
+<div class="layer" style="left:64px;top:910px;width:1096px;height:410px;--tint:#eef8fc;--tint-b:#c9e5f2;--layer-ac:var(--ac-mod);">
+  <div class="lt"><span class="no">④</span>四个模块 · 全部纯标准库</div>
+  <div class="ln">src/taskflow/ — 5 个文件 470 行（含注释）</div>
+  <div class="card sm" style="left:24px;top:62px;width:520px;height:150px;--ac:var(--ac-mod);">
+    <h3>runner.py <small>195 行 · 核心</small></h3>
+    <div class="l">· Step / StepResult / Runner：顺序执行、幂等 key、重试 / 降级、WAITING / approve</div>
+    <div class="l">· <span class="k">run() / approve(note) / result_of(name) / cost_summary()</span></div>
+    <div class="l">· 成本汇总：<span class="k">total_tokens() / total_cost_si()</span>（整数微元）</div>
+    <div class="l">· 每次状态变化：store.save() + store.event() + trace.log()</div>
+  </div>
+  <div class="card sm" style="left:564px;top:62px;width:508px;height:150px;--ac:var(--ac-mod);">
+    <h3>state.py <small>120 行 · 状态与落盘</small></h3>
+    <div class="l">· StepState / TaskState / RunStore（workdir 目录）</div>
+    <div class="l">· <span class="k">_atomic_write_text</span>：临时文件 + fsync + 原子替换</div>
+    <div class="l">· state.json / events.jsonl 的读写；<span class="k">load()</span> 坏文件当没有状态、不抛异常</div>
+    <div class="l">· <span class="k">RunStore.events()</span> 读事件流</div>
+  </div>
+  <div class="card sm" style="left:24px;top:224px;width:520px;height:150px;--ac:var(--ac-mod);">
+    <h3>cache.py <small>80 行 · 幂等缓存</small></h3>
+    <div class="l">· <span class="k">fingerprint(value)</span>：输入指纹（稳定、与顺序无关）</div>
+    <div class="l">· Cache：按输入指纹缓存贵调用；<span class="k">get / has / put / stats / close</span></div>
+    <div class="l">· 兼容旧格式 <span class="k">{"h": 指纹, "r": 结果}</span>；<span class="k">cache_dir=None</span> 时不启用</div>
+    <div class="l">· 每个任务自己的 cache 目录</div>
+  </div>
+  <div class="card sm" style="left:564px;top:224px;width:508px;height:150px;--ac:var(--ac-mod);">
+    <h3>trace.py <small>49 行 · 轨迹</small></h3>
+    <div class="l">· Trace：JSONL 轨迹；<span class="k">log(event, **fields)</span> / <span class="k">summary()</span></div>
+    <div class="l">· 记录：skip_done / retry / fallback / wait / approve / step_ok / done</div>
+    <div class="l">· 与 events.jsonl 的区别：events 是给业务/审计的事件流，trace 是调试细节</div>
+  </div>
+</div>
+
+<!-- ⑤ 落盘 -->
+<div class="layer" style="left:1216px;top:910px;width:720px;height:410px;--tint:#f0faf3;--tint-b:#c8ead3;--layer-ac:var(--ac-data);">
+  <div class="lt"><span class="no">⑤</span>落盘 · 一个目录就是数据库</div>
+  <div class="ln">workdir=…（每个任务一个目录）</div>
+  <div class="card sm mono" style="left:24px;top:62px;width:672px;height:72px;--ac:var(--ac-data);">
+    <h3>state.json <small>原子写 · 单写者</small></h3>
+    <div class="l"><span class="dimtxt" style="font-family:var(--sans);">task_id / status / cursor / waiting_step / waiting_input / steps{key, ok, data, attempts, tokens, cost_si, source, ts}</span></div>
+  </div>
+  <div class="card sm mono" style="left:24px;top:144px;width:672px;height:62px;--ac:var(--ac-data);">
+    <h3>events.jsonl <small>事件流</small></h3>
+    <div class="l"><span class="dimtxt" style="font-family:var(--sans);">run_start / step_ok / wait / approve / failed / done</span></div>
+  </div>
+  <div class="card sm mono" style="left:24px;top:216px;width:672px;height:62px;--ac:var(--ac-data);">
+    <h3>trace.jsonl <small>调试轨迹</small></h3>
+    <div class="l"><span class="dimtxt" style="font-family:var(--sans);">skip_done / retry / fallback / still_waiting / step_ok / done</span></div>
+  </div>
+  <div class="card sm mono" style="left:24px;top:288px;width:672px;height:74px;--ac:var(--ac-data);">
+    <h3>cache/ <small>输入指纹 → 结果（可选）</small></h3>
+    <div class="l"><span class="dimtxt" style="font-family:var(--sans);">贵调用缓存（结果 + tokens）；runs/demo/ 是 examples/demo.py 的真实产物</span></div>
+  </div>
+  <div class="note" style="left:24px;top:376px;">边界：单机顺序执行（不是 DAG 引擎）· 不做跨机器调度 / 单步超时 / 并发写</div>
+</div>
+
+<!-- ⑥ 状态机 -->
+<div class="layer" style="left:64px;top:1350px;width:1872px;height:200px;--tint:#f5f9ec;--tint-b:#dbe8c6;--layer-ac:var(--ac-fsm);">
+  <div class="lt"><span class="no">⑥</span>状态机（TaskState.status）与行为保证</div>
+  <div class="ln">状态只有 5 个：pending / running / waiting / done / failed</div>
+  <div class="card sm" style="left:24px;top:54px;width:1000px;height:120px;--ac:var(--ac-fsm);font-family:var(--mono);font-size:11.5px;line-height:1.75;">
+    <h3 style="font-family:var(--sans);">状态流转</h3>
+    <div class="l">pending ──run()──▶ running ──全部步骤完成──▶ done</div>
+    <div class="l">running ──返回 WAITING──▶ waiting ──approve(note) + run()──▶ running</div>
+    <div class="l">running ──重试耗尽且无 fallback──▶ failed（error 落盘）</div>
+    <div class="l">done ──再次 run()──▶ running（cursor 归零；已完成按输入指纹跳过，新增步骤照跑）</div>
+  </div>
+  <div class="card sm" style="left:1044px;top:54px;width:804px;height:120px;--ac:var(--ac-fsm);font-size:12px;">
+    <h3>行为保证（tests/test_runtime.py，10 个用例）</h3>
+    <div class="l">· 同输入重跑：已完成步骤跳过（幂等），不重复扣费；输入变了：自动重跑</div>
+    <div class="l">· 步骤抛异常：按 retries 重试 → fallback → failed；返回 WAITING：落盘并退出，approve() 后继续</div>
+    <div class="l">· 进程被杀：新 Runner 从 state.json 恢复；state.json 损坏：当没有状态，不抛异常</div>
+    <div class="l">· 崩溃在写一半：原子写保证旧文件 / 新文件二者其一</div>
+  </div>
+</div>
+
+<div class="ft">依据 2026-12-26 代码：src/taskflow/{runner,state,cache,trace}.py · tests/test_runtime.py · examples/demo.py · docs/design.md　|　github.com/chen-aigc/agent-taskflow　|　10 个测试全过</div>
+
+<!-- ============================ 连线 ============================ -->
+<svg class="wires" viewBox="0 0 2000 1600" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#7a8791"/>
+    </marker>
+  </defs>
+  <g fill="none" stroke="#7a8791" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#ah)">
+    <!-- ① → ② -->
+    <path d="M1000 320 L1000 348"/>
+    <!-- ② → ③ -->
+    <path d="M1000 540 L1000 568"/>
+    <!-- ③ 主循环箭头 -->
+    <path d="M448 725 L466 725"/>
+    <path d="M768 725 L786 725"/>
+    <path d="M1168 725 L1186 725"/>
+    <path d="M1568 725 L1586 725"/>
+    <!-- 循环回边：D 底部 → A 底部 -->
+    <path d="M1378 806 L1378 840 L268 840 L268 808"/>
+    <!-- ③ → ④ / ⑤ -->
+    <path d="M600 880 L600 908"/>
+    <path d="M1550 880 L1550 908"/>
+  </g>
+  <g font-size="11" fill="#5b6770">
+    <text x="612" y="900">由 ④ 的模块实现</text>
+    <text x="1562" y="900">写入 ⑤</text>
+    <text x="760" y="834">StepResult：cursor+1 → 下一步（while 循环）</text>
+  </g>
+  <g font-size="11.5" fill="#4b5661">
+    <text x="1012" y="340">调用 API</text>
+    <text x="1012" y="560">Runner.run()</text>
+  </g>
+</svg>
+
+</body>
+</html>
