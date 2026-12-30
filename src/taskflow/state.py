@@ -163,28 +163,34 @@ class RunStore:
         self.lock_path = self.root / ".lock"
 
     # ---- 单写者锁：同一 workdir 同时只允许一个 Runner 在跑 ----
-    def acquire_lock(self):
+    def acquire_lock(self, timeout=0.0):
         """获取 workdir 独占锁；被占用时抛 RuntimeError（不再静默丢行）。
 
         用 OS 文件锁（Windows msvcrt / POSIX flock）：进程崩溃时由操作系统自动释放，
         不会留下“死锁文件”导致任务永远无法恢复。
+        timeout=0 立即失败；>0 则最多等待 timeout 秒（每 50ms 重试一次）。
         """
         if self._lock_fh is not None:
             return
         self.root.mkdir(parents=True, exist_ok=True)
+        deadline = time.time() + max(0.0, float(timeout or 0.0))
         fh = self.lock_path.open("a+b")
-        try:
-            if os.name == "nt":
-                import msvcrt
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            fh.close()
-            raise RuntimeError("任务目录正在被另一个 Runner 占用：%s" % self.root)
-        self._lock_fh = fh
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._lock_fh = fh
+                return
+            except OSError:
+                if time.time() >= deadline:
+                    fh.close()
+                    raise RuntimeError("任务目录正在被另一个 Runner 占用：%s" % self.root)
+                time.sleep(0.05)
 
     def release_lock(self):
         fh = self._lock_fh

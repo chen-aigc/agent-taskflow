@@ -98,7 +98,7 @@ class Runner:
     """顺序执行一组 Step，负责持久化与容错。"""
 
     def __init__(self, steps, workdir, task_id="task", cache_dir=None, trace_path=None,
-                 context=None, fsync=True):
+                 context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0):
         self.steps = list(steps)
         seen = set()
         for s in self.steps:
@@ -121,7 +121,9 @@ class Runner:
             seen.add(name)
         self.store = RunStore(workdir, fsync=fsync)
         self.task_id = task_id
-        self.cache = Cache(cache_dir) if cache_dir else None
+        self.cache = (Cache(cache_dir, max_entries=cache_max_entries)
+                      if cache_dir else None)
+        self.lock_timeout = max(0.0, float(lock_timeout or 0.0))
         self.trace = Trace(trace_path)
         self.context = dict(context or {})
         try:
@@ -133,7 +135,7 @@ class Runner:
     # ---------------- 主流程 ----------------
     def run(self):
         """获取 workdir 独占锁（并发直接 RuntimeError），跑完/暂停/失败后释放。"""
-        self.store.acquire_lock()
+        self.store.acquire_lock(self.lock_timeout)
         try:
             return self._run_locked()
         finally:

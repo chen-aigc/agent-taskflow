@@ -734,3 +734,129 @@ def test_trim_events_keeps_latest(tmp_path):
     assert [r["i"] for r in rows] == [7, 8, 9]
     assert s.trim_events(0)["kept"] == 0 and s.events() == []
     assert RunStore(tmp_path / "empty").trim_events()["kept"] == 0
+
+
+# --------------------------------------------------------------------------
+# 2026-12-30 继续抬：cache 上限/淘汰/compact + 锁等待超时
+# --------------------------------------------------------------------------
+def test_cache_max_entries_evicts_and_compacts(tmp_path):
+    p = tmp_path / "cache.jsonl"
+    c = Cache(p, max_entries=2)
+    c.put("a", 1, tokens=3)
+    c.put("b", 2)
+    c.put("c", 3)
+    assert not c.has("a") and c.has("b") and c.has("c")
+    assert c.get("a") is None
+    assert c.evictions == 1
+    c.close()
+
+    c2 = Cache(p, max_entries=2)          # 墓碑生效：淘汰的 a 不会复活
+    assert not c2.has("a") and c2.get("b") == 2 and c2.get("c") == 3
+    lines_before = len([l for l in p.read_text(encoding="utf-8").splitlines() if l.strip()])
+    info = c2.compact()
+    assert info["entries"] == 2
+    lines_after = len([l for l in p.read_text(encoding="utf-8").splitlines() if l.strip()])
+    assert lines_before == 4 and lines_after == 2   # a、墓碑、b、c -> 只剩 b、c
+
+    c3 = Cache(p, max_entries=2)
+    assert not c3.has("a") and c3.has("b") and c3.has("c")
+    with pytest.raises(ValueError):
+        Cache(tmp_path / "bad.jsonl", max_entries=0)
+    c2.close()
+    c3.close()
+
+
+def test_cache_auto_compacts_when_tombstones_many(tmp_path):
+    p = tmp_path / "auto.jsonl"
+    c = Cache(p, max_entries=10)
+    for i in range(100):
+        c.put("k%03d" % i, {"i": i})
+    c.close()
+    lines = len([l for l in p.read_text(encoding="utf-8").splitlines() if l.strip()])
+    assert c.evictions == 90 and len(c.data) == 10
+    assert lines < 100, "墓碑超过阈值后应自动 compact，文件不再只增不减"
+    c2 = Cache(p, max_entries=10)
+    assert len(c2.data) == 10
+    for i in range(90, 100):
+        assert c2.get("k%03d" % i) == {"i": i}
+    c2.close()
+
+
+def test_runner_cache_max_entries_param(tmp_path):
+    calls = []
+
+    def mk(tag):
+        def fn(payload):
+            calls.append(tag)
+            return StepResult(data=tag, tokens=1)
+        return fn
+
+    cache = str(tmp_path / "c.jsonl")
+    r1 = Runner([Step("a", mk("a"), cache=True), Step("b", mk("b"), cache=True)],
+                tmp_path / "w1", cache_dir=cache, cache_max_entries=2)
+    st = r1.run()
+    assert st.status == STATUS_DONE and r1.cache.max_entries == 2
+    assert len(r1.cache.data) == 2
+
+    calls.clear()
+    Runner([Step("a", mk("a"), cache=True)], tmp_path / "w2", cache_dir=cache).run()
+    assert calls == [], "w2 只跑 a，应命中缓存"
+
+
+def test_lock_timeout_fails_after_waiting(tmp_path):
+    import threading
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow(payload):
+        started.set()
+        release.wait(3)
+        return StepResult(data=1)
+
+    d = tmp_path / "d"
+    r1 = Runner([Step("slow", slow, retries=0)], d)
+    t = threading.Thread(target=r1.run)
+    t.start()
+    try:
+        assert started.wait(2)
+        r2 = Runner([Step("slow", slow, retries=0)], d, lock_timeout=0.15)
+        t0 = time.perf_counter()
+        with pytest.raises(RuntimeError):
+            r2.run()
+        waited = time.perf_counter() - t0
+        assert waited >= 0.1, "lock_timeout 应等待接近 0.15s 才失败，而不是立即失败"
+    finally:
+        release.set()
+        t.join(5)
+    assert r1.state.status == STATUS_DONE
+
+
+def test_lock_timeout_waits_until_released(tmp_path):
+    import threading
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow(payload):
+        started.set()
+        release.wait(3)
+        return StepResult(data=1)
+
+    d = tmp_path / "wait"
+    r1 = Runner([Step("slow", slow, retries=0)], d)
+    t = threading.Thread(target=r1.run)
+    t.start()
+    try:
+        assert started.wait(2)
+        threading.Timer(0.2, release.set).start()
+        r2 = Runner([Step("slow", slow, retries=0)], d, lock_timeout=2.0)
+        t0 = time.perf_counter()
+        st = r2.run()          # 等 r1 释放锁后再跑（r2 在 r1 完成前构造，state 为空→会重新执行步骤）
+        waited = time.perf_counter() - t0
+        assert st.status == STATUS_DONE and waited >= 0.15
+    finally:
+        release.set()
+        t.join(5)

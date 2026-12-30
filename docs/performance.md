@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.3.0（`key_scheme=2`：`state.json` 只放任务级字段 + `steps.jsonl` 追加式 journal + 增量指纹链 + 可选缓存 + DONE 自动 compact + 句柄复用 + 单次序列化 + `fsync` 可选 + 流式读取/压缩 + `Step(needs)` + workdir 单写者锁）
+> 优化：v0.3.1（`key_scheme=2`：`state.json` 只放任务级字段 + `steps.jsonl` 追加式 journal + 增量指纹链 + 可选缓存（含上限/淘汰）+ DONE 自动 compact + 句柄复用 + 单次序列化 + `fsync` 可选 + 流式读取/压缩 + `Step(needs)` + workdir 单写者锁/等待超时）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -73,13 +73,13 @@
 | 长链路 | **≈线性**：默认每步一次 journal fsync（1600 步约 5s）；`fsync=False` 约 0.3s | 换 Linux SSD 一般更快；要极致用快速档（接受掉电丢尾部） |
 | 每步 payload | 默认仍拿**前面所有结果**的 `prior`（引用，不深拷贝）；`Step(needs=[...])` 可只取指定前序结果（needs=[] 不取），payload 与 key 都只依赖声明的依赖 | 对大 prior 的步骤显式写 `needs=[...]`；注意 context 变化仍会重跑所有步骤 |
 | 大结果 | 数据仍在 journal 内联；50MB 单结果/幂等复跑约 0.42~0.44s/0.29~0.31s（JSON 主导），内存峰值约 2.5×；DONE 无重复行跳过 compact 重写 | 约定大产物只存路径/URL，不把二进制/大 JSON 放 `StepResult.data` |
-| 并发写同一 workdir | **已强制单写者**：Runner.run() 持 OS 文件锁，第二个并发 Runner 立即 `RuntimeError`（跨进程实测 A 被拒、B 正常完成 20 步、无丢行）；完成/WAITING/失败/崩溃自动释放；不等待不排队 | 要并发拆 workdir 或换存储/调度 |
+| 并发写同一 workdir | **已强制单写者**：Runner.run() 持 OS 文件锁；默认第二个立即 `RuntimeError`，`lock_timeout>0` 可等（跨进程实测 A 被拒、B 正常完成 20 步、无丢行）；完成/WAITING/失败/崩溃自动释放；不排队 | 要并发拆 workdir 或换存储/调度；可用 `lock_timeout` 容忍短暂占用 |
 | 崩溃语义 | at-least-once：正在执行的一步可能重跑一次；`fsync=False` 掉电可能丢尾部（重跑补齐，不写坏） | 步骤副作用做幂等；要掉电零重复用 `fsync=True`（默认） |
 | events.jsonl | 每条事件写入后 flush（无 fsync）；句柄复用后写入很快；50k 条前测读 0.13s | 长期高频重跑可定期归档 events |
 | 内存峰值 | `load()/events()/Cache._load()/compact()` 已流式逐行；内存上限 = 全部步骤结果之和（`prior` 引用全部前序数据）+ 当前步数据；50MB 单结果约 2.5× | 大产物存路径；超大任务拆多个 Runner/子任务 |
 | 溢出风险 | 计数用 Python 整数（无上限）；data_fp 为 80-bit 截断哈希；超深嵌套 JSON 的 `RecursionError` 已捕获 → 步骤 failed / context 初始化 ValueError | 不需要额外防溢出；注意 Python 默认递归深度与内存上限 |
 | events/cache 增长 | 只追加不淘汰（steps.jsonl 已由 DONE compact 压住）；单步结果无大小上限 | 长期高频重跑归档 events；大结果不要放 data；需要时可加轮转/上限 |
-| 缓存 | 仅 `Step(cache=True)` + `cache_dir`；按键命中不含代码版本；fallback/manual 不缓存 | 改步骤实现时清缓存/换 cache_dir |
+| 缓存 | 仅 `Step(cache=True)` + `cache_dir`；按键命中不含代码版本；fallback/manual 不缓存；`cache_max_entries=N` 启用 FIFO 淘汰（墓碑 + 自动/手动 compact），默认无上限 | 改步骤实现时清缓存/换 cache_dir；长期运行设上限 |
 | 旧任务（scheme=1） | 仍用旧格式（O(N²) 慢），兼容优先 | 如需变快可新建任务目录重跑，或后续写离线迁移脚本 |
 | journal 重复行 | DONE 自动 compact；运行中途手动 `RunStore.compact()`；events.jsonl 仍随每次运行追加（很小） | 长期高频重跑可定期归档 events |
 
