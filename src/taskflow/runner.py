@@ -32,6 +32,14 @@ from .trace import Trace
 WAITING = object()
 
 
+def _check_utf8_text(value, label):
+    """拒绝含未配对 Unicode 代理项的字符串：JSON 允许 \\ud800 这类转义，但 UTF-8 落盘/协议会失败。"""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("%s 必须是合法 Unicode 字符串（不能含未配对代理项）" % label) from exc
+
+
 def _data_fp_and_text(data):
     """一次序列化同时得到 (data_fp, json_text)。
 
@@ -119,6 +127,7 @@ class Runner:
             name = getattr(s, "name", None)
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("Step.name 必须是非空字符串：%r" % (name,))
+            _check_utf8_text(name, "Step.name")
             if name in seen:
                 # 状态按步骤名存；重名会互相覆盖 prior 和结果，必须在入口拒绝
                 raise ValueError("步骤名称重复：%s" % name)
@@ -130,12 +139,16 @@ class Runner:
                 if len(set(needs)) != len(needs):
                     raise ValueError("Step.needs 不能有重复项：%r" % (needs,))
                 for n in needs:
+                    _check_utf8_text(n, "Step.needs")
                     if n not in seen:
                         raise ValueError("Step %s 的 needs 只能引用它前面的步骤：%s" % (name, n))
             seen.add(name)
         self._index = {s.name: i for i, s in enumerate(self.steps)}
         self.store = RunStore(workdir, fsync=fsync)
         self.task_id = task_id
+        if not isinstance(self.task_id, str):
+            raise ValueError("task_id 必须是字符串：%r" % (self.task_id,))
+        _check_utf8_text(self.task_id, "task_id")
         self.cache = (Cache(cache_dir, max_entries=cache_max_entries)
                       if cache_dir else None)
         self.lock_timeout = max(0.0, float(lock_timeout or 0.0))
@@ -162,9 +175,9 @@ class Runner:
         self.trace = Trace(trace_path)
         self.context = dict(context or {})
         try:
-            json.dumps(self.context, ensure_ascii=False)
+            json.dumps(self.context, ensure_ascii=False).encode("utf-8")
         except (TypeError, ValueError, RecursionError) as exc:
-            raise ValueError("context 必须可 JSON 序列化：%s" % exc) from exc
+            raise ValueError("context 必须可 JSON 序列化且可 UTF-8 编码：%s" % exc) from exc
         self.state = self.store.load() or TaskState(task_id=task_id)
 
     # ---------------- 主流程 ----------------

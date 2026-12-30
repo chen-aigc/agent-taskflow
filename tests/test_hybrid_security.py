@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from taskflow import GoScheduler, Runner, RunStore, Step
+from taskflow import Cache, GoScheduler, Runner, RunStore, Step, StepResult
 from taskflow.hybrid import normalize_job
 from taskflow.state import STATUS_DONE, STATUS_FAILED
 
@@ -287,3 +287,93 @@ def test_security_malformed_go_results_fail_closed(tmp_path):
     st4 = Runner([Step("s", None, needs=[], retries=0, job={"kind": "sleep", "ms": 1})],
                  tmp_path / "w4", scheduler=fake3, max_workers=2, fsync=False).run()
     assert st4.status == STATUS_FAILED and "意外退出" in (st4.error or "")
+
+
+# --------------------------------------------------------------------------
+# 8) 坏编码行的健壮性：非法 UTF-8 只跳过该行，不得让整份 journal/events/cache 失效
+# --------------------------------------------------------------------------
+def test_security_invalid_utf8_journal_line_is_skipped_without_state_loss(tmp_path):
+    wd = tmp_path / "w"
+    calls = []
+
+    def mk(tag):
+        def fn(payload):
+            calls.append(tag)
+            return StepResult(data={"tag": tag})
+        return fn
+
+    steps = [Step("a", mk("a"), needs=[]), Step("b", mk("b"), needs=["a"])]
+    st = Runner(steps, wd, fsync=False).run()
+    assert st.status == STATUS_DONE
+    with open(wd / "steps.jsonl", "ab") as fh:
+        fh.write(b"\xff\xfe not utf8\n")
+
+    store = RunStore(wd)
+    loaded = store.load()
+    store.close()
+    assert loaded is not None and loaded.status == STATUS_DONE, "一条坏 UTF-8 行不应让整份 journal 被当无状态"
+    assert set(loaded.steps) == {"a", "b"}
+
+    calls.clear()
+    st2 = Runner(steps, wd, fsync=False).run()
+    assert st2.status == STATUS_DONE and calls == [], "非法行应被跳过，而不是让已完成步骤全部重跑"
+    store = RunStore(wd)
+    loaded2 = store.load()
+    store.close()
+    assert loaded2 is not None and loaded2.status == STATUS_DONE and len(loaded2.steps) == 2
+
+
+def test_security_invalid_utf8_events_and_cache_are_skipped(tmp_path):
+    wd = tmp_path / "e"
+    Runner([Step("a", lambda p: StepResult(data=1), needs=[])], wd, fsync=False).run()
+    with open(wd / "events.jsonl", "ab") as fh:
+        fh.write(b"\xff\xfe bad event\n")
+    store = RunStore(wd)
+    evs = store.events()
+    assert any(e.get("event") == "done" for e in evs) and all(isinstance(e, dict) for e in evs)
+    info = store.trim_events(keep_last=2)
+    assert info["kept"] == 2 and info["removed"] >= 1
+    store.close()
+    store2 = RunStore(wd)
+    evs2 = store2.events()
+    store2.close()
+    assert len(evs2) == 2 and all(isinstance(e, dict) for e in evs2)
+
+    cache_path = tmp_path / "cache.jsonl"
+    c = Cache(cache_path)
+    c.put("k1", {"v": 1})
+    c.close()
+    with open(cache_path, "ab") as fh:
+        fh.write(b"\xff\xfe bad cache\n")
+    c2 = Cache(cache_path)
+    assert c2.get("k1") == {"v": 1}, "坏 UTF-8 行应跳过，好行仍可读"
+    c2.close()
+    st = Runner([Step("a", lambda p: StepResult(data={"v": 2}), needs=[], cache=True)],
+                tmp_path / "w2", cache_dir=cache_path, fsync=False).run()
+    assert st.status == STATUS_DONE
+
+
+# --------------------------------------------------------------------------
+# 9) 孤立 Unicode 代理项：名称/任务 ID/context 在初始化即拒绝（不能让 run() 崩溃）
+# --------------------------------------------------------------------------
+def test_security_lone_surrogates_rejected_at_init(tmp_path):
+    def fn(payload):
+        return StepResult(data={"ok": True})
+
+    with pytest.raises(ValueError):
+        Runner([Step("bad\ud800name", fn, needs=[])], tmp_path / "w1")
+    with pytest.raises(ValueError):
+        Runner([Step("a", fn, needs=[])], tmp_path / "w2", context={"x": "\ud800"})
+    with pytest.raises(ValueError):
+        Runner([Step("a", fn, needs=[])], tmp_path / "w3", task_id="t\ud800")
+    with pytest.raises(ValueError):
+        Runner([Step("a", fn, needs=["n\ud800"])], tmp_path / "w4")
+
+    st = Runner([Step("步骤🚀", fn, needs=[])], tmp_path / "w5",
+                context={"k": "值"}, task_id="任务-1", fsync=False).run()
+    assert st.status == STATUS_DONE and "步骤🚀" in st.steps
+
+    # 步骤 data 含代理项仍按“结果不可 JSON 化”处理为 failed（不崩溃、不把状态留在 running）
+    st2 = Runner([Step("a", lambda p: StepResult(data={"x": "\ud800"}), needs=[])],
+                 tmp_path / "w6", fsync=False).run()
+    assert st2.status == STATUS_FAILED

@@ -1,4 +1,4 @@
-# 安全测试报告（taskflow 混血版，v0.5.2）
+# 安全测试报告（taskflow 混血版，v0.5.3）
 
 > 日期：2026-12-31 · 范围：`feat/hybrid-go-cpp` 分支的 Python 编排 + Go 执行池 + C++ CPU worker（不包含 manju 等调用方业务）。测试仅在本机对本人仓库进行，未对任何外部系统做探测。
 
@@ -6,9 +6,10 @@
 
 | 项 | 结果 |
 |---|---|
-| 自动化安全测试 | 新增 `tests/test_hybrid_security.py`（7 条）；全量测试 68 → **75 passed** |
-| 静态检查 | 无 `shell=True` / `os.system` / `eval` / `exec` / `pickle`；Go 仅 `exec.CommandContext` 直接执行；`go vet` 通过；g++ `-Wall -Wextra -Wpedantic` 无警告；无密钥/凭据命中 |
+| 自动化安全测试 | `tests/test_hybrid_security.py`（7 → **10 条**）；全量测试 68 → **78 passed** |
+| 静态检查 | 无 `shell=True` / `os.system` / `eval` / `exec` / `pickle`；Go 仅 `exec.CommandContext` 直接执行；`go vet` 通过；g++ `-Wall -Wextra -Wpedantic` 无警告；无密钥/凭据命中；CI 已加 `permissions: contents: read`、`persist-credentials: false`、`timeout-minutes: 15` |
 | 已修复（v0.5.2） | ① Go 无上限缓冲 C++ stdout/stderr（64MiB 洪泛曾使 Go RSS 457.6MB）→ 加 **stdout 1MiB / stderr 64KiB** 上限并 fail-closed；② `job_to_wire` 现在对可变 `Step.job` **分发时重新规范化**（多余字段丢弃、非法值拒绝） |
+| 已修复（v0.5.3） | ③ 非法 UTF-8 的 journal/events/cache 行只跳过该行（原来一条坏字节会让整份 journal 当无状态、全部步骤重跑，或让 `events()`/`trim_events()`/`Cache()` 抛 `UnicodeDecodeError`）；④ 步骤名/task_id/context 含未配对代理项时初始化即 `ValueError`（原来 `run()` 中途抛 `UnicodeEncodeError`，状态可能停在 running） |
 | 未发现的问题 | 通过 `Step(job=...)` 的 job 字段注入、步骤名注入协议、shell 元字符路径注入、畸形 Go 协议打崩/挂起、非 JSON 结果被当成功等均未发现成功利用 |
 | 接受的残余风险 | workdir 状态/审批/缓存无完整性签名（可伪造 approval）；journal 追加跟随预先创建的硬链接/符号链接；`GoScheduler.submit()`/Go stdin 是受信低层执行原语；worker 无 OS 沙箱且继承环境变量；SHA-1 指纹不是 MAC |
 
@@ -88,6 +89,30 @@ Runner 层同样按失败处理（不会把截断输出当成功结果写 journa
 
 **(e) SHA-1 指纹不是安全 MAC**：`fingerprint` 只用于幂等/缓存 key（截断 20 hex），不用于身份认证或完整性；不要用 key 做安全判断。
 
+**(f) 伪造 journal / 缓存结果（v0.5.3 新增 PoC）**：保留 key 只改 `steps.jsonl` 里的 `data` → 重跑时该步骤仍被当作已完成跳过、下游拿到伪造数据（实测 `{"tag":"FORGED"}`，业务函数 calls=0）；把 `cache` 文件里某 key 的 `v` 改成伪造值 → 换新 workdir 同 key 命中，`source=cache`、业务函数 calls=0（实测 `{"v":"FORGED_CACHE"}`）。journal / cache 与 state.json 一样属于 workdir 受信文件。
+
+**(g) 锁文件删除（跨平台差异）**：Windows 实测 Runner 持锁期间无法删除 `.lock`（`WinError 32`），第二个 Runner 仍被拒绝；POSIX 上 `flock` 跟随 inode，删除 `.lock` 再新建可绕过单写者锁。有此权限的人本就能改 workdir 内状态，仍归入同一信任边界；不要依赖该锁做安全隔离。
+
+### 7. 非法编码与孤立 Unicode（v0.5.3 已修）
+
+| 输入 | v0.5.2 行为 | v0.5.3 行为 |
+|---|---|---|
+| `steps.jsonl` 追加一行非法 UTF-8 | `RunStore.load()` 返回 `None`（整份状态丢弃）→ 下次 run 全部步骤重跑（实测 2 步都再次执行） | `_replay_steps` 二进制逐行 decode，只跳过坏行；2 步仍是已完成，重跑 calls=0；DONE 时 compact 顺手清掉坏行 |
+| `events.jsonl` 追加非法 UTF-8 | `events()` / `trim_events()` 抛 `UnicodeDecodeError` | 两方法均跳过坏行；好事件仍可读、trim 正常 |
+| `cache` 文件追加非法 UTF-8 | `Cache(path)` 抛 `UnicodeDecodeError`（Runner 带 cache_dir 初始化失败） | 只跳过坏行，旧好 key 仍命中；Runner 可正常使用 |
+| 步骤名 / `context` 含 `\ud800` | `Runner.run()` 抛 `UnicodeEncodeError` | Runner 初始化即 `ValueError`（步骤名/needs/task_id/context 均校验）；正常中文/emoji 可运行 |
+| 步骤 data 含 `\ud800` | 记 `failed`（已有） | 不变（`failed`，不崩溃、不留在 running） |
+
+测试：`test_security_invalid_utf8_journal_line_is_skipped_without_state_loss`、`test_security_invalid_utf8_events_and_cache_are_skipped`、`test_security_lone_surrogates_rejected_at_init`。
+
+### 8. 扩展 PoC 与模糊测试（v0.5.3 增补）
+
+- **伪造 journal / cache**：见上面 (f)，已写入探针结果 `docs/hybrid_security_results.json`。
+- **低层 `submit()` 任意可执行文件**：`GoScheduler.submit("low","cpp",{"bin":cmd.exe,"args":["/c","echo LOWLEVEL_EXEC_OK"]})` 实测 `ok=true, output="LOWLEVEL_EXEC_OK"`；再次确认白名单只在 `Step(job=...)` 路径（见 (c)）。
+- **锁文件**：见上面 (g)。
+- **C++ worker 参数 fuzz**（16 组：`+1000`、前导空格、`0x10`、`1e3`、超大整数、空串、负数、`rounds=0/-1/超上限`、多余参数、大小写模式、缺参数、小数、阿拉伯数字）：退出码全部 ∈ {0, 2}，无崩溃/挂起；`primes +1000` 与前导空格被 `strtoll` 接受为 1000（结果正确，无害）；其余越界/非法均 stderr 报错退出 2。
+- **CI 配置加固**：`.github/workflows/ci.yml` 增加顶层 `permissions: contents: read`、`actions/checkout` 的 `persist-credentials: false`、job `timeout-minutes: 15`。仍建议把 `actions/*@v4/@v5` 固定到完整 commit SHA（本轮未改，避免离线无法校验 SHA）。
+
 ## 四、建议（部署/使用时）
 
 1. **workdir 必须私有**：权限仅当前用户可写（Windows ACL / `chmod 700`），不要在多用户共享目录或攻击者可预先写文件的目录里跑任务；这是审批/状态/硬链接风险的根因，优先级最高。
@@ -95,12 +120,13 @@ Runner 层同样按失败处理（不会把截断输出当成功结果写 journa
 3. `hybrid/bin/` 的二进制来自可信构建（校验来源/权限），不要在启动前允许低权限用户替换；不要经不可信通道传 `GoScheduler` stdin。
 4. 对不可信 job 规格外来加配额/超时（当前范围仅整数上限 + 默认 10 分钟超时）。
 5. 若需要多用户/跨机，把 approval/状态放到受保护存储或加签名（HMAC + 进程外密钥），并给 worker 加 OS 沙箱；这超出当前“单机单用户、一个目录就是数据库”的设计范围。
+6. 不要把 `.lock` 当作跨用户安全边界（POSIX 可删重建；它只防同库 Runner 的误并发）；高风险环境用独立系统账号 + 目录 ACL，并考虑把 state/journal/cache 放到受保护存储。
 
 ## 五、复现
 
 ```bash
-# 安全回归（7 条，缺 g++/go 自动 skip）
-python -m pytest tests -q                 # 75 passed
+# 安全回归（10 条，缺 g++/go 自动 skip）
+python -m pytest tests -q                 # 78 passed
 python -m pytest tests/test_hybrid_security.py -q
 
 # 探针：输出洪泛内存 + 信任边界 PoC（结果写入 json）
@@ -114,10 +140,14 @@ g++ -O2 -std=c++17 -Wall -Wextra -Wpedantic -fsyntax-only hybrid/cpp/cpu_worker.
 ## 六、文件清单
 
 ```
-tests/test_hybrid_security.py          7 条安全回归（注入/协议/输出上限/异常结果）
+tests/test_hybrid_security.py          10 条安全回归（注入/协议/输出上限/异常结果/坏编码/代理项）
 benchmarks/hybrid_security_probe.py    输出洪泛内存测量 + 信任边界 PoC
 docs/hybrid_security_results.json      最近一次探针结果
 docs/security.md                       本报告
 src/taskflow/hybrid.py                 job_to_wire 分发时重新 normalize_job（v0.5.2）
+src/taskflow/state.py                  非法 UTF-8 行逐行跳过（journal/events/trim，v0.5.3）
+src/taskflow/cache.py                  非法 UTF-8 行逐行跳过（v0.5.3）
+src/taskflow/runner.py                 步骤名/needs/task_id/context UTF-8 校验（v0.5.3）
 hybrid/go_scheduler/main.go            limitedBuffer：stdout 1MiB / stderr 64KiB（v0.5.2）
+.github/workflows/ci.yml               permissions: contents: read / persist-credentials: false / timeout（v0.5.3）
 ```

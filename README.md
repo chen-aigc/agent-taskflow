@@ -1,7 +1,7 @@
 # taskflow —— 通用 Agent 运行时（单机版）
 
 > 把「多步任务 + 崩溃恢复 + 重试 + 降级 + 人工确认 + 成本记账 + 轨迹」抽成 **零依赖的公共设施**。
-> 约 2,030 行 Python（标准库）+ 可选 Go/C++ 混血组件，一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
+> 约 2,060 行 Python（标准库）+ 可选 Go/C++ 混血组件，一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
 
 > 📦 独立包名：`agent-taskflow`，导入名：`taskflow`。
 > 源自 [manju-pipeline](https://github.com/chen-aigc/manju-pipeline) 的 `core/taskflow`（漫剧管线与狼人杀多 Agent 实验台共用）。
@@ -30,7 +30,7 @@
 
 ## 特性
 
-- **纯标准库**：`cache.py / state.py / trace.py / hybrid.py / runner.py`，约 2,030 行，无第三方依赖（Go/C++ 是可选的混血组件）
+- **纯标准库**：`cache.py / state.py / trace.py / hybrid.py / runner.py`，约 2,060 行，无第三方依赖（Go/C++ 是可选的混血组件）
 - **状态机极小**：`pending → running → done / waiting / failed`，没有玄学
 - **崩溃安全**：`state.json`（任务级小字段）原子写；每步结果追加进 `steps.jsonl` journal（一行 fsync，只追加不重写）；journal 尾部半行忽略，坏 `state.json` 当作没有状态不抛异常
 - **幂等**：同输入重跑已完成步骤直接跳过；输入变了自动重跑
@@ -115,9 +115,9 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 
 压力测试：`python benchmarks/hybrid_stress.py --out docs\hybrid_stress_results.json`（10000 作业 1.263s / 7,916 jobs/s；200 个 C++ hash 1.016–1.288s；500 fan-out→join 0.171s；同一 Go 池复用 100 轮 RSS 稳定约 12MB、线程/事件队列归零；超时风暴后无残留子进程）。压力测试发现并修复了一个真实问题：Go 作业队列（容量 1024）满时旧实现报“提交队列已满”导致失败，现改为**阻塞提交（背压）**；`Runner.max_workers=1500` + Go 4 workers + 1300 作业实测 0.834s 全部完成（旧实现约第 1056 个作业失败）。详见 `docs/hybrid.md` 第八节。
 
-安全测试（v0.5.2）：`benchmarks/hybrid_security_probe.py` + `tests/test_hybrid_security.py`（7 条）。job 字段注入、步骤名注入协议、shell 元字符路径均未成功；修复「worker 输出洪泛」：旧 Go 在 64MiB stdout 下峰值 RSS **457.6MB**，加 **stdout 1MiB / stderr 64KiB** 上限后 0.17s 失败、峰值 **11.4MB**；`Step.job` 改为分发时重新校验。**明确边界**：workdir 里的 `state.json`/journal 可被有写权限者伪造（可绕过 approval、可硬链接写穿 journal）——不要把 workdir 放在多用户共享/不可信目录。完整报告见 `docs/security.md`。
+安全测试（v0.5.3）：`benchmarks/hybrid_security_probe.py` + `tests/test_hybrid_security.py`（10 条）。job 字段注入、步骤名注入协议、shell 元字符路径均未成功；修复：① worker 输出洪泛——旧 Go 在 64MiB stdout 下峰值 RSS **457.6MB**，加 **stdout 1MiB / stderr 64KiB** 上限后 0.16s 失败、峰值 **11.3MB**；② `Step.job` 分发时重新校验；③ 非法 UTF-8 的 journal/events/cache 行只跳过该行（不再整份状态丢失/抛异常）；④ 含孤立 Unicode 代理项的步骤名/task_id/context 初始化即拒绝。**明确边界**：workdir 里的 `state.json`/journal/缓存可被有写权限者伪造（可绕过 approval、改写 journal/cache 结果、硬链接写穿 journal）；`GoScheduler.submit()`/Go stdin 可执行任意绝对路径二进制——不要把 workdir 放在共享目录，不要把低层 API/Go stdin 暴露给不可信输入。完整报告见 `docs/security.md`。
 
-## 行为保证（都有测试钉死，75 个用例）
+## 行为保证（都有测试钉死，78 个用例）
 
 | 场景 | 行为 |
 |---|---|
@@ -145,6 +145,8 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 | 混血背压 | Go `jobs` 队列满时阻塞提交而非报错；Go 池 1 worker、`Runner.max_workers=1500`、1200 个作业也能全部完成（旧实现会报“提交队列已满”）；失败/超时仍按重试→降级→failed 处理 |
 | 混血安全（输入） | job 只认白名单字段（多余 `bin/args/cmd/shell` 丢弃）、非法类型/范围初始化即拒绝；分发时再次规范化（防运行期改写 `step.job`）；步骤名含换行/引号/NUL/伪协议不生效；`cpp_bin` 路径含 `&`/空格/中文不经 shell |
 | 混血安全（输出/故障） | worker stdout 超 1MiB / stderr 超 64KiB → 步骤失败（不再整段收进内存）；非 JSON 结果/协议错误/Go 提前退出 → `failed`；未知 id 的结果被忽略；畸形 Go stdin 只产生合法 JSON 错误，不崩溃 |
+| 坏编码/坏文件 | `steps.jsonl` 中非法 UTF-8 行被跳过（其余步骤仍是已完成，不再整份 journal 当无状态重跑）；`events.jsonl` 非法行被 `events()`/`trim_events()` 跳过；`cache` 坏行跳过、好行可用；`state.json` 损坏仍按无状态处理 |
+| 非法 Unicode 输入 | 步骤名/needs/task_id/context 含未配对代理项 → 初始化 `ValueError`（不让 `run()` 中途抛 UnicodeEncodeError）；含代理项的步骤 data 按“结果不可 JSON 化”记 `failed`；正常中文/emoji 名称与 context 可运行 |
 | workdir 并发 | 跑的过程中持有 OS 独占锁；第二个 Runner `run()` 立即 `RuntimeError`；完成/WAITING/失败后释放，进程崩溃由 OS 释放 |
 | events 裁剪 | `RunStore.trim_events(keep_last=N)` 流式保留最近 N 条并原子重写（可选手动调用，不自动删） |
 | 新任务格式（`key_scheme=2`） | `state.json` 只存任务级字段；每步数据追加进 `steps.jsonl`（含 data/data_fp）；加载时重放 journal（尾部半行跳过），增量指纹链 |
@@ -152,12 +154,12 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 | 旧任务格式（无 `key_scheme`） | 按 scheme=1 处理：旧 key 算法 + 内联 `state.json`，升级不强制重跑；新增步骤照常执行 |
 
 ```bash
-python -m pytest tests -q      # 75 passed（缺 g++/go 时混血 13 + 安全 7 条 skip）
+python -m pytest tests -q      # 78 passed（缺 g++/go 时混血 13 + 安全 10 条 skip）
 ```
 
 ## 性能（2026-12-30 优化前后实测）
 
-同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.5.2：
+同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.5.3：
 
 | 负载 | 优化前 | 默认（fsync=True） | 极致档（fsync=False） |
 |---|---:|---:|---:|
@@ -205,7 +207,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 2,030 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 2,060 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 本包够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已隔离在 `Runner` 后面。
 
@@ -245,7 +247,7 @@ taskflow/
 │  └─ trace.py        Trace（JSONL）
 ├─ tests/test_runtime.py   55 个用例
 ├─ tests/test_hybrid.py    13 个混血用例（缺 g++/go 时 skip）
-├─ tests/test_hybrid_security.py 7 个安全回归（注入/协议/输出上限/异常结果）
+├─ tests/test_hybrid_security.py 10 个安全回归（注入/协议/输出上限/异常结果/坏编码/代理项）
 ├─ examples/demo.py        4 步演示（重试/人工/续跑/幂等）
 ├─ examples/hybrid_demo.py 混血演示（Python 编排 → Go → C++）
 ├─ docs/design.md          设计说明（一页讲清）
@@ -268,5 +270,5 @@ taskflow/
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
-- 状态格式（v0.5.2）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs` 与 `job`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列），`Runner(scheduler=GoScheduler(...))` 支持 Python 编排 + Go 并发 + C++ CPU 的混血执行（含阻塞背压、worker 输出上限与 job 分发再校验）。
+- 状态格式（v0.5.3）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs` 与 `job`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列），`Runner(scheduler=GoScheduler(...))` 支持 Python 编排 + Go 并发 + C++ CPU 的混血执行（含阻塞背压、worker 输出上限、job 分发再校验、坏编码行跳过与孤立代理项校验）。
 - 许可：MIT。

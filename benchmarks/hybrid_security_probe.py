@@ -113,6 +113,120 @@ def hardlink_journal(work):
             "note": "steps.jsonl 被预先硬链接到受害者文件时，journal 追加会写入受害者文件"}
 
 
+def forged_journal(work):
+    wd = work / "forge_journal"
+    calls = {"n": 0}
+
+    def fn(payload):
+        calls["n"] += 1
+        return StepResult(data={"tag": "real"})
+
+    Runner([Step("a", fn, needs=[])], wd, fsync=False).run()
+    lines = [ln for ln in (wd / "steps.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    row = json.loads(lines[0])
+    row["state"]["data"] = {"tag": "FORGED"}
+    (wd / "steps.jsonl").write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+    calls["n"] = 0
+    r = Runner([Step("a", fn, needs=[])], wd, fsync=False)
+    st = r.run()
+    return {"status": st.status, "data": r.result_of("a"), "calls": calls["n"],
+            "note": "journal 无签名/MAC；改写 data、保留 key 后仍被当作已完成跳过（下游读到伪造数据）"}
+
+
+def forged_cache(work):
+    wd = work / "forge_cache"
+    cdir = str(work / "cache_forge.jsonl")
+    calls = {"n": 0}
+
+    def fn(payload):
+        calls["n"] += 1
+        return StepResult(data={"v": "real"})
+
+    Runner([Step("a", fn, needs=[], cache=True)], wd, cache_dir=cdir, fsync=False).run()
+    lines = [ln for ln in Path(cdir).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    row = json.loads(lines[0])
+    row["v"] = {"v": "FORGED_CACHE"}
+    Path(cdir).write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+    calls["n"] = 0
+    r = Runner([Step("a", fn, needs=[], cache=True)], work / "forge_cache_w2",
+               cache_dir=cdir, fsync=False)
+    st = r.run()
+    return {"status": st.status, "data": r.result_of("a"), "source": st.steps["a"]["source"],
+            "calls": calls["n"],
+            "note": "cache 文件可被写权限者篡改；同 key 命中、source=cache、业务函数未执行"}
+
+
+def low_level_exec(go, cpp):
+    """验证 GoScheduler.submit() 是受信低层执行原语（非 Step(job=...) 白名单路径）。"""
+    with GoScheduler(go, cpp_bin=cpp, workers=1) as sched:
+        if os.name == "nt":
+            exe = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
+            argv = ["/c", "echo LOWLEVEL_EXEC_OK"]
+        else:
+            exe = "/bin/echo"
+            argv = ["LOWLEVEL_EXEC_OK"]
+        sched.submit("low", "cpp", {"bin": exe, "args": argv, "timeout_ms": 5000})
+        ev = None
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            ev = sched.get_event(timeout=1.0)
+            if ev is not None and ev.get("op") == "result":
+                break
+    return {"ok": ev.get("ok") if ev else None,
+            "output": ((ev or {}).get("output") or "")[:80],
+            "note": "GoScheduler.submit(kind=cpp) 可执行任意绝对路径二进制 + 任意 argv；白名单只在 Step(job=...) 路径生效"}
+
+
+def lock_deletion(work):
+    wd = work / "lock_bypass"
+    wd.mkdir()
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow(payload):
+        started.set()
+        release.wait(3)
+        return StepResult(data=1)
+
+    ra = Runner([Step("a", slow, needs=[])], wd, fsync=False)
+    ta = threading.Thread(target=ra.run, daemon=True)
+    ta.start()
+    started.wait(2)
+    removed, err = False, ""
+    try:
+        os.remove(wd / ".lock")
+        removed = True
+    except OSError as exc:
+        err = str(exc)[:120]
+    rb = Runner([Step("b", lambda p: StepResult(data=2), needs=[])], wd, fsync=False)
+    try:
+        stb = rb.run()
+        second = {"status": stb.status, "steps": len(stb.steps)}
+    except Exception as exc:  # noqa: BLE001
+        second = {"error": "%s: %s" % (type(exc).__name__, str(exc)[:90])}
+    release.set()
+    ta.join(5)
+    return {"lock_removed": removed, "remove_error": err, "second_runner": second,
+            "note": "Windows 实测打开中的 .lock 无法删除；POSIX 上 flock 跟随 inode，删除重建可绕过（同一 workdir 写权限信任边界）"}
+
+
+def cpp_arg_fuzz(cpp):
+    weird = [["primes", "+1000"], ["primes", " 1000"], ["primes", "0x10"], ["primes", "1e3"],
+             ["primes", "999999999999999999999999999"], ["primes", ""], ["primes", "-1"],
+             ["hash", "1", "0"], ["hash", "1", "-1"], ["hash", "50000000", "100001"],
+             ["primes", "1000", "extra"], ["PRIMES", "1000"], ["hash", "1"], ["hash"],
+             ["primes", "3.0"], ["primes", "\u0663"]]
+    unexpected = []
+    for args in weird:
+        try:
+            r = subprocess.run([cpp] + args, capture_output=True, text=True, timeout=5)
+            if r.returncode not in (0, 2):
+                unexpected.append({"args": args, "rc": r.returncode})
+        except Exception as exc:  # noqa: BLE001
+            unexpected.append({"args": args, "error": str(exc)[:80]})
+    return {"cases": len(weird), "unexpected": unexpected}
+
+
 def giant_step_name(work, go, cpp):
     name = "b" * (8 * 1024 * 1024 + 512 * 1024)
     sched = GoScheduler(go, cpp_bin=cpp, workers=2)
@@ -184,6 +298,31 @@ def main():
         big = giant_step_name(work, go, cpp)
         report["oversized_step_name"] = big
         print("  %s" % json.dumps(big, ensure_ascii=False), flush=True)
+
+        print("\n=== 5) 信任边界 PoC：伪造 journal / 缓存 ===", flush=True)
+        jf = forged_journal(work)
+        cf = forged_cache(work)
+        report["accepted_risks"]["journal_forgery"] = jf
+        report["accepted_risks"]["cache_forgery"] = cf
+        print("  journal:", json.dumps(jf, ensure_ascii=False), flush=True)
+        print("  cache  :", json.dumps(cf, ensure_ascii=False), flush=True)
+
+        print("\n=== 6) 信任边界 PoC：低层 submit 执行任意可执行文件 ===", flush=True)
+        le = low_level_exec(go, cpp)
+        report["accepted_risks"]["low_level_submit_exec"] = le
+        print("  %s" % json.dumps(le, ensure_ascii=False), flush=True)
+
+        print("\n=== 7) 锁文件删除（workdir 写权限边界）===", flush=True)
+        lk = lock_deletion(work)
+        report["accepted_risks"]["lock_file"] = lk
+        print("  %s" % json.dumps(lk, ensure_ascii=False), flush=True)
+
+        print("\n=== 8) C++ worker 参数 fuzz ===", flush=True)
+        fz = cpp_arg_fuzz(cpp)
+        report["probes"] = {"cpp_arg_fuzz": fz}
+        if fz["unexpected"]:
+            failures.append("C++ 参数 fuzz 出现非 0/2 退出：%r" % fz["unexpected"])
+        print("  cases=%d unexpected=%s" % (fz["cases"], fz["unexpected"]), flush=True)
 
         report["failures"] = failures
         print("\n=== 汇总 ===")
