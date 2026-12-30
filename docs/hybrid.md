@@ -207,7 +207,7 @@ python benchmarks\hybrid_security_probe.py --out docs\hybrid_security_results.js
 python -m pytest tests -q          # Linux 79 passed；Windows 78 passed + 1 skipped（POSIX 锁边界）；缺 g++/go 时混血/安全 skip
 ```
 
-Linux CI（`ubuntu-latest`）已验证：Go `-race`（140 混合并发作业，0 DATA RACE）、C++ ASan/UBSan 冒烟、全量 79 测试、`-D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG` 加固构建 23 测试；详见 `docs/security.md` 第 9 节。
+Linux CI（`ubuntu-latest`）已验证（run `52802353375`，commit `342b367`）：Go `-race`（140 混合并发作业，0 DATA RACE）、C++ ASan/UBSan 冒烟、全量 79 测试、`-D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG` 加固构建 23 测试；详见 `docs/security.md` 第 9 节。
 
 ## 八、压力测试（2026-12-31，v0.5.1）
 

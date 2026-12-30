@@ -117,6 +117,7 @@ Runner 层同样按失败处理（不会把截断输出当成功结果写 journa
 ### 9. Linux CI、Go race 与 C++ sanitizer 验证（v0.5.4）
 
 此前本地只有 Windows；v0.5.4 用 GitHub Actions（`ubuntu-latest`）完成真实 Linux 验证。首次全绿：**run `52801877476`**（commit `4d99ba1`，2026-12-31），所有步骤成功：
+> 加入 POSIX 锁边界测试后的最终提交 `342b367` 的 **run `52802353375`** 也全部 success（Linux 79 passed，含该 POSIX 测试）。
 
 | CI 步骤 | 内容 | 结果 |
 |---|---|---|

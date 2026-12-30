@@ -161,7 +161,7 @@
 
 **v0.5.3 健壮性加固**：journal/events/cache 逐行解码，非法 UTF-8 行只跳过该行（不再整份状态丢失或抛异常）；步骤名/task_id/context 的孤立代理项初始化即拒绝。安全测试 10 条（全量 78），详见 `docs/security.md` 第 7 节。
 
-**v0.5.4 跨平台/竞态验证（不计入吞吐）**：GitHub Actions `ubuntu-latest` 全绿（run `52801877476`）：`go vet`、Go `-race`（140 个混合并发作业，0 DATA RACE）、C++ ASan/UBSan 冒烟、全量 79 测试、GLIBCXX 加固构建 23 测试；`test_deep_nested_json_fails_gracefully` 改为解释器自适应（修复自 v0.2.3 起 Linux CI 一直失败的问题）；actions 固定 commit SHA。安全测试 11 条（全量 79：Linux 79 passed / Windows 78 passed + 1 skipped），详见 `docs/security.md` 第 9 节。
+**v0.5.4 跨平台/竞态验证（不计入吞吐）**：GitHub Actions `ubuntu-latest` 全绿（run `52801877476`；最终提交 `342b367` run `52802353375` 同样全绿）：`go vet`、Go `-race`（140 个混合并发作业，0 DATA RACE）、C++ ASan/UBSan 冒烟、全量 79 测试、GLIBCXX 加固构建 23 测试；`test_deep_nested_json_fails_gracefully` 改为解释器自适应（修复自 v0.2.3 起 Linux CI 一直失败的问题）；actions 固定 commit SHA。安全测试 11 条（全量 79：Linux 79 passed / Windows 78 passed + 1 skipped），详见 `docs/security.md` 第 9 节。
 
 ## 六、复现
 
