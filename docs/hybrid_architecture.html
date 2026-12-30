@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>taskflow 混血架构：Python 编排 + Go 并发 + C++ CPU</title>
+<style>
+  :root{
+    --ink:#1c2430; --muted:#5b6676; --line:#d7d2c6; --bg:#f4f1e9; --paper:#fffdf8;
+    --py:#b45309; --py-bg:#fff5e2; --py-bd:#efd4a2;
+    --go:#0e7490; --go-bg:#eaf8fc; --go-bd:#b5e0ec;
+    --cpp:#6d28d9; --cpp-bg:#f4efff; --cpp-bd:#d8c9f7;
+    --ok:#15803d; --warn:#b45309;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{width:2000px;height:1300px;background:var(--bg);color:var(--ink);
+       font-family:"Microsoft YaHei","Segoe UI",Arial,sans-serif;padding:44px 52px;
+       background-image:radial-gradient(#dcd6c8 1px, transparent 1px);background-size:22px 22px;}
+  header{display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:26px;}
+  h1{font-size:40px;letter-spacing:.5px;font-weight:800;}
+  h1 span{color:var(--py);}
+  .sub{margin-top:10px;font-size:17px;color:var(--muted);letter-spacing:.2px;}
+  .pills{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;}
+  .pill{background:var(--paper);border:1.5px solid var(--line);border-radius:999px;padding:9px 16px;
+        font-size:14px;color:#3b4656;font-weight:600;box-shadow:0 2px 0 #e8e2d5;}
+  .pill b{color:#111827;}
+  main{display:flex;gap:26px;align-items:stretch;}
+  .stack{flex:0 0 1320px;display:flex;flex-direction:column;}
+  aside{flex:1;min-width:0;display:flex;flex-direction:column;gap:16px;}
+  .layer{background:var(--paper);border:1.5px solid var(--line);border-radius:18px;padding:20px 24px 18px;
+         box-shadow:0 3px 0 #e8e2d5;position:relative;}
+  .layer.py{border-color:var(--py-bd);background:linear-gradient(180deg,var(--py-bg),#fffdf8 70%);}
+  .layer.go{border-color:var(--go-bd);background:linear-gradient(180deg,var(--go-bg),#fffdf8 70%);}
+  .layer.cpp{border-color:var(--cpp-bd);background:linear-gradient(180deg,var(--cpp-bg),#fffdf8 70%);}
+  .lt{display:flex;align-items:center;gap:12px;font-size:24px;font-weight:800;margin-bottom:8px;}
+  .lt .tag{font-size:13px;font-weight:700;color:#fff;border-radius:7px;padding:4px 10px;letter-spacing:.4px;}
+  .py .tag{background:var(--py);} .go .tag{background:var(--go);} .cpp .tag{background:var(--cpp);}
+  .lt small{font-size:14px;font-weight:500;color:var(--muted);margin-left:6px;}
+  .ln{font-size:14.5px;color:var(--muted);margin-bottom:14px;}
+  .ln code{font-family:Consolas,monospace;color:#334155;background:#eef1f5;border-radius:5px;padding:1px 6px;font-size:13.5px;}
+  .cols{display:grid;gap:12px;}
+  .py .cols{grid-template-columns:1.1fr 1.1fr 1.15fr;}
+  .go .cols{grid-template-columns:1fr 1.15fr 1.1fr;}
+  .cpp .cols{grid-template-columns:1fr 1.25fr 1fr;}
+  .box{background:rgba(255,255,255,.78);border:1px solid rgba(120,110,90,.16);border-radius:12px;padding:12px 14px;}
+  .box h4{font-size:14.5px;font-weight:800;margin-bottom:7px;color:#253041;}
+  .box p,.box li{font-size:13.5px;line-height:1.72;color:#3a4555;}
+  .box ul{padding-left:17px;}
+  .box code,td code{font-family:Consolas,monospace;font-size:12.5px;background:#eef1f5;border-radius:4px;padding:1px 5px;color:#1e293b;}
+  .arrow{display:flex;align-items:center;justify-content:center;gap:12px;height:50px;flex:0 0 50px;}
+  .arrow .bar{width:4px;height:34px;background:linear-gradient(180deg,var(--line),#9aa3b2);border-radius:2px;position:relative;}
+  .arrow .bar::after{content:"";position:absolute;bottom:-7px;left:-5px;border:7px solid transparent;border-top-color:#9aa3b2;}
+  .arrow .lab{font-size:14px;font-weight:700;color:#475569;background:var(--paper);border:1.5px dashed #c7c1b3;border-radius:999px;padding:7px 18px;box-shadow:0 2px 0 #e8e2d5;}
+  .arrow .lab span{font-weight:500;color:var(--muted);}
+  .chip{display:inline-flex;align-items:center;gap:6px;background:#fff;border:1px solid #ddd6c8;border-radius:8px;
+        padding:5px 9px;font-size:12.5px;font-weight:700;color:#334155;margin:3px 4px 0 0;}
+  .chip b{font-weight:800;}
+  .flow{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:10px;}
+  .flow .op{color:#94a3b8;font-weight:800;}
+  .side-card{background:var(--paper);border:1.5px solid var(--line);border-radius:16px;padding:16px 18px;box-shadow:0 3px 0 #e8e2d5;}
+  .side-card h3{font-size:17px;font-weight:800;margin-bottom:9px;display:flex;align-items:center;gap:8px;}
+  .side-card h3::before{content:"";width:9px;height:9px;border-radius:3px;background:var(--py);}
+  .side-card.go::before{background:var(--go);} .side-card.cpp::before{background:var(--cpp);}
+  .side-card ul{padding-left:18px;}
+  .side-card li{font-size:13.5px;line-height:1.74;color:#374151;margin-bottom:2px;}
+  table{width:100%;border-collapse:collapse;font-size:13px;}
+  th,td{text-align:left;padding:6px 6px;border-bottom:1px dashed #e1dccf;}
+  th{font-size:12.5px;color:var(--muted);font-weight:700;}
+  td:first-child{font-weight:700;color:#334155;}
+  .num{font-family:Consolas,monospace;font-weight:700;color:#0f172a;}
+  .up{color:var(--ok);font-weight:800;}
+  .honest{background:#fff9ec;border:1.5px solid #efd9a7;border-radius:12px;padding:10px 12px;font-size:13px;line-height:1.65;color:#6b4e16;margin-top:10px;}
+  footer{margin-top:22px;display:flex;align-items:center;justify-content:space-between;
+         border-top:1.5px solid var(--line);padding-top:13px;font-size:13px;color:var(--muted);}
+  footer .files{font-family:Consolas,monospace;font-size:12.5px;color:#3f4a5a;}
+  .badge{display:inline-block;background:#1f2937;color:#fff;border-radius:6px;padding:2px 8px;font-size:12px;font-weight:700;margin-right:6px;}
+  .mono{font-family:Consolas,monospace;}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>taskflow <span>混血架构</span>：Python 编排 + Go 并发 + C++ CPU</h1>
+    <div class="sub">Python 管 DAG / key / journal / 缓存 / 审批 / 重试 &nbsp;→&nbsp; Go 常驻 worker 池并发调度 &nbsp;→&nbsp; C++ 干 CPU 重活 &nbsp;·&nbsp; v0.5.0</div>
+  </div>
+  <div class="pills">
+    <div class="pill"><b>0</b> 第三方 Python 依赖</div>
+    <div class="pill"><b>67</b> 测试（55 + 12）</div>
+    <div class="pill"><b>JSON Lines</b> 协议</div>
+    <div class="pill"><b>docs/hybrid.md</b></div>
+  </div>
+</header>
+
+<main>
+  <div class="stack">
+    <!-- Python -->
+    <div class="layer py">
+      <div class="lt"><span class="tag">Python</span>taskflow Runner —— 编排与状态<span style="flex:1"></span><small>src/taskflow/{runner,hybrid,state,cache,trace}.py</small></div>
+      <div class="ln"><code>Step(name, fn=None, needs=[...], job={...})</code> + <code>Runner(steps, workdir, scheduler=GoScheduler(...), max_workers=N)</code></div>
+      <div class="cols">
+        <div class="box">
+          <h4>DAG 与调度</h4>
+          <ul>
+            <li><code>Step(needs)</code> 依赖；就绪队列 O(N+E)</li>
+            <li>有界在途：Python 步骤 + Go 作业合计 ≤ <code>max_workers</code></li>
+            <li>fan-out / join；<code>needs=None</code> 仍依赖全部前序（串行）</li>
+            <li>失败 / WAITING → 停止提交，等在跑收尾</li>
+          </ul>
+        </div>
+        <div class="box">
+          <h4>幂等与恢复</h4>
+          <ul>
+            <li>key = 步骤名 + context + needs 的 data_fp；<b>job 步骤额外含 job 规格</b></li>
+            <li>已完成且 key 相同 → 跳过（复跑 Go/C++ 零调用）</li>
+            <li><code>steps.jsonl</code> 追加 journal + <code>state.json</code> + DONE 自动 compact</li>
+            <li>重试 → fallback → failed；attempts 落盘</li>
+          </ul>
+        </div>
+        <div class="box">
+          <h4>审批 / 缓存 / 成本</h4>
+          <ul>
+            <li><code>WAITING</code> + <code>approve(note)</code>：批准前不提交依赖作业</li>
+            <li><code>Step(cache=True)</code> 跨 workdir 命中（含 job key）；<code>cache_max_entries</code> FIFO 淘汰</li>
+            <li>来源：<code>source="hybrid:cpp|go|sleep"</code> / cache / fallback</li>
+            <li>workdir 单写者 OS 锁；cwd 由调用方管理</li>
+          </ul>
+        </div>
+      </div>
+      <div class="flow">
+        <span class="chip"><b>plan()</b> Python</span><span class="op">→</span>
+        <span class="chip"><b>cpp0…3</b> primes</span>
+        <span class="chip"><b>hash_cpp</b></span><span class="chip"><b>hash_go</b></span>
+        <span class="op">→</span><span class="chip"><b>merge()</b> join（prior 汇总）</span>
+      </div>
+    </div>
+
+    <div class="arrow"><div class="bar"></div><div class="lab">JSON Lines over stdin / stdout &nbsp;<span>一行一条 · stdout 只写协议 · stderr 只留日志 · 启动 ping/pong 握手 · 结果按 id 回传</span></div></div>
+
+    <!-- Go -->
+    <div class="layer go">
+      <div class="lt"><span class="tag">Go</span>go_scheduler —— 常驻并发执行池<span style="flex:1"></span><small>hybrid/go_scheduler/main.go · 纯标准库</small></div>
+      <div class="ln"><code>go_scheduler -workers N</code>（默认 CPU 核数）· 启动后读 stdin · <code>submit</code> 入队、worker 完成即写 <code>result</code> · <code>shutdown</code> 收尾</div>
+      <div class="cols">
+        <div class="box">
+          <h4>worker 池</h4>
+          <ul>
+            <li>N 个 goroutine 消费 <code>jobs</code> channel（容量 1024）；并发由池大小决定</li>
+            <li>Python 按 <code>max_workers</code> 有界提交，池内不堆队列</li>
+            <li>每条结果：<code>{op:"result", id, ok, output, error, exit_code, elapsed_ms}</code></li>
+            <li>写 stdout 用互斥锁；无乱序假设，按 id 匹配</li>
+          </ul>
+        </div>
+        <div class="box">
+          <h4>三类作业</h4>
+          <ul>
+            <li><code>kind=cpp</code>：<code>exec.CommandContext</code> 拉起 C++ 子进程（绝对路径 + 参数数组）</li>
+            <li><code>kind=go</code>：Go 原生 FNV-1a 64（与 C++ 逐位一致）</li>
+            <li><code>kind=sleep</code>：并发/调度测试用</li>
+            <li>把 stderr 尾部 + 退出码带回 error；超时杀进程</li>
+          </ul>
+        </div>
+        <div class="box">
+          <h4>安全与错误</h4>
+          <ul>
+            <li><b>不走 shell</b>：直接 exec <code>cpp_bin</code>，不接受任意 argv</li>
+            <li>cpp 路径必须是绝对路径且存在；参数由 Python 用整数拼出</li>
+            <li>单客户端 / 不监听端口；退出由 <code>shutdown</code> 或父进程关闭 stdin</li>
+            <li>协议坏行/Go 退出 → Python 记在途失败并停止提交</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <div class="arrow"><div class="bar"></div><div class="lab">每个 cpp 作业一个 C++ 子进程 &nbsp;<span>超时 job_timeout_ms（默认 10 分钟）· 父进程 Go 并发拉起 · 结果确定、不含耗时</span></div></div>
+
+    <!-- C++ -->
+    <div class="layer cpp">
+      <div class="lt"><span class="tag">C++</span>cpu_worker —— CPU 重活<span style="flex:1"></span><small>hybrid/cpp/cpu_worker.cpp · C++17 · g++ -O3</small></div>
+      <div class="ln"><code>cpu_worker primes &lt;N&gt;</code> ｜ <code>cpu_worker hash &lt;size&gt; &lt;rounds&gt;</code> &nbsp;·&nbsp; stdout 只输出一行确定性 JSON；错误写 stderr + 非 0 退出</div>
+      <div class="cols">
+        <div class="box">
+          <h4>primes 模式</h4>
+          <ul>
+            <li>埃氏筛统计 <code>&lt;= N</code> 的素数个数与总和</li>
+            <li><code>2 ≤ N ≤ 200,000,000</code></li>
+            <li>输出 <code>{"mode":"primes","n":N,"count":C,"sum":S}</code></li>
+            <li>实测 primes 40M：0.146s / 2433654 个</li>
+          </ul>
+        </div>
+        <div class="box">
+          <h4>hash 模式</h4>
+          <ul>
+            <li>FNV-1a 64：字节模式 <code>(i*31+7)&amp;0xff</code>，重复 <code>rounds</code> 轮</li>
+            <li><code>1 ≤ size ≤ 50,000,000</code>；<code>1 ≤ rounds ≤ 100,000</code></li>
+            <li>输出 <code>{"mode":"hash","size":S,"rounds":R,"hash":"…","bytes":S*R}</code></li>
+            <li>实测 10M×10：0.105s / 1e8 字节</li>
+          </ul>
+        </div>
+        <div class="box">
+          <h4>确定性契约</h4>
+          <ul>
+            <li>输出不含耗时/时间/随机数；耗时只在 Go 信封 <code>elapsed_ms</code></li>
+            <li>Python 把 stdout JSON 解析为 <code>StepResult.data</code></li>
+            <li>非 JSON / 非 0 退出 / 超时 → 按失败走重试/降级</li>
+            <li>不同语言对拍：C++ 与 Go hash 结果一致</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <aside>
+    <div class="side-card">
+      <h3>调度语义（与并行 DAG 一致）</h3>
+      <ul>
+        <li>就绪即提交；Python 步骤与 Go 作业共享 <code>max_workers</code> 在途上限</li>
+        <li>job 规格变化 → key 变化 → 重跑；同规格复跑 → 直接跳过</li>
+        <li><code>max_workers=1</code> 与 <code>&gt;1</code> 的混血 key 一致，可互相续跑</li>
+        <li>失败 / WAITING 不跑排队的作业；恢复只补失败与未开始步骤</li>
+        <li>job 结果确定；<code>cache=True</code> 按含 job 的 key 跨 workdir 复用</li>
+      </ul>
+    </div>
+
+    <div class="side-card go">
+      <h3>实测（2026-12-31 · 16 核）</h3>
+      <table>
+        <tr><th>场景</th><th>结果</th></tr>
+        <tr><td>C++ hash 10M×10 ×8</td><td>顺序 0.852s → Go 8w <span class="num">0.203s</span> <span class="up">4.2×</span></td></tr>
+        <tr><td>C++ primes 40M ×4</td><td>顺序 0.647s → Go 4w <span class="num">0.423s</span> <span class="up">1.5×</span></td></tr>
+        <tr><td>Go 原生 hash ×8</td><td>1w 0.817s → 8w <span class="num">0.167s</span> <span class="up">4.9×</span></td></tr>
+        <tr><td>混合 DAG（4 C++ + 4 Go）</td><td><span class="num">0.196s</span>（plan→join）</td></tr>
+        <tr><td>幂等复跑（8 步已完成）</td><td><span class="num">0.072s</span> · 提交 <b>0</b> 次</td></tr>
+        <tr><td>编排开销（200 × sleep 0）</td><td><span class="num">0.50ms</span>/个（Python 空步 0.14ms）</td></tr>
+      </table>
+      <div class="honest"><b>诚实结论：</b>纯“Python 调 C++ 子进程”的编排，Python 线程池 0.124s 比混血 0.203s 更快——Go 多一次启动与协议往返。混血的价值在<b>统一并发池、Go 原生计算、C++ 重活与 Python 状态/幂等/审批的分工</b>，而不是替代线程池调子进程。</div>
+    </div>
+
+    <div class="side-card cpp">
+      <h3>边界（明确不做）</h3>
+      <ul>
+        <li>单机：不做多机 / 分布式，不监听端口</li>
+        <li>需本机 <code>g++</code> + <code>go</code> 构建 <code>hybrid/bin/</code>（产物不入库）；运行只需二进制</li>
+        <li>job 仅支持白名单 primes / hash / sleep，不是任意命令执行器</li>
+        <li>Python 步骤仍受 GIL、不做单步超时；C++ 超时由 Go 侧控制</li>
+        <li>Go 池生命周期由调用方管理，同时只服务一个 Runner；协议无版本协商</li>
+      </ul>
+    </div>
+  </aside>
+</main>
+
+<footer>
+  <div><span class="badge">v0.5.0</span><span class="files">src/taskflow/{runner 1033, hybrid 324, state 421, cache 159, trace 59, __init__ 31} 行 = 2027 行 · hybrid/{go_scheduler/main.go, cpp/cpu_worker.cpp, build.ps1, build.sh} · tests/test_hybrid.py（12）</span></div>
+  <div>docs/hybrid.md（协议 / job 规格 / 安全 / 基准 / 边界）　|　github.com/chen-aigc/agent-taskflow</div>
+</footer>
+</body>
+</html>

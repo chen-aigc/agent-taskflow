@@ -13,12 +13,14 @@
     · 每一步都落盘：宁可多写几个 KB，也不要重启后从头再跑
 """
 from .cache import Cache
+from .hybrid import GoScheduler
 from .runner import Runner, Step, StepResult, WAITING
 from .state import RunStore, TaskState
 from .trace import Trace
 
 __all__ = [
     "Cache",
+    "GoScheduler",
     "Runner",
     "RunStore",
     "Step",

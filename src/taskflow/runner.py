@@ -18,8 +18,10 @@ import hashlib
 import json
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
 
 from .cache import Cache, chain_fingerprint, fingerprint
+from .hybrid import normalize_job
 from .state import (
     STATUS_DONE, STATUS_FAILED, STATUS_RUNNING, STATUS_WAITING,
     RunStore, StepState, TaskState,
@@ -73,10 +75,20 @@ class Step:
         · 返回 WAITING 表示需要人工确认
     """
 
-    def __init__(self, name, fn, retries=1, fallback=None, description="", cache=False,
-                 needs=None):
+    def __init__(self, name, fn=None, retries=1, fallback=None, description="", cache=False,
+                 needs=None, job=None):
         self.name = name
         self.fn = fn
+        # 混血步骤：fn=None + job={kind: cpp|go|sleep, ...}，由 Runner 提交给 Go 并发池执行；
+        # 普通步骤仍是 fn 可调用。两者不能同时提供（避免“到底在哪执行”的歧义）。
+        if job is not None:
+            job = normalize_job(job)
+            if fn is not None:
+                raise ValueError("Step 不能同时提供 fn 和 job（job 步骤由 Go/C++ 执行）")
+            self.fn = None
+        elif not callable(fn):
+            raise ValueError("Step 需要可调用的 fn，或提供 job（Go/C++ 混血步骤）")
+        self.job = job
         self.retries = max(0, int(retries))
         self.fallback = fallback
         self.description = description
@@ -96,11 +108,11 @@ class Step:
 
 
 class Runner:
-    """顺序执行一组 Step，负责持久化与容错。"""
+    """执行一组 Step，负责持久化、容错与调度（顺序 / 单机并行 / 混血 Go+C++）。"""
 
     def __init__(self, steps, workdir, task_id="task", cache_dir=None, trace_path=None,
                  context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0,
-                 max_workers=1):
+                 max_workers=None, scheduler=None):
         self.steps = list(steps)
         seen = set()
         for s in self.steps:
@@ -127,7 +139,24 @@ class Runner:
         self.cache = (Cache(cache_dir, max_entries=cache_max_entries)
                       if cache_dir else None)
         self.lock_timeout = max(0.0, float(lock_timeout or 0.0))
-        self.max_workers = 1 if max_workers is None else int(max_workers)
+        self.scheduler = scheduler
+        self._has_jobs = any(getattr(s, "job", None) is not None for s in self.steps)
+        if self._has_jobs:
+            if scheduler is None:
+                raise ValueError("存在 job 步骤时必须传入 Runner(..., scheduler=GoScheduler(...))")
+            for s in self.steps:
+                if s.job is not None and s.job["kind"] == "cpp":
+                    cpp_bin = getattr(scheduler, "cpp_bin", None)
+                    if not cpp_bin:
+                        raise ValueError("cpp 步骤需要 GoScheduler(cpp_bin=...)")
+                    if not Path(str(cpp_bin)).is_file():
+                        raise ValueError("cpp_bin 不存在：%s" % cpp_bin)
+        if max_workers is None:
+            # 混血任务默认用 Go 池大小作为并发上限；其它模式保持默认 1（顺序）
+            self.max_workers = (max(1, int(getattr(scheduler, "workers", 1) or 1))
+                                if self._has_jobs else 1)
+        else:
+            self.max_workers = int(max_workers)
         if self.max_workers < 1:
             raise ValueError("max_workers 必须 ≥ 1")
         self.trace = Trace(trace_path)
@@ -146,6 +175,8 @@ class Runner:
             # 等锁期间持有者可能已经完成/推进了任务：拿到锁后必须重新读盘，
             # 否则用 __init__ 时的旧状态会重复执行已完成步骤（lock_timeout>0 时尤其明显）。
             self.state = self.store.load() or TaskState(task_id=self.task_id)
+            if self._has_jobs:
+                return self._run_hybrid_locked()
             if self.max_workers > 1:
                 return self._run_parallel_locked()
             return self._run_locked()
@@ -348,6 +379,343 @@ class Runner:
         # 4) 收尾
         if failed_error is None and waiting is None and len(done_idx) < n:
             failed_error = "并行调度未完成（存在未满足依赖的步骤）"
+        if failed_error is not None:
+            st.status = STATUS_FAILED
+            st.error = failed_error
+            st.cursor = len(done_idx)
+            st.approved_step = ""
+            st.waiting_input = {}
+            self.store.save(st)
+            self.store.event("failed", task=st.task_id, error=st.error)
+            return st
+        if waiting is not None:
+            widx, wpayload = waiting
+            st.status = STATUS_WAITING
+            st.waiting_step = steps[widx].name
+            st.approved_step = ""
+            st.waiting_input = {**wpayload, "approved": False, "note": ""}
+            st.cursor = widx
+            self.store.save(st)
+            return st
+        st.status = STATUS_DONE
+        st.cursor = n
+        st.waiting_step = ""
+        st.approved_step = ""
+        st.waiting_input = {}
+        self.store.save(st)
+        try:
+            info = self.store.compact(st)
+            self.trace.log("compact", steps=info.get("steps"),
+                           before=info.get("before"), after=info.get("after"))
+        except Exception as exc:  # noqa: BLE001
+            self.trace.log("compact_error", error=str(exc)[:200])
+        self.store.event("done", task=st.task_id,
+                         tokens=st.total_tokens(), cost_si=st.total_cost_si())
+        self.trace.log("done", tokens=st.total_tokens(), cost_si=st.total_cost_si())
+        return st
+
+    # ---------------- 混血调度（Python 编排 + Go 并发池 + C++ CPU） ----------------
+    def _run_hybrid_locked(self):
+        """Python 负责 DAG/key/journal/cache/审批；job 步骤提交给 Go 并发池，由 Go 拉起 C++/原生计算。
+
+        与并行模式同一套语义：有界在途（Python 步骤 + Go 作业合计 ≤ max_workers）、
+        依赖计数就绪队列 O(N+E)、needs=None 仍依赖全部前序、失败/WAITING 后停止提交并等在跑任务收尾。
+        job 步骤的 key 额外包含 job 规格（改参数会重跑）；同一混血调度下 max_workers=1 与 >1
+        的 key 一致，可互相续跑。journal/state/cache 仍由主线程单写者落盘。
+        """
+        import queue as queue_mod
+        import threading
+        from collections import deque
+
+        scheduler = self.scheduler
+        st = self.state
+        steps = self.steps
+        n = len(steps)
+        scheme = getattr(st, "key_scheme", 1)
+        if scheme != 2:
+            raise ValueError("混血模式只支持新格式任务（key_scheme=2）；旧任务请用 max_workers=1 且不带 job 步骤")
+        if st.status == STATUS_DONE:
+            st.cursor = 0
+            st.approved_step = ""
+            st.waiting_input = {}
+        if st.status == STATUS_WAITING:
+            self.trace.log("still_waiting", task=st.task_id, step=st.waiting_step)
+            return st
+        st.cursor = 0
+        st.status = STATUS_RUNNING
+        st.error = ""
+        self.store.save(st)
+        self.store.event("run_start", task=st.task_id, cursor=0,
+                         parallel=self.max_workers, hybrid=True)
+        ctx_fp = fingerprint({"context": self.context})
+        deps = [self._deps_of(i) for i in range(n)]
+        dependents = [[] for _ in range(n)]
+        for i, ds in enumerate(deps):
+            for d in ds:
+                dependents[d].append(i)
+        indeg = [len(ds) for ds in deps]
+        ready = deque(i for i in range(n) if indeg[i] == 0)
+        done_idx = set()
+        pending_py = {}       # idx -> None（Python 步骤在跑）
+        pending_go = {}       # job_id -> (idx, key, payload, attempt)（Go 作业在跑）
+        prefix = [None] * (n + 1)
+        prefix[0] = ctx_fp
+        waiting = None        # (idx, payload)
+        failed_error = None
+        trace = self.trace
+        events = queue_mod.Queue()
+        stop_pump = threading.Event()
+
+        def mark_done(idx):
+            done_idx.add(idx)
+            for d in dependents[idx]:
+                indeg[d] -= 1
+                if indeg[d] == 0:
+                    ready.append(d)
+
+        def chain_for(idx):
+            j = 0
+            while j < idx and prefix[j + 1] is None:
+                nm = steps[j].name
+                prefix[j + 1] = chain_fingerprint(prefix[j], nm,
+                                                  self._entry_data_fp(st.steps.get(nm)))
+                j += 1
+            return prefix[idx]
+
+        def key_for(idx):
+            step = steps[idx]
+            if step.needs is None:
+                base = {"step": step.name, "ctx": ctx_fp, "prior": chain_for(idx)}
+            else:
+                needed = []
+                for nm in step.needs:
+                    entry_n = st.steps.get(nm)
+                    needed.append((nm, self._entry_data_fp(entry_n) if entry_n is not None else None))
+                base = {"step": step.name, "ctx": ctx_fp, "needs": needed}
+            if step.job is not None:
+                base["job"] = step.job
+            return fingerprint(base)
+
+        def pump():
+            """把 Go 调度器的事件搬进统一事件队列（stdout 只有协议；stderr 由客户端保留尾部）。"""
+            while not stop_pump.is_set():
+                try:
+                    msg = scheduler.get_event(timeout=0.05)
+                except Exception as exc:  # noqa: BLE001
+                    events.put(("go_eof", str(exc)[:300]))
+                    return
+                if msg is None:
+                    continue
+                op = msg.get("op")
+                if op == "result":
+                    events.put(("go", msg))
+                elif op == "eof":
+                    events.put(("go_eof", "进程已退出（returncode=%s）" % msg.get("returncode")))
+                    return
+                elif op == "protocol_error":
+                    events.put(("go_protocol", str(msg.get("line", ""))[:300]))
+
+        def handle_done(idx, key, result, payload):
+            """处理一个已完成步骤；WAITING 记录到 waiting；返回错误字符串（序列化失败）或 None。"""
+            nonlocal waiting
+            step = steps[idx]
+            if result is WAITING:
+                if waiting is None:
+                    waiting = (idx, payload)
+                    self.store.event("wait", task=st.task_id, step=step.name)
+                    trace.log("wait", step=step.name)
+                return None
+            sr = result if isinstance(result, StepResult) else StepResult(data=result)
+            try:
+                data_fp, data_text = _data_fp_and_text(sr.data)
+            except (TypeError, ValueError, RecursionError) as exc:
+                return "%s: 结果不可 JSON 序列化（%s）" % (step.name, str(exc)[:200])
+            entry = StepState(key=key, ok=sr.ok, data=sr.data, attempts=sr.attempts,
+                              tokens=sr.tokens, cost_si=sr.cost_si, error=sr.error,
+                              ts=time.time(), source=sr.source).__dict__
+            entry["data_fp"] = data_fp
+            self.store.append_step(step.name, entry, data_text=data_text)
+            st.steps[step.name] = entry
+            self._clear_approval(st, step.name)
+            if self.cache is not None and step.cache and sr.ok and sr.source != "fallback":
+                try:
+                    self.cache.put(key, sr.data, tokens=sr.tokens)
+                except Exception as exc:  # noqa: BLE001  缓存只是优化
+                    trace.log("cache_error", step=step.name, error=str(exc)[:200])
+            self.store.event("step_ok", task=st.task_id, step=step.name,
+                             tokens=sr.tokens, cost_si=sr.cost_si, source=sr.source)
+            trace.log("step_ok", step=step.name, tokens=sr.tokens, source=sr.source)
+            return None
+
+        def record_job_success(idx, key, payload, sr):
+            nonlocal failed_error
+            step = steps[idx]
+            err = handle_done(idx, key, sr, payload)
+            if err:
+                if failed_error is None:
+                    failed_error = err
+                trace.log("step_fail", step=step.name, error=err)
+                return
+            mark_done(idx)
+
+        def submit_job(idx, key, payload, attempt):
+            step = steps[idx]
+            job_id = step.name          # 步骤名唯一；失败重试会等上次结果回来后再提交
+            pending_go[job_id] = (idx, key, payload, attempt)
+            try:
+                scheduler.submit_job(job_id, step.job)
+            except Exception as exc:  # noqa: BLE001
+                events.put(("go_submit_error", job_id, str(exc)[:300]))
+
+        def finish_job_failure(step, idx, key, payload, attempt, error):
+            nonlocal failed_error
+            if attempt <= step.retries:
+                trace.log("retry", step=step.name, attempt=attempt, error=error[:200])
+                submit_job(idx, key, payload, attempt + 1)
+                return
+            if step.fallback is not None:
+                trace.log("fallback", step=step.name, error=error[:200])
+                try:
+                    fb = step.fallback(payload)
+                    sr = fb if isinstance(fb, StepResult) else StepResult(data=fb)
+                    if not sr.source:
+                        sr.source = "fallback"
+                    sr.attempts = attempt
+                except Exception as exc:  # noqa: BLE001
+                    if failed_error is None:
+                        failed_error = "%s: %s" % (step.name, str(exc)[:300])
+                    trace.log("step_fail", step=step.name, error=failed_error)
+                    return
+                record_job_success(idx, key, payload, sr)
+                return
+            if failed_error is None:
+                failed_error = "%s: %s" % (step.name, error[:300])
+            trace.log("step_fail", step=step.name, error=failed_error)
+
+        def schedule_ready(idx, pool):
+            step = steps[idx]
+            payload = self._parallel_payload(st, idx)
+            key = key_for(idx)
+            prev = st.steps.get(step.name) or {}
+            if prev.get("ok") and prev.get("key") == key:
+                self._clear_approval(st, step.name)
+                trace.log("skip_done", step=step.name, key=key)
+                mark_done(idx)
+                return
+            if self.cache is not None and step.cache and self.cache.has(key):
+                cached = self.cache.get(key)
+                data_fp, data_text = _data_fp_and_text(cached)
+                entry = StepState(key=key, ok=True, data=cached, attempts=0,
+                                  tokens=0, cost_si=0, error="", ts=time.time(),
+                                  source="cache").__dict__
+                entry["data_fp"] = data_fp
+                self.store.append_step(step.name, entry, data_text=data_text)
+                st.steps[step.name] = entry
+                self._clear_approval(st, step.name)
+                self.store.event("step_ok", task=st.task_id, step=step.name,
+                                 tokens=0, cost_si=0, source="cache")
+                trace.log("cache_hit", step=step.name, key=key)
+                mark_done(idx)
+                return
+            if step.job is not None:
+                submit_job(idx, key, payload, 1)
+                return
+            pending_py[idx] = None
+
+            def run_py(idx=idx, key=key, payload=payload):
+                try:
+                    res = self._execute(steps[idx], payload, key)
+                    events.put(("py", idx, key, payload, res, None))
+                except Exception as exc:  # noqa: BLE001
+                    events.put(("py", idx, key, payload, None, str(exc)[:300]))
+
+            pool.submit(run_py)
+
+        with ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="taskflow") as pool:
+            pump_thread = threading.Thread(target=pump, name="taskflow-go-pump", daemon=True)
+            pump_thread.start()
+            try:
+                while True:
+                    # 1) 有界提交：Python 步骤 + Go 作业合计最多 max_workers 个在途
+                    while (failed_error is None and waiting is None and ready
+                           and (len(pending_py) + len(pending_go)) < self.max_workers):
+                        schedule_ready(ready.popleft(), pool)
+                    # 2) 没有在跑任务：完成 / 暂停 / 失败 / 死锁
+                    if not pending_py and not pending_go:
+                        if failed_error is not None or waiting is not None or len(done_idx) == n:
+                            break
+                        if ready:
+                            continue
+                        failed_error = "混血调度无可执行步骤（依赖未满足）"
+                        break
+                    # 3) 等下一个事件（Python 步骤完成 / Go 作业结果 / 故障）
+                    ev = events.get()
+                    etype = ev[0]
+                    if etype == "py":
+                        _, idx, key, payload, res, err = ev
+                        step = steps[idx]
+                        pending_py.pop(idx, None)
+                        if err is not None:
+                            if failed_error is None:
+                                failed_error = "%s: %s" % (step.name, err)
+                            trace.log("step_fail", step=step.name, error=failed_error)
+                            continue
+                        if res is WAITING:
+                            handle_done(idx, key, res, payload)   # 不 mark_done，等待人工后重跑该步
+                            continue
+                        herr = handle_done(idx, key, res, payload)
+                        if herr:
+                            if failed_error is None:
+                                failed_error = herr
+                            trace.log("step_fail", step=step.name, error=herr)
+                            continue
+                        mark_done(idx)
+                    elif etype == "go":
+                        msg = ev[1]
+                        job_id = msg.get("id", "")
+                        ent = pending_go.pop(job_id, None)
+                        if ent is None:
+                            trace.log("go_unexpected_result", id=job_id)
+                            continue
+                        idx, key, payload, attempt = ent
+                        step = steps[idx]
+                        if not msg.get("ok"):
+                            finish_job_failure(step, idx, key, payload, attempt,
+                                               msg.get("error") or "Go job 失败")
+                            continue
+                        try:
+                            data = json.loads(msg.get("output") or "")
+                        except Exception as exc:  # noqa: BLE001
+                            finish_job_failure(step, idx, key, payload, attempt,
+                                               "job 输出不是合法 JSON: %s" % str(exc)[:150])
+                            continue
+                        sr = StepResult(data=data, source="hybrid:%s" % step.job["kind"])
+                        sr.attempts = attempt
+                        record_job_success(idx, key, payload, sr)
+                    elif etype == "go_submit_error":
+                        job_id, error = ev[1], ev[2]
+                        ent = pending_go.pop(job_id, None)
+                        if ent is None:
+                            continue
+                        idx, key, payload, attempt = ent
+                        finish_job_failure(steps[idx], idx, key, payload, attempt, error)
+                    elif etype == "go_eof":
+                        # Go 进程意外退出：所有在途作业按失败处理（已完成的已入库），
+                        # 不再提交新步骤；等在跑的 Python 步骤收尾后落 failed。
+                        if failed_error is None:
+                            failed_error = "Go 调度器意外退出：%s" % ev[1]
+                        pending_go.clear()
+                    elif etype == "go_protocol":
+                        if failed_error is None:
+                            failed_error = "Go 协议错误（stdout 混入非 JSON 行）：%s" % ev[1]
+                        pending_go.clear()
+            finally:
+                stop_pump.set()
+                pump_thread.join(timeout=1.0)
+
+        # 4) 收尾（与并行模式一致）
+        if failed_error is None and waiting is None and len(done_idx) < n:
+            failed_error = "混血调度未完成（存在未满足依赖的步骤）"
         if failed_error is not None:
             st.status = STATUS_FAILED
             st.error = failed_error

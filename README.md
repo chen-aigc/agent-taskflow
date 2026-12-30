@@ -1,7 +1,7 @@
 # taskflow —— 通用 Agent 运行时（单机版）
 
 > 把「多步任务 + 崩溃恢复 + 重试 + 降级 + 人工确认 + 成本记账 + 轨迹」抽成 **零依赖的公共设施**。
-> 约 1,330 行纯 Python（标准库），一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
+> 约 2,030 行 Python（标准库）+ 可选 Go/C++ 混血组件，一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
 
 > 📦 独立包名：`agent-taskflow`，导入名：`taskflow`。
 > 源自 [manju-pipeline](https://github.com/chen-aigc/manju-pipeline) 的 `core/taskflow`（漫剧管线与狼人杀多 Agent 实验台共用）。
@@ -26,10 +26,11 @@
 
 > 5 层：调用方 → 对外 API → Runner 主循环 → 四个模块 → 落盘；底部是 5 态状态机与行为保证。
 > 可编辑源：`docs/architecture.html`（改完用浏览器打开截图即可，PNG 为 2× 高清）。
+> 混血扩展（Python 编排 → Go 并发执行池 → C++ CPU worker）的分层、协议、job 规格与基准见 `docs/hybrid.md`。
 
 ## 特性
 
-- **纯标准库**：`cache.py / state.py / trace.py / runner.py`，约 1,330 行，无第三方依赖
+- **纯标准库**：`cache.py / state.py / trace.py / hybrid.py / runner.py`，约 2,030 行，无第三方依赖（Go/C++ 是可选的混血组件）
 - **状态机极小**：`pending → running → done / waiting / failed`，没有玄学
 - **崩溃安全**：`state.json`（任务级小字段）原子写；每步结果追加进 `steps.jsonl` journal（一行 fsync，只追加不重写）；journal 尾部半行忽略，坏 `state.json` 当作没有状态不抛异常
 - **幂等**：同输入重跑已完成步骤直接跳过；输入变了自动重跑
@@ -38,6 +39,7 @@
 - **按需依赖（`Step(needs=[...])`）**：只把指定前序步骤的结果放进 `payload["prior"]`，`needs=[]` 不取前序、`needs=None` 兼容旧行为（全部前序）；key 只依赖声明的 needs + context，payload 更小、无关步骤变化不触发重跑
 - **单写者锁**：同一 workdir 同时只允许一个 Runner 运行（OS 文件锁，进程崩溃自动释放）；`lock_timeout=0` 时并发的第二个 Runner 立即抛 `RuntimeError`，设 `lock_timeout>0` 则最多等这么久，不再静默覆盖/丢行
 - **单机并行 DAG（`max_workers=N`）**：`Step(needs=[...])` 表达依赖，就绪步骤用 `ThreadPoolExecutor` 并行执行，支持 fan-out / fan-in join；`needs=[]` 无依赖、`needs=None` 仍依赖全部前序（串行）。key 与顺序模式一致（顺序↔并行可互相续跑）；worker 只跑步骤函数，journal/state 仍由主线程单写者落盘
+- **混血执行（Python 编排 + Go 并发 + C++ CPU）**：`Step(..., fn=None, job={...})` 把 CPU 重活交给常驻 Go worker 池（`GoScheduler`），Go 并发拉起 C++ `cpu_worker`（或跑 Go 原生计算）；Python 仍负责 DAG/key/journal/缓存/审批/重试。详见 `docs/hybrid.md`
 - **成本内建**：`StepResult(tokens=..., cost_si=...)`；任务级 `total_tokens() / total_cost_si()`；金额用整数（1 元 = 100 万微元），避免浮点误差
 - **缓存**：`Step(..., cache=True)` 的步骤，`Runner(cache_dir=...)` 会按输入指纹自动命中缓存（跨 workdir / 状态丢失后也能复用；命中时 tokens 记 0、`source="cache"`；**默认不缓存**，有副作用或人工确认的步骤不要开；fallback 结果不缓存）；可选 `cache_max_entries=N` 做 FIFO 淘汰（墓碑 + 自动/手动 `Cache.compact()`），缓存不再只增不减
 - **轨迹**：`Trace` 写 JSONL；`RunStore.events()` 读事件流
@@ -83,7 +85,35 @@ r.run()                # → done
 
 完整可跑示例：`python examples/demo.py`（重试 → 暂停 → 人工确认 → 新 Runner 从磁盘恢复 → 再跑零调用）。
 
-## 行为保证（都有测试钉死，55 个用例）
+## 混血模式（Python 编排 → Go 并发池 → C++ CPU）
+
+![taskflow 混血架构](docs/hybrid_architecture.png)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File hybrid\build.ps1   # 构建到 hybrid/bin/（需要 g++、go）
+python examples\hybrid_demo.py
+```
+
+```python
+from taskflow import GoScheduler, Runner, Step, StepResult
+
+steps = [
+    Step("plan", lambda p: StepResult(data={"n": 5000000}), needs=[]),
+    Step("p1", None, needs=["plan"], job={"kind": "cpp", "mode": "primes", "n": 2000000}),
+    Step("p2", None, needs=["plan"], job={"kind": "cpp", "mode": "primes", "n": 3000000}),
+    Step("h1", None, needs=["plan"], job={"kind": "go", "op": "hash", "size": 5000000, "rounds": 4}),
+    Step("merge", lambda p: StepResult(data={"n": len(p["prior"])}), needs=["p1", "p2", "h1"]),
+]
+
+with GoScheduler("hybrid/bin/go_scheduler.exe",
+                 cpp_bin="hybrid/bin/cpu_worker.exe", workers=4) as sched:
+    r = Runner(steps, workdir="runs/hybrid-1", scheduler=sched, max_workers=4)
+    print(r.run().status, r.result_of("merge"))
+```
+
+job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`cpp primes <N>`、`cpp hash <size> <rounds>`、`go hash`、`sleep`；C++/Go 输出确定性 JSON，耗时只留在协议信封里（不进 `data`，不破坏幂等 key）。混合 DAG 的并发上限是 **Python 步骤 + Go 作业合计 ≤ `max_workers`**，Go 池大小由 `GoScheduler(workers=...)` 决定；失败/WAITING 后停止提交并等在跑任务收尾，语义与并行模式一致。
+
+## 行为保证（都有测试钉死，67 个用例）
 
 | 场景 | 行为 |
 |---|---|
@@ -105,6 +135,9 @@ r.run()                # → done
 | `Step(needs=[...])` | 只把指定前序步骤结果放进 prior；校验必须是前面的已知步骤（禁止自引用/前向引用/重复/字符串单值）；`needs=None` 保持旧行为 |
 | 并行 DAG（`max_workers>1`） | 依赖全部就绪才执行；同时最多 `max_workers` 个步骤在跑；join 步骤等齐所有依赖；`needs=None` 步骤仍串行；键与顺序模式相同可互相续跑 |
 | 并行失败/等待 | 有界在途（最多 `max_workers` 个在跑，其余留在就绪队列）；某步抛异常/返回 WAITING 后不再提交新步骤，只等在跑步骤收尾并记录已完成；恢复/approve 后已完成跳过、只补跑失败/等待/未开始步骤 |
+| 混血 job 步骤 | `Step(name, None, job={...})` 必须带 `scheduler=GoScheduler(...)`；提交给 Go 池并发执行；job 规格变化会改变 key 并重跑；成功 `source="hybrid:cpp|go|sleep"`，`data` 为 C++/Go 输出的 JSON |
+| 混血失败/重试/降级 | C++ 非零退出/超时/坏输出 → 按 `retries` 重新提交 → `fallback(payload)` → 否则 `failed`；有界在途下失败后未提交的排队作业不会执行；恢复只补跑失败/未开始步骤 |
+| 混血并发/审批/缓存 | Go 池并发受 `workers` 限制（sleep 8×0.12s：4 workers 0.3s 档 vs 1 worker ~1s 档）；Python 步骤 WAITING 前不提交依赖作业；`cache=True` 的 job 步骤跨 workdir 命中且 `tokens=0`；`max_workers=1` 与 `>1` key 一致可互相续跑 |
 | workdir 并发 | 跑的过程中持有 OS 独占锁；第二个 Runner `run()` 立即 `RuntimeError`；完成/WAITING/失败后释放，进程崩溃由 OS 释放 |
 | events 裁剪 | `RunStore.trim_events(keep_last=N)` 流式保留最近 N 条并原子重写（可选手动调用，不自动删） |
 | 新任务格式（`key_scheme=2`） | `state.json` 只存任务级字段；每步数据追加进 `steps.jsonl`（含 data/data_fp）；加载时重放 journal（尾部半行跳过），增量指纹链 |
@@ -112,12 +145,12 @@ r.run()                # → done
 | 旧任务格式（无 `key_scheme`） | 按 scheme=1 处理：旧 key 算法 + 内联 `state.json`，升级不强制重跑；新增步骤照常执行 |
 
 ```bash
-python -m pytest tests -q      # 55 passed
+python -m pytest tests -q      # 67 passed（缺 g++/go 时混血 12 条 skip）
 ```
 
 ## 性能（2026-12-30 优化前后实测）
 
-同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.4.1：
+同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.5.0：
 
 | 负载 | 优化前 | 默认（fsync=True） | 极致档（fsync=False） |
 |---|---:|---:|---:|
@@ -130,6 +163,8 @@ python -m pytest tests -q      # 55 passed
 | 200 个串行 WAITING gate | 5.70s | 4.07s | **1.33s** |
 
 默认档每步成本接近线性（约 3ms/步，主要是 journal 一次 fsync）；`fsync=False` 快速档去掉逐步 fsync（进程被杀仍可恢复，掉电可能丢尾部、重跑补齐）。DONE 自动 compact 把反复重跑的 journal 压回每步一行（无重复行时跳过重写，50MB 大结果不会每次重写）。细节、剩余边界与复现方式见 `docs/performance.md`。
+
+**混血基准（2026-12-31，`benchmarks/hybrid_bench.py`，16 核）**：C++ hash 10M×10 ×8：顺序 0.852s → Python 线程池 0.124s → 混血 Go 8 workers **0.203s**（vs 顺序 4.2×）；C++ primes 40M ×4：0.647s → 0.334s → **0.423s**（vs 顺序 1.5×）；Go 原生 hash ×8：1/2/4/8 workers = 0.817/0.447/0.258/**0.167s**；混合 DAG（4 C++ + 4 Go → join）0.196s；幂等复跑 8 步 0.072s、Go 提交 0 次。**诚实说明**：纯“Python 调 C++ 子进程”场景，Go 多一跳（启动+协议）反而比 Python 线程池稍慢（0.203 vs 0.124s）；混血的价值是统一并发池 + Go 原生计算 + C++ CPU + Python 状态/幂等/审批。完整分析与边界见 `docs/hybrid.md`。
 
 ## 状态机
 
@@ -144,12 +179,12 @@ pending ──run()──> running ──全部步骤完成──> done
 
 | 概念 | 作用 | 一句话 |
 |---|---|---|
-| `Step` | 一个可重跑的步骤 | 普通函数：输入字典 → `StepResult` + 成本 |
-| `Runner` | 顺序/并行 DAG + 容错 + 持久化 | 负责重试/降级/跳过/暂停/并行调度 |
+| `Step` | 一个可重跑的步骤 | 普通函数：输入字典 → `StepResult` + 成本；或 `fn=None, job={...}` 交给 Go/C++ |
+| `Runner` | 顺序/并行/混血 DAG + 容错 + 持久化 | 负责重试/降级/跳过/暂停/并行/混血调度 |
 | `RunStore` | `state.json`（原子写）+ `events.jsonl` | 崩溃后能接着跑的关键 |
 | `Cache` / `Trace` | 动作缓存 + 轨迹 | 贵的调用只花一次；每步都有记录 |
 
-`Runner(steps, workdir, task_id="task", cache_dir=None, trace_path=None, context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0, max_workers=1)`；`r.run()`；`r.approve(note="")`；`r.result_of(name)`；`r.cost_summary()`。
+`Runner(steps, workdir, task_id="task", cache_dir=None, trace_path=None, context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0, max_workers=None, scheduler=None)`；`r.run()`；`r.approve(note="")`；`r.result_of(name)`；`r.cost_summary()`。`Step(name, fn=None, retries=1, fallback=None, description="", cache=False, needs=None, job=None)`；`GoScheduler(go_bin, cpp_bin=None, workers=None, job_timeout_ms=600000)`。
 
 ## 为什么不直接用 Temporal / LangGraph
 
@@ -161,13 +196,14 @@ pending ──run()──> running ──全部步骤完成──> done
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 1,330 行） |
+| 学习/维护成本 | 高 | 中 | 低（约 2,030 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 本包够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已隔离在 `Runner` 后面。
 
 ## 边界（明确不做）
 
 - 并行是**单机线程池 DAG**（`max_workers`）：依赖只能用 `Step(needs)` 指向写在前面的步骤（不能前向引用/成环）；`needs=None` 依赖全部前序仍串行；不做多机调度、单步超时/强制取消、优先级/抢占；CPU 密集型步骤请把重活交给子进程/外部服务（GIL）；
+- 混血模式是**单机 + 常驻 Go 进程 + 每个 C++ 作业一个子进程**：需要本机 `g++`/`go` 构建 `hybrid/bin/`（产物不入库）；Python 侧仍纯标准库，但 job 步骤必须带 `scheduler`；`GoScheduler` 生命周期由调用方管理、同一时刻只服务一个 Runner；job 只支持白名单 primes/hash/sleep，不是任意命令执行器；C++ 超时由 Go 侧 `job_timeout_ms` 控制（默认 10 分钟），Python 步骤不做单步超时；不做多机/分布式、不做 Go 池的跨 Runner 共享/自动重启；job 输出走管道整行回传，大产物请只回路径；key 只含 job 规格不含 C++/Go 二进制版本，改 worker 实现要清缓存或换 cache_dir；
 - 不支持跨机器调度 —— 需要时换框架，不硬造；
 - 不做单步超时 —— 交给 LLM client / 外部任务自己处理；
 - `state.json` 不是数据库 —— 单写者、单任务目录；多人并发要换存储。
@@ -193,15 +229,21 @@ pending ──run()──> running ──全部步骤完成──> done
 taskflow/
 ├─ src/taskflow/
 │  ├─ __init__.py     导出 Cache / Runner / RunStore / Step / StepResult / TaskState / Trace / WAITING
-│  ├─ runner.py       Step / StepResult / Runner / WAITING
+│  ├─ runner.py       Step / StepResult / Runner / WAITING / 并行与混血调度
+│  ├─ hybrid.py       GoScheduler / job 规格校验与协议翻译
 │  ├─ state.py        TaskState / RunStore / 原子写 / 状态常量
 │  ├─ cache.py        指纹 / Cache
 │  └─ trace.py        Trace（JSONL）
 ├─ tests/test_runtime.py   55 个用例
+├─ tests/test_hybrid.py    12 个混血用例（缺 g++/go 时 skip）
 ├─ examples/demo.py        4 步演示（重试/人工/续跑/幂等）
+├─ examples/hybrid_demo.py 混血演示（Python 编排 → Go → C++）
 ├─ docs/design.md          设计说明（一页讲清）
 ├─ docs/performance.md     性能优化前后对比 / 上限与边界 / 复现方法
+├─ docs/hybrid.md          混血架构：分层、协议、job 规格、安全、基准、边界
 ├─ benchmarks/bench.py     同一份基准脚本（基线 vs 优化）
+├─ benchmarks/hybrid_bench.py 混血对比基准
+├─ hybrid/                 Go 并发执行池 + C++ CPU worker + 构建脚本（产物 hybrid/bin/ 不入库）
 ├─ pyproject.toml
 ├─ LICENSE (MIT)
 └─ README.md
@@ -211,5 +253,5 @@ taskflow/
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
-- 状态格式（v0.4.1）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列）。
+- 状态格式（v0.5.0）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs` 与 `job`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列），`Runner(scheduler=GoScheduler(...))` 支持 Python 编排 + Go 并发 + C++ CPU 的混血执行。
 - 许可：MIT。

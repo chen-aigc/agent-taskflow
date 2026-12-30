@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """通用 Agent 运行时：一页讲清为什么这么设计、怎么用、边界在哪。
 
-> 代码在 `src/taskflow/`，一个演示脚本 60 秒能跑完：
-> `python examples/demo.py`
+> 代码在 `src/taskflow/`；普通演示 `python examples/demo.py`，混血演示（Python 编排 → Go 并发池 → C++ CPU）`python examples/hybrid_demo.py`。
 
 ---
 
@@ -33,7 +32,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | 概念 | 作用 | 一句话 |
 |---|---|---|
 | `Step` | 一个可重跑的步骤 | 普通函数：输入字典 → 结果 + 成本 |
-| `Runner` | 顺序 / 并行 DAG + 容错 + 持久化 | 负责重试/降级/跳过/暂停/线程池调度 |
+| `Runner` | 顺序 / 并行 / 混血 DAG + 容错 + 持久化 | 负责重试/降级/跳过/暂停/线程池/Go 并发池调度 |
 | `RunStore` | `state.json`（任务级小字段·原子写）+ `steps.jsonl`（每步结果追加 journal）+ `events.jsonl` | 崩溃后能接着跑的关键；每步 O(当前数据量) |
 | `Cache` / `Trace` | 动作缓存 + 轨迹 | 贵的调用只花一次；每步都有记录 |
 
@@ -83,6 +82,9 @@ r.run()                    # → done
 events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N 条并原子重写
 并行 DAG            Runner(..., max_workers=N)：按 Step(needs) 依赖就绪即跑（fan-out/fan-in），needs=None 仍依赖全部前序；key 与顺序模式一致
 并行失败/等待       有界在途（≤max_workers）；抛异常/WAITING 后停提交、只等在跑收尾并记录已完成，最终 failed/WAITING；approve 后跳过已完成只补跑剩余
+混血                 Step(name, fn=None, job={kind: cpp|go|sleep, ...})：job 提交给常驻 Go 池并发执行（C++ 子进程或 Go 原生计算）；Python 仍管 DAG/key/journal/缓存/审批
+混血失败/重试         Go 返回 ok=false（C++ 非零退出/超时/坏输出）按 retries 重新提交 → fallback(payload) → failed；有界在途同样不跑排队作业
+混血 key             job 规格（规范化后的白名单字段）进 key：改 N/size/rounds 会重跑；max_workers=1 与 >1 key 一致；纯 Python 步骤 key 与并行模式一致
 状态损坏/类型不对    当作没有状态；步骤 data 不可 JSON 化记 failed（不把状态留在 running）
 ```
 
@@ -107,7 +109,7 @@ events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N �
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 1,330 行） |
+| 学习/维护成本 | 高 | 中 | 低（约 2,030 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；
 团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
@@ -116,6 +118,7 @@ events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N �
 
 ```
 · 并行是单机线程池 DAG（max_workers）：needs 只能指向写在前面的步骤（无环）；needs=None 仍串行；不做多机/单步超时/抢占；CPU 密集重活交给子进程/外部服务
+· 混血是单机常驻 Go 池 + 每作业一个 C++ 子进程：需要本机 g++/go 构建 hybrid/bin/（产物不入库）；GoScheduler 由调用方管理、同时只服务一个 Runner；job 只支持白名单 primes/hash/sleep（不接受任意 argv/shell）；C++ 超时由 Go 侧 job_timeout_ms 控制；Python 步骤仍受 GIL；协议为内部 JSON Lines，无版本协商
 · 不支持跨机器调度 —— 需要时换框架，不硬造
 · 不做单步超时 —— 交给 LLM client / 外部任务自己处理
 · state.json 不是数据库 —— 单写者、单任务目录；多人并发要换存储
@@ -152,11 +155,17 @@ cli.py --cache-dir：同一局重放 → 零调用、结果一致（实测 28 �
 ```
 src/taskflow/__init__.py   导出
 src/taskflow/runner.py     Step / Runner / StepResult / WAITING
+src/taskflow/hybrid.py     GoScheduler / job 规格校验与协议翻译
 src/taskflow/state.py      TaskState / RunStore（state.json 原子写 + steps.jsonl 追加 journal）
 src/taskflow/cache.py      Cache（含旧格式兼容）
 src/taskflow/trace.py      Trace（JSONL 轨迹）
 tests/test_runtime.py                55 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存（含上限淘汰）/journal/compact/fsync/深嵌套/needs/并发锁（含 timeout）/events 裁剪/并行 DAG（含有界在途）/旧格式兼容
+tests/test_hybrid.py                 12 个用例：端到端 DAG/哈希对拍/Go 池与 C++ 并发/重试降级/有界失败/规格变更重跑/WAITING/顺序并行 key/缓存/校验/协议失败
 benchmarks/bench.py                  同一负载基准（基线 commit 6b26899 vs 当前）
+benchmarks/hybrid_bench.py           混血基准（顺序 vs Python 线程池 vs Go 池；Go 原生扩展；幂等复跑；编排开销）
 docs/performance.md                  优化前后对比、剩余上限、复现方法
+docs/hybrid.md                       混血架构/协议/安全/基准/边界
 examples/demo.py                     4 步任务的完整演示
+examples/hybrid_demo.py              混血演示
+hybrid/                              Go 并发执行池 + C++ CPU worker + 构建脚本（产物 hybrid/bin/ 不入库）
 ```

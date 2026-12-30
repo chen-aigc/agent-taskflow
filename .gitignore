@@ -1,7 +1,8 @@
-﻿__pycache__/
+__pycache__/
 *.pyc
 *.egg-info/
 .pytest_cache/
 build/
 dist/
 runs/
+hybrid/bin/

@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.4.1（上一行全部 + `Runner(max_workers=N)` 单机并行 DAG，有界在途 + O(N+E) 就绪队列）
+> 优化：v0.5.0（上一行全部 + 混血执行：Python 编排 + Go 并发池 + C++ CPU worker，见 `docs/hybrid.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -113,6 +113,29 @@
 
 > 并行边界：`max_workers>1` 仅支持新格式任务（key_scheme=2）；`needs` 只能引用写在前面的步骤（无环）；不做多机、单步超时/强制取消、优先级抢占；CPU 密集步骤应把重活交给子进程/外部服务（Python GIL）。结果落盘（journal/state/cache）仍由主线程单写者完成，worker 只执行 `step.fn` 与写线程安全的 trace。
 
+## 五·七、混血基准（v0.5.0，feat/hybrid-go-cpp，2026-12-31）
+
+环境：Windows / 16 核 / g++ 16.2.0 `-O3 -std=c++17` / Go 1.23.4；`python benchmarks/hybrid_bench.py --repeat 3`（中位数，`fsync=False`）。同一批 C++ 重活对比三种跑法：
+
+| 场景 | Python 顺序调 C++ | Python 线程池 | 混血 Go 池 | 混血 vs 顺序 |
+|---|---:|---:|---:|---:|
+| C++ primes 40M × 4（4 workers） | 0.647s | 0.334s | **0.423s** | 1.53× |
+| C++ hash 10M×10 × 8（8 workers） | 0.852s | 0.124s | **0.203s** | 4.20×（vs 线程池 0.61×） |
+| Go 原生 hash 10M×10 × 8，workers 1/2/4/8 | — | — | 0.817 / 0.447 / 0.258 / **0.167s** | Go 池 8 vs 1 = 4.9× |
+| 混合 DAG：plan → 4 C++ primes(20M) + 4 Go hash → join | — | — | **0.196s** | 结果 8 作业、C++/Go hash 一致 |
+| 幂等复跑（8 步已完成任务） | — | — | **0.072s**，提交 0 次 | 零执行 |
+| 编排开销：200 个 Go sleep(0) vs 200 个 Python 空步骤 | — | — | 0.101s（0.50ms/个） vs 0.029s（0.14ms/个） | Go 路径多约 0.36ms/个 |
+| 端到端 demo（4 C++ primes + C++ hash + Go hash + 2 Python 步） | — | — | **0.136s**；复跑 0.058s / 0 提交 | `total_primes=997408`，hash 都是 `f64cb7694993ff25` |
+
+结论与边界：
+- C++ CPU 并行有效：hash（CPU 密集）8 并发约 4.2×；primes（筛法更吃内存带宽）4 并发约 1.5×。Go 原生 hash 在池内 1→8 workers 约 4.9×，且与 C++ 版结果逐位一致（测试对拍）。
+- **纯 subprocess 编排场景，混血不比 Python 线程池快**（hash 8 作业：0.203s vs 0.124s）：Go 启动约 40–60ms + 多一跳 JSON 协议；混血价值在统一并发池、Go 原生计算与 C++ 重活、Python 状态/幂等/审批的分工，不是替代线程池调子进程。
+- 并发上限：Python 步骤 + Go 作业合计 ≤ `max_workers`；Go 池容量 `GoScheduler(workers=N)`（默认 CPU 核数）；C++ 每个作业一个子进程，超时 `job_timeout_ms`（默认 10 分钟）由 Go 杀掉进程。
+- 失效语义：C++ 非零退出/超时/输出非 JSON → `retries` 重新提交 → `fallback` → `failed`；失败/WAITING 后不提交排队作业（FakeScheduler 精确测试：10 步 workers=2、首步失败只提交 2 个）。
+- 幂等：job 规格进 key；已完成任务重跑不调 Go/C++；`cache=True` 跨 workdir 命中；顺序（max_workers=1）与并行（>1）混血 key 一致。
+- 协议/安全：JSON Lines，stdout 只写协议、stderr 只留日志；job 白名单 primes/hash/sleep，C++ 二进制绝对路径，Go 直接 exec 不经 shell、不传任意 argv。
+- 仍未做：多机/分布式、Go 池跨 Runner 共享/自动重启、Python 步骤单步超时、二进制入库、C++ 二进制版本进 key。
+
 ## 六、复现
 
 ```bash
@@ -121,4 +144,9 @@ git worktree add /tmp/taskflow-old 6b26899      # 或 git archive 导出
 python benchmarks/bench.py /tmp/taskflow-old/src baseline /tmp/before.json
 python benchmarks/bench.py src optimized /tmp/after.json
 python benchmarks/bench.py src fast /tmp/fast.json fast   # fsync=False 极致档
+
+# 混血基准（先构建 Go/C++）
+powershell -ExecutionPolicy Bypass -File hybrid\build.ps1   # 或 sh hybrid/build.sh
+python benchmarks/hybrid_bench.py --repeat 3
+python examples/hybrid_demo.py
 ```
