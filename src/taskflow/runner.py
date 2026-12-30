@@ -23,6 +23,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from .cache import Cache, chain_fingerprint, fingerprint
 from .hybrid import normalize_job
+from .jobs import BUILTIN_KINDS
 from .py_scheduler import PyScheduler
 from .state import (
     STATUS_DONE, STATUS_FAILED, STATUS_RUNNING, STATUS_WAITING,
@@ -797,8 +798,13 @@ class Runner:
                             finish_job_failure(step, idx, key, payload, attempt,
                                                "job 输出不是合法 JSON: %s" % str(exc)[:150])
                             continue
-                        engine = "python" if getattr(scheduler, "backend", "go") == "python" else "hybrid"
-                        sr = StepResult(data=data, source="%s:%s" % (engine, step.job["kind"]))
+                        kind = step.job["kind"]
+                        if kind in BUILTIN_KINDS:
+                            engine = ("python" if getattr(scheduler, "backend", "go") == "python"
+                                      else "hybrid")
+                        else:
+                            engine = "native"
+                        sr = StepResult(data=data, source="%s:%s" % (engine, kind))
                         sr.attempts = attempt
                         record_job_success(idx, key, payload, sr)
                     elif etype == "go_submit_error":

@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestHashKnownVector(t *testing.T) {
@@ -48,10 +51,17 @@ func TestPrimesKnownValues(t *testing.T) {
 }
 
 func TestRunJobValidation(t *testing.T) {
+	t.Setenv("TF_NATIVE_HELPER", "1")
+	nativeSpecJSON := func(mode string, extra ...string) json.RawMessage {
+		argv := append([]string{os.Args[0], "-test.run=^TestNativeHelperProcess$", "--", mode}, extra...)
+		b, _ := json.Marshal(map[string]any{"argv": argv, "timeout_ms": 5000, "max_output": 1 << 20})
+		return json.RawMessage(b)
+	}
 	good := []job{
 		{ID: "p1", Kind: "primes", Spec: json.RawMessage(`{"n":1000,"timeout_ms":5000}`)},
 		{ID: "h1", Kind: "hash", Spec: json.RawMessage(`{"size":64,"rounds":2,"timeout_ms":5000}`)},
 		{ID: "s1", Kind: "sleep", Spec: json.RawMessage(`{"ms":0,"timeout_ms":5000}`)},
+		{ID: "n1", Kind: "custom_ok", Spec: nativeSpecJSON("ok")},
 	}
 	for _, j := range good {
 		r := runJob(j)
@@ -71,6 +81,11 @@ func TestRunJobValidation(t *testing.T) {
 		{ID: "b5", Kind: "hash", Spec: json.RawMessage(`{"size":1,"rounds":0}`)},
 		{ID: "b6", Kind: "sleep", Spec: json.RawMessage(`{"ms":-1}`)},
 		{ID: "b7", Kind: "primes", Spec: json.RawMessage(`not-json`)},
+		{ID: "b8", Kind: "custom_fail", Spec: nativeSpecJSON("fail")},
+		{ID: "b9", Kind: "custom_bad", Spec: nativeSpecJSON("bad")},
+		{ID: "b10", Kind: "custom_flood", Spec: json.RawMessage(
+			`{"argv": [` + mustJSON(os.Args[0]) + `,"-test.run=^TestNativeHelperProcess$","--","flood"],"timeout_ms":5000,"max_output":4096}`)},
+		{ID: "b11", Kind: "custom_badexit", Spec: json.RawMessage(`{"argv":["/nonexistent/tf_worker_xyz"],"timeout_ms":5000}`)},
 	}
 	for _, j := range bad {
 		r := runJob(j)
@@ -78,6 +93,26 @@ func TestRunJobValidation(t *testing.T) {
 			t.Fatalf("runJob(%s) should fail with error: %+v", j.ID, r)
 		}
 	}
+	if r := runJob(good[3]); !strings.Contains(r.Output, `"value":42`) {
+		t.Fatalf("native output unexpected: %q", r.Output)
+	}
+	if r := runJob(bad[0]); !strings.Contains(r.Error, "不支持的 job kind") {
+		t.Fatalf("unknown kind error unexpected: %q", r.Error)
+	}
+	if r := runJob(bad[7]); !strings.Contains(r.Error, "native 退出码 3") || !strings.Contains(r.Error, "boom") {
+		t.Fatalf("native nonzero error unexpected: %q", r.Error)
+	}
+	if r := runJob(bad[8]); !strings.Contains(r.Error, "native 输出不是合法 JSON") {
+		t.Fatalf("native bad-json error unexpected: %q", r.Error)
+	}
+	if r := runJob(bad[9]); !strings.Contains(r.Error, "native 输出超过限制") {
+		t.Fatalf("native flood error unexpected: %q", r.Error)
+	}
+}
+
+func mustJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
 func TestRunJobTimeouts(t *testing.T) {
@@ -93,6 +128,44 @@ func TestRunJobTimeouts(t *testing.T) {
 	if r.OK || !strings.Contains(r.Error, "primes 超时（20ms）") {
 		t.Fatalf("primes timeout: ok=%v err=%q", r.OK, r.Error)
 	}
+	t.Setenv("TF_NATIVE_HELPER", "1")
+	nb := nativeSpecJSONForTest("sleep", 200)
+	r = runJob(job{ID: "n", Kind: "custom_sleep", Spec: nb})
+	if r.OK || !strings.Contains(r.Error, "native 超时（200ms）") {
+		t.Fatalf("native timeout: ok=%v err=%q", r.OK, r.Error)
+	}
+}
+
+// TestNativeHelperProcess 是 native worker 的测试替身：由 runNative 以子进程方式再次启动本测试二进制。
+func TestNativeHelperProcess(t *testing.T) {
+	if os.Getenv("TF_NATIVE_HELPER") != "1" {
+		return
+	}
+	mode := os.Args[len(os.Args)-1]
+	switch mode {
+	case "ok":
+		fmt.Println(`{"ok":true,"value":42}`)
+	case "fail":
+		fmt.Fprintln(os.Stderr, "boom")
+		os.Exit(3)
+	case "bad":
+		fmt.Println("not-json")
+	case "flood":
+		chunk := strings.Repeat("x", 64*1024)
+		for i := 0; i < 32; i++ {
+			fmt.Print(chunk)
+		}
+	case "sleep":
+		time.Sleep(5 * time.Second)
+		fmt.Println(`{"ok":true}`)
+	}
+	os.Exit(0)
+}
+
+func nativeSpecJSONForTest(mode string, timeoutMs int64) json.RawMessage {
+	argv := []string{os.Args[0], "-test.run=^TestNativeHelperProcess$", "--", mode}
+	b, _ := json.Marshal(map[string]any{"argv": argv, "timeout_ms": timeoutMs, "max_output": 1 << 20})
+	return json.RawMessage(b)
 }
 
 // 在 -race 下并发调用 runJob，覆盖潜在共享状态。

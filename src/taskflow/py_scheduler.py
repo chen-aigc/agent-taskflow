@@ -2,7 +2,9 @@
 """纯 Python 保底执行器：没有 Go 二进制/Go 工具链时，`job` 步骤仍可运行。
 
 与 Go 调度器（hybrid/go_scheduler）保持同一套语义：
-    · 固定内置三种操作：primes / hash / sleep（同样的参数范围、确定性输出 JSON）
+    · 内置三种操作：primes / hash / sleep（同样的参数范围、确定性输出 JSON）
+    · 自定义 native worker（jobs.register_job_kind 注册的 C++/CUDA/…）：与 Go 池同样按 argv 启动、
+      硬超时杀进程、stdout/stderr 有上限、不走 shell——所以没有 Go 也能跑行业原生算子
     · 同样的错误文案：`<kind> 参数越界…`、`<kind> 超时（Nms）`、`不支持的 job kind…`
     · 同样的协议事件形状：{"op":"result","id","ok","kind","output","error","exit_code","elapsed_ms"}
     · 同样的 `submit_job(job_id, job, timeout_ms=...)` / `get_event(timeout)` / `ping()` / `close()`
@@ -11,19 +13,21 @@
 定位：**可用性保底，不是性能路径**。Python 线程受 GIL 限制，CPU 密集的 primes/hash 比 Go 慢
 一到两个数量级；超时靠循环内协作检查（deadline），到点尽快返回超时错误。要吞吐请用 Go 池。
 
-没有 exec、没有子进程、没有插件：只执行三个固定内置的纯 Python 函数。
+内置算子没有 exec、没有子进程；自定义 kind 只会启动注册时 argv 构造器给出的受信 worker 二进制。
 """
 import json
 import math
 import os
 import queue
+import subprocess
 import threading
 import time
 
-PRIMES_MAX = 200_000_000
-HASH_SIZE_MAX = 50_000_000
-HASH_ROUNDS_MAX = 100_000
-SLEEP_MS_MAX = 3_600_000
+from .jobs import (
+    HASH_ROUNDS_MAX, HASH_SIZE_MAX, NATIVE_MAX_OUTPUT_CAP, NATIVE_STDERR_CAP, PRIMES_MAX,
+    SLEEP_MS_MAX, job_to_wire,
+)
+
 DEFAULT_JOB_TIMEOUT_MS = 600_000
 QUEUE_MAX = 1024
 _FNV_OFFSET = 14695981039346656037
@@ -135,7 +139,15 @@ def run_py_job(job_id, kind, spec):
                 time.sleep(ms / 1000.0)
                 output = '{"mode":"sleep","ms":%d}' % ms
         else:
-            err = '不支持的 job kind: "%s"（固定内置：primes / hash / sleep）' % kind
+            # 自定义 native worker（行业可注册 C++/CUDA/…）：spec 由 job_to_wire 生成
+            if isinstance(spec, dict) and isinstance(spec.get("argv"), list) and spec.get("argv"):
+                out2, nerr = _run_native_process(spec, tms)
+                if nerr is not None:
+                    err = nerr
+                else:
+                    output = out2
+            else:
+                err = '不支持的 job kind: "%s"（固定内置：primes / hash / sleep）' % kind
     except ValueError as exc:
         err = "%s spec 非法: %s" % (kind, exc)
     except Exception as exc:  # noqa: BLE001  内置函数不应抛；兜底保证 worker 不死
@@ -148,6 +160,103 @@ def run_py_job(job_id, kind, spec):
         res["output"] = output
     res["elapsed_ms"] = int((time.perf_counter() - start) * 1000)
     return res
+
+
+def _run_native_process(spec, tms):
+    """启动一个 native worker（argv 直接 exec，不经 shell），返回 (一行 JSON 文本, None) 或 (None, 错误)。
+
+    与 Go 侧 runNative 对齐：硬超时杀进程、stdout ≤ max_output（默认 1MiB，上限 64MiB）、
+    stderr ≤ 64KiB、非 0 退出把 stderr 尾部带进错误、stdout 必须是合法 JSON。
+    """
+    argv = spec.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+        return None, "native worker 缺少 argv"
+    if any("\x00" in a for a in argv):
+        return None, "native argv 含 NUL"
+    max_out = spec.get("max_output", 1 << 20)
+    if isinstance(max_out, bool) or not isinstance(max_out, int) or max_out <= 0:
+        max_out = 1 << 20
+    max_out = max(1024, min(max_out, NATIVE_MAX_OUTPUT_CAP))
+    max_err = NATIVE_STDERR_CAP
+    if not os.path.isfile(argv[0]):
+        return None, "无法启动 native worker: 可执行文件不存在：%s" % argv[0]
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+    except OSError as exc:
+        return None, "无法启动 native worker: %s" % exc
+    out_box = {"data": bytearray(), "total": 0, "over": False}
+    err_box = {"data": bytearray(), "total": 0, "over": False}
+
+    def drain(pipe, box, cap):
+        try:
+            while True:
+                chunk = pipe.read(65536)
+                if not chunk:
+                    break
+                box["total"] += len(chunk)
+                if len(box["data"]) < cap:
+                    box["data"] += chunk[:cap - len(box["data"])]
+                if box["total"] > cap:
+                    box["over"] = True
+                    break
+        except Exception:  # noqa: BLE001  进程被杀/管道关闭
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    t_out = threading.Thread(target=drain, args=(proc.stdout, out_box, max_out),
+                             name="taskflow-native-stdout", daemon=True)
+    t_err = threading.Thread(target=drain, args=(proc.stderr, err_box, max_err),
+                             name="taskflow-native-stderr", daemon=True)
+    t_out.start()
+    t_err.start()
+    deadline = time.monotonic() + tms / 1000.0
+    timed_out = False
+    while True:
+        if out_box["over"] or err_box["over"]:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        try:
+            proc.wait(timeout=min(0.05, remaining))
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    if out_box["over"] or err_box["over"] or timed_out:
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    if out_box["over"] or err_box["over"]:
+        return None, "native 输出超过限制（stdout %d / stderr %d 字节）" % (max_out, max_err)
+    if timed_out:
+        return None, "native 超时（%dms）" % tms
+    rc = proc.returncode
+    if rc != 0:
+        tail = bytes(err_box["data"]).decode("utf-8", "replace").strip()[-500:]
+        if tail:
+            return None, "native 退出码 %d：%s" % (rc, tail)
+        return None, "native 退出码 %d" % rc
+    raw = bytes(out_box["data"]).decode("utf-8", "replace").strip()
+    if not raw:
+        return None, "native 输出不是合法 JSON"
+    try:
+        json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return None, "native 输出不是合法 JSON"
+    return raw, None
 
 
 class PyScheduler:
@@ -212,7 +321,6 @@ class PyScheduler:
             timeout_ms = self.job_timeout_ms
         if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0:
             raise ValueError("timeout_ms 必须是正整数")
-        from .hybrid import job_to_wire      # 延迟导入避免循环依赖
         kind, spec = job_to_wire(job, timeout_ms=timeout_ms)
         self.submit(job_id, kind, spec)
 

@@ -1,6 +1,10 @@
-// taskflow Go 并发执行池：Python 编排 → Go worker 池 → 固定内置计算（primes / hash / sleep）。
+// taskflow Go 并发执行池：Python 编排 → Go worker 池 → 内置计算（primes / hash / sleep）
+// 或自定义 native worker（C++ / CUDA / GPU 等行业算子，由 Python jobs.register_job_kind 注册后
+// 以 argv 形式下发；Go 直接 exec、不经 shell、硬超时杀进程、stdout/stderr 有上限）。
 //
-// 不做插件/外部 worker：所有 CPU 计算都在 Go 内实现，没有 C++ 子进程、没有 exec、没有 cpp_bin。
+// 层次：Python 编排（行业无关）→ Go 并发池（行业无关）→ 计算后端（Go 内置 / native worker 可替换）。
+// 安全边界：提交原生 argv 的低层接口（Go stdin / GoScheduler.submit）是受信原语，不要暴露给不可信输入；
+// Step(job=...) 的自定义 kind 必须经 Python register_job_kind 的 normalize 校验后才能构造 argv。
 //
 // 协议：JSON Lines（一行一条）。stdin 收请求，stdout 只写协议结果，日志只写 stderr。
 //
@@ -17,10 +21,15 @@
 //	primes: {"n": N, "timeout_ms": ms}                 埃氏筛（奇数位图），N ≤ 200,000,000
 //	hash:   {"size": S, "rounds": R, "timeout_ms": ms}  FNV-1a 64，S ≤ 50,000,000，R ≤ 100,000
 //	sleep:  {"ms": M, "timeout_ms": ms}                 M ≤ 3,600,000
+//
+// 自定义 native worker（kind 不在内置三个里、spec 带 argv）：
+//
+//	{"op":"submit","id":"...","kind":"gpu_fft","spec":{"argv":["/path/worker","--n","1024"],"timeout_ms":600000,"max_output":1048576}}
 package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,6 +37,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -64,6 +74,56 @@ type jobSpec struct {
 	Rounds    int64 `json:"rounds"`
 	Ms        int64 `json:"ms"`
 	TimeoutMs int64 `json:"timeout_ms"`
+}
+
+// 自定义 native worker 的 wire spec（Python jobs.job_to_wire 生成；低层调用方也可直接传）。
+type nativeSpec struct {
+	Argv      []string `json:"argv"`
+	TimeoutMs int64    `json:"timeout_ms"`
+	MaxOutput int64    `json:"max_output"`
+}
+
+// cappedBuffer：有上限的 stdout/stderr 收集器；超过上限时置 overflow 并调用 onOverflow（取消进程）。
+type cappedBuffer struct {
+	mu         sync.Mutex
+	buf        bytes.Buffer
+	limit      int
+	overflow   bool
+	onOverflow func()
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	if !b.overflow {
+		if b.buf.Len()+len(p) > b.limit {
+			rem := b.limit - b.buf.Len()
+			if rem > 0 {
+				b.buf.Write(p[:rem])
+			}
+			b.overflow = true
+			cb := b.onOverflow
+			b.mu.Unlock()
+			if cb != nil {
+				cb()
+			}
+			return len(p), nil
+		}
+		b.buf.Write(p)
+	}
+	b.mu.Unlock()
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *cappedBuffer) Overflow() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.overflow
 }
 
 // 单作业超时：<=0 用默认 10 分钟；Python 的 Step.timeout 会作为 spec.timeout_ms 传入。
@@ -160,11 +220,17 @@ func runJob(j job) result {
 	var output string
 	var err error
 	var spec jobSpec
-	if e := json.Unmarshal(j.Spec, &spec); e != nil {
-		err = fmt.Errorf("%s spec 非法: %v", j.Kind, e)
+	var tms int64
+	if j.Kind == "primes" || j.Kind == "hash" || j.Kind == "sleep" {
+		if e := json.Unmarshal(j.Spec, &spec); e != nil {
+			err = fmt.Errorf("%s spec 非法: %v", j.Kind, e)
+		} else {
+			tms = timeoutMillis(spec.TimeoutMs)
+		}
+	} else {
+		output, err = runNative(j.Kind, j.Spec)
 	}
-	if err == nil {
-		tms := timeoutMillis(spec.TimeoutMs)
+	if err == nil && tms > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tms)*time.Millisecond)
 		switch j.Kind {
 		case "primes":
@@ -213,8 +279,6 @@ func runJob(j job) result {
 				timer.Stop()
 				err = fmt.Errorf("sleep 超时（%dms）", tms)
 			}
-		default:
-			err = fmt.Errorf("不支持的 job kind: %q（固定内置：primes / hash / sleep）", j.Kind)
 		}
 		cancel()
 	}
@@ -227,6 +291,77 @@ func runJob(j job) result {
 	}
 	res.ElapsedMs = time.Since(start).Milliseconds()
 	return res
+}
+
+// runNative：执行自定义 native worker（C++/CUDA/GPU 等行业算子）。
+//   - argv 来自 Python job_to_wire / 受信低层调用；exec 直接启动，不经 shell
+//   - 硬超时用 ctx（Step.timeout 或 job_timeout_ms），到点 CommandContext 杀进程
+//   - stdout 上限 max_output（默认 1MiB，夹到 [1KiB, 64MiB]）、stderr 上限 64KiB；超限取消并失败
+//   - 退出码 0 要求 stdout 是合法 JSON（一行结果）；非 0 把 stderr 尾部带进错误
+func runNative(kind string, raw json.RawMessage) (string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", fmt.Errorf("不支持的 job kind: %q（固定内置：primes / hash / sleep）", kind)
+	}
+	var ns nativeSpec
+	if e := json.Unmarshal(raw, &ns); e != nil {
+		return "", fmt.Errorf("%s spec 非法: %v", kind, e)
+	}
+	if len(ns.Argv) == 0 {
+		return "", fmt.Errorf("不支持的 job kind: %q（固定内置：primes / hash / sleep）", kind)
+	}
+	for _, a := range ns.Argv {
+		if strings.IndexByte(a, 0) >= 0 {
+			return "", errors.New("native argv 含 NUL")
+		}
+	}
+	maxOut := ns.MaxOutput
+	if maxOut <= 0 {
+		maxOut = 1 << 20
+	}
+	if maxOut < 1024 {
+		maxOut = 1024
+	}
+	if maxOut > 64<<20 {
+		maxOut = 64 << 20
+	}
+	const maxErr = 64 << 10
+	tms := timeoutMillis(ns.TimeoutMs)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tms)*time.Millisecond)
+	defer cancel()
+	rctx, rcancel := context.WithCancel(ctx)
+	defer rcancel()
+	cmd := exec.CommandContext(rctx, ns.Argv[0], ns.Argv[1:]...)
+	outBuf := &cappedBuffer{limit: int(maxOut), onOverflow: rcancel}
+	errBuf := &cappedBuffer{limit: maxErr, onOverflow: rcancel}
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
+	cmd.WaitDelay = 2 * time.Second
+	runErr := cmd.Run()
+	if outBuf.Overflow() || errBuf.Overflow() {
+		return "", fmt.Errorf("native 输出超过限制（stdout %d / stderr %d 字节）", maxOut, maxErr)
+	}
+	if runErr != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", fmt.Errorf("native 超时（%dms）", tms)
+		}
+		var ee *exec.ExitError
+		if errors.As(runErr, &ee) {
+			tail := strings.TrimSpace(errBuf.String())
+			if len(tail) > 500 {
+				tail = tail[len(tail)-500:]
+			}
+			if tail != "" {
+				return "", fmt.Errorf("native 退出码 %d：%s", ee.ExitCode(), tail)
+			}
+			return "", fmt.Errorf("native 退出码 %d", ee.ExitCode())
+		}
+		return "", fmt.Errorf("无法启动 native worker: %v", runErr)
+	}
+	out := strings.TrimSpace(outBuf.String())
+	if out == "" || !json.Valid([]byte(out)) {
+		return "", errors.New("native 输出不是合法 JSON")
+	}
+	return out, nil
 }
 
 // primesCtx：埃氏筛（只存奇数，位图；2 单独计数），可被 context 取消。

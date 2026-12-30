@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>taskflow Go 原生并发：Python 编排 + Go 并发池（固定内置）</title>
+<title>taskflow 通用并发：Go 池 + native worker + Python 保底</title>
 <style>
   :root{
     --ink:#1c2430; --muted:#5b6676; --line:#d7d2c6; --bg:#f4f1e9; --paper:#fffdf8;
@@ -11,7 +11,7 @@
     --ok:#15803d; --warn:#b45309;
   }
   *{box-sizing:border-box;margin:0;padding:0}
-  body{width:2000px;height:1260px;background:var(--bg);color:var(--ink);
+  body{width:2000px;height:1390px;background:var(--bg);color:var(--ink);
        font-family:"Microsoft YaHei","Segoe UI",Arial,sans-serif;padding:44px 52px;
        background-image:radial-gradient(#dcd6c8 1px, transparent 1px);background-size:22px 22px;}
   header{display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:26px;}
@@ -77,12 +77,12 @@
 <body>
 <header>
   <div>
-    <h1>taskflow <span>固定内置并发</span>：<em>Go 原生池 + Python 保底</em></h1>
-    <div class="sub">Python 管 DAG / key / journal / 缓存 / 审批 / 重试退避 / 超时 &nbsp;→&nbsp; Go 常驻 worker 池 · 固定内置 primes / hash / sleep（全 Go 原生：无 C++ / 无 exec / 无插件）&nbsp;·&nbsp; 无 Go 时自动 PyScheduler 保底 &nbsp;·&nbsp; v0.8.0</div>
+    <h1>taskflow <span>通用并发</span>：<em>Go 池 + native worker + Python 保底</em></h1>
+    <div class="sub">Python 管 DAG / key / journal / 缓存 / 审批 / 重试退避 / 超时 &nbsp;→&nbsp; Go 常驻 worker 池 · 内置 primes / hash / sleep（Go 原生）+ 自定义 native worker（C++ / CUDA / GPU，argv → 一行 JSON）&nbsp;·&nbsp; 无 Go 时自动 PyScheduler 保底 &nbsp;·&nbsp; v0.9.0</div>
   </div>
   <div class="pills">
     <div class="pill"><b>0</b> 第三方 Python 依赖</div>
-    <div class="pill"><b>91</b> 测试（55 + 13 + 9 + 6 + 8）</div>
+    <div class="pill"><b>98</b> 测试（55 + 13 + 9 + 6 + 8 + 7）</div>
     <div class="pill"><b>JSON Lines</b> 协议</div>
     <div class="pill"><b>docs/hybrid.md</b></div>
   </div>
@@ -132,14 +132,15 @@
       <div class="flow">
         <span class="chip"><b>无 Go 时</b>：不传 scheduler → Runner 自动 PyScheduler 保底（workers=max_workers，默认 1）· 同 primes/hash/sleep · source=python:* · GIL 限制</span>
       </div>
+      <div style="margin-top:8px;font-size:13px;line-height:1.6;color:#3a4555;"><b>行业扩展</b>：<code>register_job_kind(name, normalize, argv)</code> → C++ / CUDA / GPU worker（argv 直接 exec、不经 shell、硬超时杀进程、stdout ≤ max_output、stderr ≤ 64KiB、一行 JSON）· <code>source=native:&lt;kind&gt;</code> · Go 池与 Python 保底都能执行</div>
     </div>
 
     <div class="arrow"><div class="bar"></div><div class="lab">JSON Lines over stdin / stdout &nbsp;<span>一行一条 · stdout 只写协议 · stderr 只留日志 · 启动 ping/pong 握手 · 结果按 id 回传 · 阻塞提交（背压）</span></div></div>
 
     <!-- Go -->
     <div class="layer go">
-      <div class="lt"><span class="tag">Go</span>go_scheduler —— 常驻并发执行池 + 固定内置计算<span style="flex:1"></span><small>hybrid/go_scheduler/main.go · 纯标准库 · 无 os/exec</small></div>
-      <div class="ln"><code>go_scheduler -workers N</code>（默认 CPU 核数）· 启动后读 stdin · <code>submit</code> 入队、worker 完成即写 <code>result</code> · <code>shutdown</code> 收尾</div>
+      <div class="lt"><span class="tag">Go</span>go_scheduler —— 常驻并发执行池 + 内置/native 计算<span style="flex:1"></span><small>hybrid/go_scheduler/main.go · 纯标准库 · native worker 受信 argv</small></div>
+      <div class="ln"><code>go_scheduler -workers N</code>（默认 CPU 核数）· 读 stdin · <code>submit</code> 入队（内置或 native argv）· worker 完成即写 <code>result</code> · <code>shutdown</code> 收尾</div>
       <div class="cols">
         <div class="box">
           <h4>worker 池</h4>
@@ -151,12 +152,13 @@
           </ul>
         </div>
         <div class="box">
-          <h4>固定内置操作（白名单 + 范围校验）</h4>
+          <h4>内置操作 + 自定义 native worker</h4>
           <ul>
             <li><code>primes</code>：埃氏筛（奇数位图），输出 <code>{mode,n,count,sum}</code>；<code>2 ≤ n ≤ 200,000,000</code></li>
             <li><code>hash</code>：FNV-1a 64，字节模式 <code>(i*31+7)&amp;0xff</code>，重复 rounds 轮；<code>size ≤ 50M</code>、<code>rounds ≤ 100k</code></li>
             <li><code>sleep</code>：可取消的定时等待；<code>0 ≤ ms ≤ 3,600,000</code></li>
             <li>输出是确定性 JSON（不含耗时/随机数）；耗时只在信封 <code>elapsed_ms</code></li>
+            <li><b>自定义 kind</b>：spec.argv 直接 <code>exec</code>（C++ / CUDA / GPU / 任意可执行，不经 shell）；硬超时杀进程；stdout ≤ max_output（默认 1MiB）· stderr ≤ 64KiB；非 JSON/非 0 退出/超限 → <code>ok=false</code></li>
           </ul>
         </div>
         <div class="box">
@@ -171,7 +173,7 @@
         <div class="box">
           <h4>安全与错误</h4>
           <ul>
-            <li><b>不做插件/外部 worker</b>：无 <code>exec</code>、无 C++ 子进程、无 <code>cpp_bin</code>；不执行任何外部程序</li>
+            <li><b>native worker 是受信扩展</b>：<code>register_job_kind</code> 的 normalize/argv 属业务同级信任；不可信输入须先经 normalize 校验；低层 submit/stdin 可传 argv，勿暴露给不可信输入</li>
             <li>固定 kind（primes/hash/sleep），未知 kind / 越界参数 / 类型错误返回 <code>ok=false</code></li>
             <li>单客户端 / 不监听端口；退出由 <code>shutdown</code> 或父进程关闭 stdin</li>
             <li>协议坏行/Go 退出 → Python 记在途失败并停止提交；job 分发时 Python 再校验</li>
@@ -205,16 +207,18 @@
         <tr><td>1000 个小 hash 作业（200k×2）</td><td><span class="num">0.223s</span>（4,475 jobs/s）</td></tr>
         <tr><td>20000 个 sleep(0) 作业（64w）</td><td><span class="num">2.53s</span>（7,904 jobs/s）</td></tr>
         <tr><td>Python 保底 hash 10M×10 ×4</td><td>Go 0.163s → Py <span class="num">32.913s</span>（GIL 串行）</td></tr>
+        <tr><td>C++ worker hash 10M×10 ×8</td><td>Go 内置 0.193s → C++ <span class="num">0.196s</span></td></tr>
+        <tr><td>C++ worker primes 40M ×4</td><td>Go 内置 0.128s → C++ <span class="num">0.414s</span>（进程+vector&lt;bool&gt;）</td></tr>
       </table>
-      <div class="honest"><b>诚实结论：</b>Go 原生实现 1000 个小 hash 作业 <b>0.223s</b>（旧 C++ 子进程 2.828s），且不需要 C++ 工具链/exec/孤儿清理。无 Go 时自动走 <b>PyScheduler 保底</b>：同 kind/校验/输出/超时，小作业接近 Go（primes 1M 1.3×、hash 1M×2 2.7×），但 CPU 重活受 GIL 限制——hash 10M×10 单作业 8.14s vs 0.164s，4 并行 32.9s vs 0.163s。保底用于可用性，吞吐用 Go 池。</div>
+      <div class="honest"><b>诚实结论：</b>内置轻量算子用 Go 原生最省（1000 小 hash 0.223s，无子进程）。行业重活/GPU 走 <b>native worker</b>（C++/CUDA/GPU 同一契约）：C++ 参考 worker hash 10M×10 ×8 0.196s ≈ Go 0.193s；GPU 计算在 worker 内，调度/超时/输出上限由 Go 池或 Python 保底负责。无 Go 时 PyScheduler 保底：内置算子受 GIL（hash 10M×10 单作业 8.14s vs 0.164s；4 并行 32.9s），native worker 为子进程可并行。</div>
     </div>
 
     <div class="side-card">
       <h3>边界（明确不做）</h3>
       <ul>
         <li>单机：不做多机 / 分布式 / 多用户 / UI，不监听端口</li>
-        <li>仅需本机 <code>go</code> 工具链构建 <code>hybrid/bin/</code>（产物不入库）；不需要 g++/C++ 工具链；不构建/无 Go 也能跑：自动 <code>PyScheduler</code> 保底（慢）</li>
-        <li>job 固定内置 primes / hash / sleep，不是任意命令执行器、不支持插件扩展</li>
+        <li>构建：Go 必需 + g++ 可选（C++ 参考 worker）；产物 <code>hybrid/bin/</code> 不入库；不构建/无 Go 也能跑：自动 <code>PyScheduler</code> 保底（内置慢；native worker 子进程可并行）</li>
+        <li>job = 内置 primes / hash / sleep + 代码级注册的 native worker（C++/CUDA/GPU/任意可执行，argv + 一行 JSON）；注册方负责 normalize/argv 校验，不做沙箱/显存配额</li>
         <li>Python 步骤仍受 GIL、timeout 是软超时（线程不可强杀）；Go job 为硬超时</li>
         <li>Go 池生命周期由调用方管理，同时只服务一个 Runner；协议无版本协商</li>
       </ul>
@@ -223,7 +227,7 @@
 </main>
 
 <footer>
-  <div><span class="badge">v0.8.0</span><span class="files">src/taskflow/{runner 1158, hybrid 346, py_scheduler 253, state 432, cache 163, trace 59, __init__ 34} 行 = 2445 行 · hybrid/{go_scheduler/main.go, main_test.go, build.ps1, build.sh} · tests/test_hybrid.py（13）· test_hybrid_security.py（9）· test_local_extreme.py（6）· test_py_fallback.py（8）· benchmarks/{hybrid_stress,hybrid_race_check,hybrid_soak,local_extreme}.py</span></div>
+  <div><span class="badge">v0.9.0</span><span class="files">src/taskflow/{runner 1164, hybrid 303, py_scheduler 361, jobs 171, state 432, cache 163, trace 59, __init__ 42} 行 = 2695 行 · hybrid/{go_scheduler/main.go, main_test.go, cpp/cpu_worker.cpp, build.ps1, build.sh} · tests/test_hybrid.py（13）· test_hybrid_security.py（9）· test_local_extreme.py（6）· test_py_fallback.py（8）· test_native_jobs.py（7）· benchmarks/{hybrid_stress,hybrid_race_check,hybrid_cpp_fuzz,hybrid_soak,local_extreme}.py</span></div>
   <div>docs/hybrid.md（协议 / job 规格 / 安全 / 基准 / 边界）　|　github.com/chen-aigc/agent-taskflow</div>
 </footer>
 </body>

@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.8.0（上一行全部 + Go 原生固定内置并发（primes/hash/sleep，无 C++/exec/插件）+ Python 保底执行器（无 Go 时 job 步骤自动 `PyScheduler`，结果/key 与 Go 一致）+ 本地极致增强（Step 超时/重试退避抖动/version 失效）+ 本地极限基准，见 `docs/hybrid.md`、`docs/security.md`）
+> 优化：v0.9.0（上一行全部 + 通用 native worker 层：`register_job_kind` 注册 C++/CUDA/GPU worker（恢复 C++ 参考 worker，Go 池/Python 保底双引擎执行）+ Go 原生内置 primes/hash/sleep + Python 保底 + 本地极致增强（Step 超时/重试退避抖动/version 失效）+ 本地极限基准，见 `docs/hybrid.md`、`docs/security.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -115,7 +115,7 @@
 
 ## 五·七、Go 原生并发基准（v0.7.0，2026-12-31，本机 16 核 Windows / Python 3.12 / Go 1.23.4）
 
-`python benchmarks/hybrid_bench.py --repeat 2`（中位数，`fsync=False`；CPU 计算全部在 Go 内固定实现，无 C++ 子进程）：
+`python benchmarks/hybrid_bench.py --repeat 2`（中位数，`fsync=False`；内置算子在 Go 内实现，无子进程；自定义 native worker 见下）：
 
 | 场景 | 结果 |
 |---|---|
@@ -125,9 +125,19 @@
 | 幂等复跑 8 个 hash 作业 | **0.070s**；Go 提交 **0** 次 |
 | 编排开销：200 Go sleep(0) vs 200 Python 空步骤 | 0.113s（**0.57ms/个**） vs 0.028s（0.14ms/个） |
 
-> 与 v0.5.x 的“Python→Go→C++ 子进程”对比：C++ worker 模型下 1000 个小 hash 作业需 2.828s（进程启动开销主导）；Go 原生实现 **0.223s**（见五·十），约 12.7×；同时不再需要 C++ 工具链/二进制/exec/孤儿清理。旧版 C++ 对比基准（`Python 顺序调 C++ / 线程池 / Go+C++`）已随 C++ 组件移除而废弃。
+> 与 v0.5.x 的“每作业一个 C++ 子进程”对比：C++ worker 模型下 1000 个小 hash 作业需 2.828s（进程启动开销主导）；Go 内置实现 **0.223s**（见五·十），约 12.7×——内置算子不需要子进程。v0.9.0 恢复 C++ 作为**通用 native worker 层**（C++/CUDA/GPU 等行业算子）：经 Go 池执行时同样有进程启动开销，但 GPU/重活的价值在于 worker 内部，启动开销可忽略。
 
-### Python 保底执行器 vs Go（v0.8.0，2026-12-31，本机 16 核）
+### Native worker（C++ 参考 worker 注册为 `cpp_primes`/`cpp_hash`，经 Go 池；v0.9.0，2026-12-31，本机 16 核）
+
+| 场景 | Go 内置 | C++ worker | 说明 |
+|---|---:|---:|---|
+| hash 10M×10 ×8，workers=8 | 0.193s | 0.196s | 每作业起子进程，吞吐基本持平 |
+| primes 40M ×4，workers=4 | 0.128s | 0.414s | 参考 worker 用 `vector<bool>` + 每作业进程，约 3.2× |
+| `examples/native_worker_demo.py`（primes 2M/3M + hash 5M×4，3 jobs） | — | Go 池 0.106s（复跑 0.079s，提交 0）/ Python 保底 0.110s（复跑 0.072s，提交 0） | 输出一致，source=native:* |
+
+> 结论：内置轻量算子用 Go 原生最省（无子进程）；行业重活/GPU 用 native worker（C++/CUDA/GPU 同一 argv → 一行 JSON 契约）。worker 是受信代码，参数校验/白名单由注册的 `normalize` 负责。
+
+### Python 保底执行器 vs Go（v0.8.0 起，2026-12-31，本机 16 核）
 
 无 Go 二进制/工具链时 job 步骤自动走 `PyScheduler`（同输出/同校验/同超时，线程池受 GIL 限制）。同一批 job、同一台机器的对照（`fsync=False`，单作业除注明外；`D:\tmp\py_fallback_bench.py` / `py_fallback_bench2.py` 临时脚本）：
 
@@ -142,7 +152,7 @@
 | 200 × sleep(0)，workers=8 | 0.102s | 0.091s | 固定开销相近 |
 | Runner 不传 scheduler（自动 PyScheduler，默认 max_workers=1；primes 1M + hash 1M×2） | — | 0.269s（done，source=python:*） | 保底路径冒烟 |
 
-> 结论：小作业/等待型作业保底够用；CPU 重活受 GIL 限制慢 1–2 个数量级（4 并行 hash 时 Python 线程实际串行）。结果 JSON、key、协议事件与 Go 一致（`tests/test_py_fallback.py` 8 条，含与 Go 逐项对拍）。要吞吐请构建 Go 池。
+> 结论：小作业/等待型作业保底够用；内置算子受 GIL 限制慢 1–2 个数量级（4 并行 hash 时 Python 线程实际串行）；自定义 native worker 在 Python 保底里是独立子进程，可并行（测试：4 并发 0.4s worker 墙钟 <1.35s）。结果 JSON、key、协议事件与 Go 一致（`tests/test_py_fallback.py` 8 条 + `tests/test_native_jobs.py` 7 条）。要吞吐请构建 Go 池。
 
 ## 五·八、Go 原生压力测试（v0.7.0，2026-12-31）
 
@@ -158,7 +168,7 @@
 | 长作业：16 × hash(50M×10)，workers=8 | **1.189s**；hash 全 = `71ec72cd48b2b325`；Go RSS 6.2→7.9MB |
 | 混合 DAG：6 Python(50ms) + 300 sleep(2ms) + 100 hash(0.5M×5) → join，workers=32 | **0.141s**；407 步、提交 400；join 100 个 hash 全对；journal 407 |
 | 同一 GoScheduler 复用 100 轮 ×100 sleep(0) | 提交 10000；每轮中位 91.35ms（首 88.34 / 末 91.08）；Go RSS 7.5→约 12.5MB 后稳定；线程 1→3（2 个 Go 读线程）→ close 后 1；q=0/pump=0 |
-| kill Go 中途（16 workers，64 × hash 50M×10） | 0.256s 返回 `failed`（`Go 调度器意外退出`）；新调度器恢复 3.31s `done`、64 步；无 C++ 孤儿问题 |
+| kill Go 中途（16 workers，64 × hash 50M×10） | 0.256s 返回 `failed`（`Go 调度器意外退出`）；新调度器恢复 3.31s `done`、64 步；内置 job 无子进程，native worker 为独立进程（Go 被杀时不自动回收） |
 | 超额提交背压：Go 4 workers、`Runner.max_workers=1500`、1300 × sleep(2ms) | **0.843s** `done`、1300 步/提交/journal |
 
 ## 五·九、Go 持续浸泡（v0.7.0，2026-12-31，本机 16 核）
@@ -214,6 +224,11 @@ python benchmarks/hybrid_soak.py --minutes 2 --workers 8 --seed 99 --gate-every 
 
 # 本地极限基准（10 万步/深链/宽 DAG/大结果/Go 高吞吐）
 python benchmarks/local_extreme.py --out docs/local_extreme_results.json
+
+# native worker（C++ 参考 worker 注册为 job kind；Go 池 / Python 保底）
+python examples/native_worker_demo.py
+python examples/native_worker_demo.py --no-go
+python benchmarks/hybrid_cpp_fuzz.py --bin hybrid/bin/cpu_worker --iterations 200 --seed 20261231
 
 # Linux race 检查
 go build -C hybrid/go_scheduler -race -o /tmp/go_scheduler_race .

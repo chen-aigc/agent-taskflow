@@ -1,21 +1,25 @@
 # -*- coding: utf-8 -*-
-"""Go 并发执行池客户端 + Python 保底调度器（固定内置操作 primes/hash/sleep）。
+"""Go 并发执行池客户端 + Python 保底调度器（内置 primes/hash/sleep + 自定义 native worker）。
 
 分工：
     · Python（taskflow Runner）：DAG/依赖、输入指纹 key、journal/state、缓存、审批、重试/退避/降级
     · Go（go_scheduler）：常驻进程 + worker 池；固定内置计算 `primes` / `hash` / `sleep`，
       全部在 Go 内实现（没有 C++ 子进程、没有 exec、没有插件/外部 worker 配置）
-    · Python 保底（py_scheduler.PyScheduler）：没有 Go 二进制/工具链时执行同样的固定内置
-      计算（同校验/同输出/同超时语义，但受 GIL 限制、慢得多）；`open_scheduler()` 自动选择，
+    · 自定义 kind（jobs.register_job_kind）：行业把自己的 C++/CUDA/GPU worker 注册成 job kind，
+      由 Go 池或 Python 保底按 argv 启动（硬超时、输出有上限、不走 shell）；job 规格本身仍是数据
+    · Python 保底（py_scheduler.PyScheduler）：没有 Go 二进制/工具链时执行同样的内置/自定义
+      计算（同校验/同输出/同超时语义，但内置算子受 GIL 限制、慢得多）；`open_scheduler()` 自动选择，
       `Runner` 未传 scheduler 时自动使用 PyScheduler
 
 协议：JSON Lines（一行一条）。stdin 收请求、stdout 只写协议、stderr 只留日志；内部协议、
 单客户端、单机；Go 进程由调用方（`with GoScheduler(...)` 或 `close()`）管理生命周期。
 
-固定内置操作（白名单 + 整数范围校验，多余字段丢弃）：
+内置操作（白名单 + 整数范围校验，多余字段丢弃）：
     {"kind": "primes", "n": N}                  Go 埃氏筛：<= N 的素数个数与总和
     {"kind": "hash", "size": S, "rounds": R}    Go FNV-1a 64（字节模式 (i*31+7)&0xff）
     {"kind": "sleep", "ms": M}                  Go sleep（并发/调度测试）
+
+自定义 kind 见 jobs.py：register_job_kind(name, normalize, argv) → 外部 worker（C++/CUDA/…）打印一行 JSON。
 """
 import json
 import os
@@ -26,60 +30,13 @@ import time
 from collections import deque
 from pathlib import Path
 
+from .jobs import (
+    BUILTIN_KINDS, HASH_ROUNDS_MAX, HASH_SIZE_MAX, JOB_KINDS, NATIVE_MAX_OUTPUT_CAP,
+    NATIVE_MAX_OUTPUT_DEFAULT, NATIVE_STDERR_CAP, PRIMES_MAX, SLEEP_MS_MAX, JobKind,
+    get_job_kind, job_to_wire, list_job_kinds, normalize_job, register_job_kind,
+    unregister_job_kind,
+)
 from .py_scheduler import DEFAULT_JOB_TIMEOUT_MS, PyScheduler
-
-# 与 hybrid/go_scheduler/main.go 中的校验保持一致
-PRIMES_MAX = 200_000_000
-HASH_SIZE_MAX = 50_000_000
-HASH_ROUNDS_MAX = 100_000
-SLEEP_MS_MAX = 3_600_000
-JOB_KINDS = ("primes", "hash", "sleep")
-
-
-def _int_field(job, name, lo, hi):
-    if name not in job:
-        raise ValueError("job 缺少字段 %r" % name)
-    value = job[name]
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError("job.%s 必须是整数：%r" % (name, value))
-    if value < lo or value > hi:
-        raise ValueError("job.%s 超出范围 [%d, %d]：%r" % (name, lo, hi, value))
-    return value
-
-
-def normalize_job(job):
-    """校验并返回规范化的 job 规格（只保留白名单字段，全部为 int）。
-
-    固定内置三种（没有插件式扩展）：
-        {"kind": "primes", "n": int}                          Go 素数筛
-        {"kind": "hash", "size": int, "rounds": int}          Go FNV-1a 64
-        {"kind": "sleep", "ms": int}                          Go sleep
-    """
-    if not isinstance(job, dict):
-        raise ValueError("Step.job 必须是 dict：%r" % (job,))
-    kind = job.get("kind")
-    if kind == "primes":
-        return {"kind": "primes", "n": _int_field(job, "n", 2, PRIMES_MAX)}
-    if kind == "hash":
-        return {"kind": "hash",
-                "size": _int_field(job, "size", 1, HASH_SIZE_MAX),
-                "rounds": _int_field(job, "rounds", 1, HASH_ROUNDS_MAX)}
-    if kind == "sleep":
-        return {"kind": "sleep", "ms": _int_field(job, "ms", 0, SLEEP_MS_MAX)}
-    raise ValueError("不支持的 job kind：%r（固定内置：primes / hash / sleep）" % (kind,))
-
-
-def job_to_wire(job, timeout_ms=600_000):
-    """把规范化 job 变成 Go 的 (kind, spec)；分发时重新校验，不信任“构造时已校验”。"""
-    job = normalize_job(job)
-    kind = job["kind"]
-    if kind == "primes":
-        spec = {"n": job["n"], "timeout_ms": int(timeout_ms)}
-    elif kind == "hash":
-        spec = {"size": job["size"], "rounds": job["rounds"], "timeout_ms": int(timeout_ms)}
-    else:
-        spec = {"ms": job["ms"], "timeout_ms": int(timeout_ms)}
-    return kind, spec
 
 
 class GoScheduler:
