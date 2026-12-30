@@ -10,7 +10,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
@@ -24,6 +24,36 @@ jobs:
           cache: false
       - name: Install
         run: python -m pip install -e .[dev]
+      - name: Build hybrid components
+        run: sh hybrid/build.sh
+      - name: Go vet
+        run: go vet -C hybrid/go_scheduler ./...
+      - name: Go race detector
+        run: |
+          go build -C hybrid/go_scheduler -race -o /tmp/go_scheduler_race .
+          python benchmarks/hybrid_race_check.py --go-bin /tmp/go_scheduler_race --cpp-bin hybrid/bin/cpu_worker
+      - name: C++ sanitizers (ASan/UBSan)
+        run: |
+          set +e
+          {
+            g++ -O1 -g -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+              -o /tmp/cpu_worker_san hybrid/cpp/cpu_worker.cpp
+            test $? -eq 0 || exit 1
+            for a in "primes 1000" "primes 2000000" "hash 1024 3" "hash 1000000 5"; do
+              /tmp/cpu_worker_san $a > /dev/null || { echo "failed: $a"; exit 1; }
+            done
+            for a in "primes abc" "primes -1" "hash 1 0" "primes 1000 extra"; do
+              if /tmp/cpu_worker_san $a > /dev/null 2>&1; then echo "expected failure: $a"; exit 1; fi
+            done
+            echo "C++ ASan/UBSan smoke test passed"
+          } > "$RUNNER_TEMP/san.log" 2>&1
+          rc=$?
+          cat "$RUNNER_TEMP/san.log"
+          if [ "$rc" -ne 0 ]; then
+            tail -n 20 "$RUNNER_TEMP/san.log" | while IFS= read -r line; do echo "::error::$line"; done
+            echo "::error::C++ sanitizer step failed with exit code $rc"
+          fi
+          exit "$rc"
       - name: Test
         run: |
           set +e
@@ -36,3 +66,7 @@ jobs:
             echo "::error::pytest failed with exit code $rc"
           fi
           exit "$rc"
+      - name: C++ hardened build tests (GLIBCXX assertions)
+        env:
+          TASKFLOW_CXXFLAGS: "-O1 -D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG -fstack-protector-strong"
+        run: python -m pytest -q tests/test_hybrid.py tests/test_hybrid_security.py

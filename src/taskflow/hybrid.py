@@ -117,7 +117,8 @@ class GoScheduler:
             raise FileNotFoundError("Go 调度器不存在：%s（先运行 hybrid/build.ps1 或 hybrid/build.sh）" % go_bin)
         self.go_bin = go_bin
         if cpp_bin is not None:
-            cpp_bin = str(cpp_bin)
+            # Go 侧要求绝对路径；这里统一解析，避免“初始化接受相对路径、执行时被 Go 拒绝”
+            cpp_bin = str(Path(cpp_bin).resolve())
             if not Path(cpp_bin).is_file():
                 raise FileNotFoundError("C++ worker 不存在：%s（先运行 hybrid/build.ps1 或 hybrid/build.sh）" % cpp_bin)
         self.cpp_bin = cpp_bin

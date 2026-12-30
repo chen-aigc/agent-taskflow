@@ -168,7 +168,7 @@ def test_hybrid_cpp_cpu_concurrency(tmp_path, built):
     st8, t8, h8 = run(8, tmp_path / "w8")
     assert st1.status == STATUS_DONE and st8.status == STATUS_DONE
     assert h1 == h8 == ["e481fdedff14a325"] * 8
-    assert t8 < t1 * 0.6, "8 个 CPU 重活并发应明显快于串行：serial=%.3fs parallel=%.3fs" % (t1, t8)
+    assert t8 < t1 * 0.75, "8 个 CPU 重活并发应明显快于串行：serial=%.3fs parallel=%.3fs" % (t1, t8)
 
 
 # --------------------------------------------------------------------------

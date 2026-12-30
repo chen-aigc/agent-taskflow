@@ -611,7 +611,10 @@ def test_scheme2_skip_does_not_build_payload(tmp_path, monkeypatch):
 
 
 def test_deep_nested_json_fails_gracefully(tmp_path):
-    """超深嵌套（JSON 递归溢出）不应让 run() 崩溃，按步骤失败处理；context 则初始化报错。"""
+    """超深嵌套：若解释器 json 抛 RecursionError → 步骤 failed / context 初始化 ValueError；
+    若当前解释器能序列化（不同 Python 版本/平台行为可能不同）→ 任务正常完成、不崩溃。
+    这里只测库对 RecursionError 的兜底，不假设某个固定深度必然触发。
+    """
     def deep(n):
         root = []
         cur = root
@@ -622,6 +625,20 @@ def test_deep_nested_json_fails_gracefully(tmp_path):
         return root
 
     d = deep(3000)
+    try:
+        json.dumps(d)
+        serializable = True
+    except RecursionError:
+        serializable = False
+    if serializable:
+        st = Runner([Step("deep", lambda p: StepResult(data=d))], tmp_path / "data",
+                    fsync=False).run()
+        assert st.status == STATUS_DONE
+        st2 = Runner([Step("a", lambda p: StepResult(data=1))], tmp_path / "ctx",
+                     context={"deep": d}, fsync=False).run()
+        assert st2.status == STATUS_DONE
+        return
+
     st = Runner([Step("deep", lambda p: StepResult(data=d))], tmp_path / "data").run()
     assert st.status == STATUS_FAILED
     assert "JSON" in st.error

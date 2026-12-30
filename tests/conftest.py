@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """共享 fixture：构建混血组件（C++ cpu_worker / Go go_scheduler）与测试用的异常输出 worker。"""
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -46,7 +47,9 @@ def built(tmp_path_factory):
     exe = ".exe" if os.name == "nt" else ""
     cpp = out / ("cpu_worker" + exe)
     gobin = out / ("go_scheduler" + exe)
-    r = subprocess.run([gpp, "-O3", "-std=c++17", "-o", str(cpp),
+    # 默认 -O3；CI/安全验证可用 TASKFLOW_CXXFLAGS 换成 -O1 -D_GLIBCXX_ASSERTIONS 等加固构建
+    cxxflags = shlex.split(os.environ.get("TASKFLOW_CXXFLAGS", "")) or ["-O3"]
+    r = subprocess.run([gpp, "-std=c++17", *cxxflags, "-o", str(cpp),
                         str(ROOT / "hybrid" / "cpp" / "cpu_worker.cpp")],
                        capture_output=True, text=True)
     if r.returncode != 0:
