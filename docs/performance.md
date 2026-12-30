@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.3.1（`key_scheme=2`：`state.json` 只放任务级字段 + `steps.jsonl` 追加式 journal + 增量指纹链 + 可选缓存（含上限/淘汰）+ DONE 自动 compact + 句柄复用 + 单次序列化 + `fsync` 可选 + 流式读取/压缩 + `Step(needs)` + workdir 单写者锁/等待超时）
+> 优化：v0.4.0（上一行全部 + `Runner(max_workers=N)` 单机并行 DAG）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -96,6 +96,21 @@
 | 全局回归 | 44 条测试全过；demo 通过；1600 步常规基准无回退 |
 
 > 这轮极限测试中修掉一个真问题：`lock_timeout>0` 的等待者原来在 `__init__` 就读了旧 state，等锁成功后会用旧状态重跑已完成步骤；现在 `Runner.run()` 拿到锁后重新 `load()`，等待者直接按 done/幂等跳过（3 进程实测只执行一遍）。
+
+## 五·六、单机并行 DAG 基准（v0.4.0，feat/parallel-dag）
+
+| 场景 | 结果 |
+|---|---|
+| 16 个独立步骤（needs=[]，每步 sleep 0.2s），`max_workers` = 1 / 2 / 4 / 8 | 3.23s / 1.62s / 0.82s / **0.42s**（接近线性加速） |
+| fan-out 50 步（各 0.05s）→ join 1 步，`max_workers=8` | 0.37s（串行约 2.5s+）；join 步骤 `prior` 拿到全部 50 个结果 |
+| 1000 个独立小步骤（needs=[]，`max_workers=8`，fast 档 / 默认档） | fast 0.07s / 默认 2.88s（默认仍是每步 journal fsync 主导）；journal 1000 行完整 |
+| 混合 needs=None 步骤 | 仍严格串行（依赖全部前序），与 needs 步骤混用正常 |
+| 并行→顺序 / 顺序→并行 续跑 | key 完全一致，已完成步骤全部幂等跳过（测试覆盖） |
+| 并行失败恢复 / 并行 WAITING | 失败后停提交、等在跑收尾并记录已完成；恢复时只重跑失败与未执行步骤；WAITING 时等在跑收尾，approve 后已完成跳过（测试覆盖） |
+| 并行 trace/events 线程安全 | 3 worker 并发 retry/step_ok 写 trace/events，JSONL 全部可解析（测试覆盖） |
+| 并行缓存 | 并发 DAG + `cache=True` 跨 workdir 全部命中，tokens 记 0（测试覆盖） |
+
+> 并行边界：`max_workers>1` 仅支持新格式任务（key_scheme=2）；`needs` 只能引用写在前面的步骤（无环）；不做多机、单步超时/强制取消、优先级抢占；CPU 密集步骤应把重活交给子进程/外部服务（Python GIL）。结果落盘（journal/state/cache）仍由主线程单写者完成，worker 只执行 `step.fn` 与写线程安全的 trace。
 
 ## 六、复现
 

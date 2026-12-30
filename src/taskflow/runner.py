@@ -17,6 +17,7 @@
 import hashlib
 import json
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from .cache import Cache, chain_fingerprint, fingerprint
 from .state import (
@@ -98,7 +99,8 @@ class Runner:
     """顺序执行一组 Step，负责持久化与容错。"""
 
     def __init__(self, steps, workdir, task_id="task", cache_dir=None, trace_path=None,
-                 context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0):
+                 context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0,
+                 max_workers=1):
         self.steps = list(steps)
         seen = set()
         for s in self.steps:
@@ -125,6 +127,9 @@ class Runner:
         self.cache = (Cache(cache_dir, max_entries=cache_max_entries)
                       if cache_dir else None)
         self.lock_timeout = max(0.0, float(lock_timeout or 0.0))
+        self.max_workers = 1 if max_workers is None else int(max_workers)
+        if self.max_workers < 1:
+            raise ValueError("max_workers 必须 ≥ 1")
         self.trace = Trace(trace_path)
         self.context = dict(context or {})
         try:
@@ -141,9 +146,229 @@ class Runner:
             # 等锁期间持有者可能已经完成/推进了任务：拿到锁后必须重新读盘，
             # 否则用 __init__ 时的旧状态会重复执行已完成步骤（lock_timeout>0 时尤其明显）。
             self.state = self.store.load() or TaskState(task_id=self.task_id)
+            if self.max_workers > 1:
+                return self._run_parallel_locked()
             return self._run_locked()
         finally:
             self._close()
+
+    # ---------------- 单机并行 DAG（max_workers > 1，scheme=2） ----------------
+    def _deps_of(self, idx):
+        step = self.steps[idx]
+        if step.needs is None:
+            return list(range(idx))          # 旧语义：依赖全部前序步骤（串行）
+        return [self._index[n] for n in step.needs]
+
+    def _parallel_payload(self, st, idx):
+        step = self.steps[idx]
+        prior = {}
+        if step.needs is None:
+            names = [self.steps[j].name for j in range(idx)]
+        else:
+            names = sorted(step.needs, key=lambda x: self._index[x])
+        for n in names:
+            if n in st.steps:
+                prior[n] = (st.steps[n] or {}).get("data")
+        approved = bool(st.waiting_input.get("approved")) and st.approved_step == step.name
+        note = (st.waiting_input.get("note") or "") if approved else ""
+        return {"context": self.context, "prior": prior, "approved": approved, "note": note}
+
+    def _parallel_key(self, st, idx, ctx_fp):
+        step = self.steps[idx]
+        needed = []
+        for n in step.needs:
+            entry_n = st.steps.get(n)
+            needed.append((n, self._entry_data_fp(entry_n) if entry_n is not None else None))
+        return fingerprint({"step": step.name, "ctx": ctx_fp, "needs": needed})
+
+    def _run_parallel_locked(self):
+        """单机并行 DAG：按 Step(needs) 依赖就绪即跑，ThreadPoolExecutor 控并发。
+
+        语义与顺序模式一致：needs=None 的步骤依赖全部前序（仍串行）；needs=[...] 只依赖声明步骤；
+        key 与顺序模式完全相同（顺序↔并行可以互相续跑）；journal/state 仍单写者（主线程处理结果），
+        worker 只跑 step.fn 并写线程安全的 trace。
+        """
+        st = self.state
+        steps = self.steps
+        n = len(steps)
+        scheme = getattr(st, "key_scheme", 1)
+        if scheme != 2:
+            raise ValueError("并行模式只支持新格式任务（key_scheme=2）；旧任务请用 max_workers=1")
+        if st.status == STATUS_DONE:
+            st.cursor = 0
+            st.approved_step = ""
+            st.waiting_input = {}
+        if st.status == STATUS_WAITING:
+            self.trace.log("still_waiting", task=st.task_id, step=st.waiting_step)
+            return st
+        st.cursor = 0
+        st.status = STATUS_RUNNING
+        st.error = ""
+        self.store.save(st)
+        self.store.event("run_start", task=st.task_id, cursor=0, parallel=self.max_workers)
+        ctx_fp = fingerprint({"context": self.context})
+        deps = [self._deps_of(i) for i in range(n)]
+        done_idx = set()
+        pending = {}          # future -> (idx, key, payload)
+        pending_idx = set()
+        prefix = [None] * (n + 1)
+        prefix[0] = ctx_fp
+        waiting = None        # (idx, payload)
+        failed_error = None
+        trace = self.trace
+
+        def chain_for(idx):
+            j = 0
+            while j < idx and prefix[j + 1] is None:
+                nm = steps[j].name
+                prefix[j + 1] = chain_fingerprint(prefix[j], nm,
+                                                  self._entry_data_fp(st.steps.get(nm)))
+                j += 1
+            return prefix[idx]
+
+        def handle_done(idx, key, result, payload):
+            """处理一个已完成步骤；返回错误字符串（序列化失败）或 None；WAITING 记录到 waiting。"""
+            nonlocal waiting
+            step = steps[idx]
+            if result is WAITING:
+                if waiting is None:
+                    waiting = (idx, payload)
+                    self.store.event("wait", task=st.task_id, step=step.name)
+                    trace.log("wait", step=step.name)
+                return None
+            sr = result if isinstance(result, StepResult) else StepResult(data=result)
+            try:
+                data_fp, data_text = _data_fp_and_text(sr.data)
+            except (TypeError, ValueError, RecursionError) as exc:
+                return "%s: 结果不可 JSON 序列化（%s）" % (step.name, str(exc)[:200])
+            entry = StepState(key=key, ok=sr.ok, data=sr.data, attempts=sr.attempts,
+                              tokens=sr.tokens, cost_si=sr.cost_si, error=sr.error,
+                              ts=time.time(), source=sr.source).__dict__
+            entry["data_fp"] = data_fp
+            self.store.append_step(step.name, entry, data_text=data_text)
+            st.steps[step.name] = entry
+            self._clear_approval(st, step.name)
+            if self.cache is not None and step.cache and sr.ok and sr.source != "fallback":
+                try:
+                    self.cache.put(key, sr.data, tokens=sr.tokens)
+                except Exception as exc:  # noqa: BLE001  缓存只是优化
+                    trace.log("cache_error", step=step.name, error=str(exc)[:200])
+            self.store.event("step_ok", task=st.task_id, step=step.name,
+                             tokens=sr.tokens, cost_si=sr.cost_si, source=sr.source)
+            trace.log("step_ok", step=step.name, tokens=sr.tokens, source=sr.source)
+            return None
+
+        with ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="taskflow") as pool:
+            while True:
+                # 1) 把所有就绪步骤提交/内联跳过/命中缓存（只要没有失败或等待）
+                if failed_error is None and waiting is None:
+                    inline_changed = True
+                    while inline_changed:
+                        inline_changed = False
+                        for idx in range(n):
+                            if idx in done_idx or idx in pending_idx:
+                                continue
+                            if not all(d in done_idx for d in deps[idx]):
+                                continue
+                            step = steps[idx]
+                            payload = self._parallel_payload(st, idx)
+                            if step.needs is None:
+                                key = fingerprint({"step": step.name, "ctx": ctx_fp,
+                                                   "prior": chain_for(idx)})
+                            else:
+                                key = self._parallel_key(st, idx, ctx_fp)
+                            prev = st.steps.get(step.name) or {}
+                            if prev.get("ok") and prev.get("key") == key:
+                                done_idx.add(idx)
+                                self._clear_approval(st, step.name)
+                                trace.log("skip_done", step=step.name, key=key)
+                                inline_changed = True
+                                continue
+                            if self.cache is not None and step.cache and self.cache.has(key):
+                                cached = self.cache.get(key)
+                                data_fp, data_text = _data_fp_and_text(cached)
+                                entry = StepState(key=key, ok=True, data=cached, attempts=0,
+                                                  tokens=0, cost_si=0, error="", ts=time.time(),
+                                                  source="cache").__dict__
+                                entry["data_fp"] = data_fp
+                                self.store.append_step(step.name, entry, data_text=data_text)
+                                st.steps[step.name] = entry
+                                self._clear_approval(st, step.name)
+                                done_idx.add(idx)
+                                self.store.event("step_ok", task=st.task_id, step=step.name,
+                                                 tokens=0, cost_si=0, source="cache")
+                                trace.log("cache_hit", step=step.name, key=key)
+                                inline_changed = True
+                                continue
+                            pending[pool.submit(self._execute, step, payload, key)] = (idx, key, payload)
+                            pending_idx.add(idx)
+                # 2) 没有在跑的任务：决定完成/暂停/失败/死锁
+                if not pending:
+                    if failed_error is not None or waiting is not None or len(done_idx) == n:
+                        break
+                    if any((i not in done_idx and all(d in done_idx for d in deps[i]))
+                           for i in range(n)):
+                        continue
+                    failed_error = "并行调度无可执行步骤（依赖未满足）"
+                    break
+                # 3) 等至少一个完成
+                finished, _ = wait(list(pending.keys()), return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    idx, key, payload = pending.pop(fut)
+                    pending_idx.discard(idx)
+                    step = steps[idx]
+                    try:
+                        result = fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        if failed_error is None:
+                            failed_error = "%s: %s" % (step.name, str(exc)[:300])
+                            trace.log("step_fail", step=step.name, error=failed_error)
+                        continue
+                    err = handle_done(idx, key, result, payload)
+                    if err:
+                        if failed_error is None:
+                            failed_error = err
+                        trace.log("step_fail", step=step.name, error=err)
+                        continue
+                    done_idx.add(idx)
+
+        # 4) 收尾
+        if failed_error is None and waiting is None and len(done_idx) < n:
+            failed_error = "并行调度未完成（存在未满足依赖的步骤）"
+        if failed_error is not None:
+            st.status = STATUS_FAILED
+            st.error = failed_error
+            st.cursor = len(done_idx)
+            st.approved_step = ""
+            st.waiting_input = {}
+            self.store.save(st)
+            self.store.event("failed", task=st.task_id, error=st.error)
+            return st
+        if waiting is not None:
+            widx, wpayload = waiting
+            st.status = STATUS_WAITING
+            st.waiting_step = steps[widx].name
+            st.approved_step = ""
+            st.waiting_input = {**wpayload, "approved": False, "note": ""}
+            st.cursor = widx
+            self.store.save(st)
+            return st
+        st.status = STATUS_DONE
+        st.cursor = n
+        st.waiting_step = ""
+        st.approved_step = ""
+        st.waiting_input = {}
+        self.store.save(st)
+        try:
+            info = self.store.compact(st)
+            self.trace.log("compact", steps=info.get("steps"),
+                           before=info.get("before"), after=info.get("after"))
+        except Exception as exc:  # noqa: BLE001
+            self.trace.log("compact_error", error=str(exc)[:200])
+        self.store.event("done", task=st.task_id,
+                         tokens=st.total_tokens(), cost_si=st.total_cost_si())
+        self.trace.log("done", tokens=st.total_tokens(), cost_si=st.total_cost_si())
+        return st
 
     def _run_locked(self):
         """执行到完成/失败/等待人工为止，返回最终状态。"""

@@ -33,7 +33,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | 概念 | 作用 | 一句话 |
 |---|---|---|
 | `Step` | 一个可重跑的步骤 | 普通函数：输入字典 → 结果 + 成本 |
-| `Runner` | 顺序执行 + 容错 + 持久化 | 负责重试/降级/跳过/暂停 |
+| `Runner` | 顺序 / 并行 DAG + 容错 + 持久化 | 负责重试/降级/跳过/暂停/线程池调度 |
 | `RunStore` | `state.json`（任务级小字段·原子写）+ `steps.jsonl`（每步结果追加 journal）+ `events.jsonl` | 崩溃后能接着跑的关键；每步 O(当前数据量) |
 | `Cache` / `Trace` | 动作缓存 + 轨迹 | 贵的调用只花一次；每步都有记录 |
 
@@ -81,6 +81,8 @@ r.run()                    # → done
 并发                同一 workdir 同时只允许一个 Runner（OS 文件锁）；第二个 run() 立即 RuntimeError；等待者拿到锁后重新读盘，不重跑已完成步骤
 锁等待               Runner(..., lock_timeout=0.0)：默认立即失败；>0 每 50ms 重试，超时仍 RuntimeError
 events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N 条并原子重写
+并行 DAG            Runner(..., max_workers=N)：按 Step(needs) 依赖就绪即跑（fan-out/fan-in），needs=None 仍依赖全部前序；key 与顺序模式一致
+并行失败/等待       抛异常则停提交、等在跑步骤收尾并记录已完成，最终 failed；WAITING 等在跑步骤收尾后暂停，approve 后跳过已完成只补跑剩余
 状态损坏/类型不对    当作没有状态；步骤 data 不可 JSON 化记 failed（不把状态留在 running）
 ```
 
@@ -105,7 +107,7 @@ events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N �
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 1,100 行） |
+| 学习/维护成本 | 高 | 中 | 低（约 1,320 行） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；
 团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
@@ -113,7 +115,7 @@ events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N �
 ## 七、边界（明确不做）
 
 ```
-· 不支持并行 / DAG —— 顺序执行覆盖当前所有场景；要 DAG 再演进
+· 并行是单机线程池 DAG（max_workers）：needs 只能指向写在前面的步骤（无环）；needs=None 仍串行；不做多机/单步超时/抢占；CPU 密集重活交给子进程/外部服务
 · 不支持跨机器调度 —— 需要时换框架，不硬造
 · 不做单步超时 —— 交给 LLM client / 外部任务自己处理
 · state.json 不是数据库 —— 单写者、单任务目录；多人并发要换存储
@@ -153,7 +155,7 @@ src/taskflow/runner.py     Step / Runner / StepResult / WAITING
 src/taskflow/state.py      TaskState / RunStore（state.json 原子写 + steps.jsonl 追加 journal）
 src/taskflow/cache.py      Cache（含旧格式兼容）
 src/taskflow/trace.py      Trace（JSONL 轨迹）
-tests/test_runtime.py                44 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存（含上限淘汰）/journal/compact/fsync/深嵌套/needs/并发锁（含 timeout）/events 裁剪/旧格式兼容
+tests/test_runtime.py                53 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存（含上限淘汰）/journal/compact/fsync/深嵌套/needs/并发锁（含 timeout）/events 裁剪/并行 DAG/旧格式兼容
 benchmarks/bench.py                  同一负载基准（基线 commit 6b26899 vs 当前）
 docs/performance.md                  优化前后对比、剩余上限、复现方法
 examples/demo.py                     4 步任务的完整演示

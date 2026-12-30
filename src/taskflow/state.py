@@ -15,6 +15,7 @@
 import json
 import os
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -160,6 +161,7 @@ class RunStore:
         self._steps_fh = None
         self._events_fh = None
         self._lock_fh = None
+        self._io_lock = threading.Lock()   # 并行模式下 event/append 可能从不同线程调用
         self.lock_path = self.root / ".lock"
 
     # ---- 单写者锁：同一 workdir 同时只允许一个 Runner 在跑 ----
@@ -266,11 +268,12 @@ class RunStore:
             meta_json = json.dumps(meta, ensure_ascii=False)
             body = meta_json[:-1] + (', "data": ' if len(meta_json) > 2 else '"data": ') + data_text + "}"
             line = '{"name": %s, "state": %s}\n' % (json.dumps(name, ensure_ascii=False), body)
-        fh = self._ensure_steps_fh()
-        fh.write(line)
-        fh.flush()
-        if self.fsync:
-            os.fsync(fh.fileno())
+        with self._io_lock:
+            fh = self._ensure_steps_fh()
+            fh.write(line)
+            fh.flush()
+            if self.fsync:
+                os.fsync(fh.fileno())
         entry["_journaled"] = True
         return None
 
@@ -370,9 +373,10 @@ class RunStore:
 
     def event(self, kind: str, **fields):
         row = {"ts": round(time.time(), 3), "event": kind, **fields}
-        fh = self._ensure_events_fh()
-        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-        fh.flush()
+        with self._io_lock:
+            fh = self._ensure_events_fh()
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            fh.flush()
         return row
 
     def events(self):

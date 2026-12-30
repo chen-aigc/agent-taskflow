@@ -7,6 +7,7 @@
     就是 agent 系统里的「黑匣子」——没有它，多步任务只能靠人肉猜。
 """
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -18,16 +19,18 @@ class Trace:
         self.path = Path(path) if path else None
         self.rows = []
         self._fh = None
+        self._lock = threading.Lock()      # 并行模式下多个 worker 会同时 log（retry/fallback）
 
     def log(self, event: str, **fields):
         row = {"ts": round(time.time(), 3), "event": event, **fields}
-        self.rows.append(row)
-        if self.path is not None:
-            if self._fh is None:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                self._fh = self.path.open("a", encoding="utf-8")
-            self._fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-            self._fh.flush()
+        with self._lock:
+            self.rows.append(row)
+            if self.path is not None:
+                if self._fh is None:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    self._fh = self.path.open("a", encoding="utf-8")
+                self._fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                self._fh.flush()
         return row
 
     def close(self):
