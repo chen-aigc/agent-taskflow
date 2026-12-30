@@ -108,7 +108,7 @@ class Runner:
         self.context = dict(context or {})
         try:
             json.dumps(self.context, ensure_ascii=False)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             raise ValueError("context 必须可 JSON 序列化：%s" % exc) from exc
         self.state = self.store.load() or TaskState(task_id=task_id)
 
@@ -224,7 +224,7 @@ class Runner:
                     data_fp, data_text = _data_fp_and_text(sr.data)
                 else:
                     json.dumps(sr.data, ensure_ascii=False)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, RecursionError) as exc:
                 st.status = STATUS_FAILED
                 st.error = "%s: 结果不可 JSON 序列化（%s）" % (step.name, str(exc)[:200])
                 self._clear_approval(st, step.name)

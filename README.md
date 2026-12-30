@@ -80,7 +80,7 @@ r.run()                # → done
 
 完整可跑示例：`python examples/demo.py`（重试 → 暂停 → 人工确认 → 新 Runner 从磁盘恢复 → 再跑零调用）。
 
-## 行为保证（都有测试钉死，33 个用例）
+## 行为保证（都有测试钉死，34 个用例）
 
 | 场景 | 行为 |
 |---|---|
@@ -102,12 +102,12 @@ r.run()                # → done
 | 旧任务格式（无 `key_scheme`） | 按 scheme=1 处理：旧 key 算法 + 内联 `state.json`，升级不强制重跑；新增步骤照常执行 |
 
 ```bash
-python -m pytest tests -q      # 33 passed
+python -m pytest tests -q      # 34 passed
 ```
 
 ## 性能（2026-12-30 优化前后实测）
 
-同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.2.2：
+同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.2.3：
 
 | 负载 | 优化前 | 默认（fsync=True） | 极致档（fsync=False） |
 |---|---:|---:|---:|
@@ -169,6 +169,8 @@ pending ──run()──> running ──全部步骤完成──> done
 - scheme=2 的任务恢复时从第 0 步重扫（journal + key 幂等跳过），所以 `state.json` 的 `cursor` 在运行中可能滞后；外部读状态请用 `RunStore.load()`，不要直接解析 `state.json` 的步骤数据。
 - 并发写同一 workdir 仍不支持（单写者）：两个进程同时跑都会报 done，但 journal 会交错/丢行（实测 40 次调用只剩 34 条）；需要并发请换存储/调度。
 - `fsync=False` 快速档：进程被 kill 仍安全（实测恢复 30/30、最多重跑在途 1 步）；掉电/OS 崩溃可能丢尾部或 state.json 损坏 → 当无状态从 0 重跑，不会写坏数据。要掉电零重复请保持默认 `fsync=True`。
+- 内存/溢出边界：`tokens/cost_si/attempts` 用 Python 整数（不会溢出）；`load()/events()/Cache._load()/compact()` 已流式逐行处理，不再把整份 journal 读成一个大字符串；内存上限仍是“全部步骤结果之和”（`prior` 引用全部前序数据）+ 当前步数据。超深嵌套 JSON 会触发 RecursionError → 步骤按 `failed` 处理（不崩溃）；`context` 超深则初始化报 `ValueError`。
+- 磁盘上限：`steps.jsonl` 在 DONE 自动 compact（无重复行时跳过重写），但 `events.jsonl` 与 `cache` 文件只追加不淘汰、单步结果无大小上限（GB 级数据请只存路径，不要塞进 `StepResult.data`）。
 
 ## 已被谁用过
 
@@ -185,7 +187,7 @@ taskflow/
 │  ├─ state.py        TaskState / RunStore / 原子写 / 状态常量
 │  ├─ cache.py        指纹 / Cache
 │  └─ trace.py        Trace（JSONL）
-├─ tests/test_runtime.py   33 个用例
+├─ tests/test_runtime.py   34 个用例
 ├─ examples/demo.py        4 步演示（重试/人工/续跑/幂等）
 ├─ docs/design.md          设计说明（一页讲清）
 ├─ docs/performance.md     性能优化前后对比 / 上限与边界 / 复现方法
@@ -199,5 +201,5 @@ taskflow/
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
-- 状态格式（v0.2.2）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容。
+- 状态格式（v0.2.3）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；load/compact 流式处理。
 - 许可：MIT。

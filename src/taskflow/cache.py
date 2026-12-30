@@ -53,21 +53,22 @@ class Cache:
     def _load(self):
         if not self.path.exists():
             return
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except Exception:  # noqa: BLE001  崩溃时的半行，跳过
-                continue
-            # 兼容旧格式（{"h": 指纹, "r": 结果}）：早期狼人杀缓存就是这么存的，
-            # 不兼容的话升级后旧缓存全失效，重放会白花钱。
-            if "k" in row:
-                self.data[row["k"]] = row
-            elif "h" in row:
-                self.data[row["h"]] = {"k": row["h"], "v": row.get("r", ""),
-                                       "t": row.get("t", 0), "ts": row.get("ts", 0)}
+        with self.path.open("r", encoding="utf-8") as fh:   # 逐行流式读，避免整份缓存进内存
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:  # noqa: BLE001  崩溃时的半行，跳过
+                    continue
+                # 兼容旧格式（{"h": 指纹, "r": 结果}）：早期狼人杀缓存就是这么存的，
+                # 不兼容的话升级后旧缓存全失效，重放会白花钱。
+                if "k" in row:
+                    self.data[row["k"]] = row
+                elif "h" in row:
+                    self.data[row["h"]] = {"k": row["h"], "v": row.get("r", ""),
+                                           "t": row.get("t", 0), "ts": row.get("ts", 0)}
 
     def get(self, key):
         """命中返回缓存值（可能是任何 JSON 值），未命中返回 None。"""

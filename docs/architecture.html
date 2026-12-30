@@ -47,7 +47,7 @@
 <div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 780 行 · 一个目录就是数据库 · 重试 / 降级 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
 <div class="meta">
   <div><b>github.com/chen-aigc/agent-taskflow</b> · Python ≥ 3.9 · MIT</div>
-  <div><b>0 第三方依赖</b> · 4 个模块 · 33 个测试（pytest）· 状态机 5 态</div>
+  <div><b>0 第三方依赖</b> · 4 个模块 · 34 个测试（pytest）· 状态机 5 态</div>
 </div>
 
 <!-- ① 调用方 -->
@@ -212,7 +212,7 @@
     <div class="l">done ──再次 run()──▶ running（cursor 归零；已完成按输入指纹跳过，新增步骤照跑）</div>
   </div>
   <div class="card sm" style="left:1044px;top:54px;width:804px;height:120px;--ac:var(--ac-fsm);font-size:12px;">
-    <h3>行为保证（tests/test_runtime.py，33 个用例）</h3>
+    <h3>行为保证（tests/test_runtime.py，34 个用例）</h3>
     <div class="l">· 同输入重跑：已完成步骤跳过（幂等），不重复扣费；输入变了：自动重跑</div>
     <div class="l">· 步骤抛异常：按 retries 重试 → fallback → failed；返回 WAITING：落盘并退出，approve() 后继续</div>
     <div class="l">· 进程被杀：重放 journal 恢复（尾部半行跳过；正在执行的一步最多重跑一次）；state.json 损坏当无状态</div>
@@ -220,7 +220,7 @@
   </div>
 </div>
 
-<div class="ft">依据 2026-12-30 代码（v0.2.2）：src/taskflow/{runner,state,cache,trace}.py · tests/test_runtime.py · examples/demo.py · docs/design.md · docs/performance.md　|　github.com/chen-aigc/agent-taskflow　|　33 个测试全过</div>
+<div class="ft">依据 2026-12-30 代码（v0.2.3）：src/taskflow/{runner,state,cache,trace}.py · tests/test_runtime.py · examples/demo.py · docs/design.md · docs/performance.md　|　github.com/chen-aigc/agent-taskflow　|　34 个测试全过</div>
 
 <!-- ============================ 连线 ============================ -->
 <svg class="wires" viewBox="0 0 2000 1600" xmlns="http://www.w3.org/2000/svg">

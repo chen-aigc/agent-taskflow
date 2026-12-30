@@ -146,7 +146,7 @@ src/taskflow/runner.py     Step / Runner / StepResult / WAITING
 src/taskflow/state.py      TaskState / RunStore（state.json 原子写 + steps.jsonl 追加 journal）
 src/taskflow/cache.py      Cache（含旧格式兼容）
 src/taskflow/trace.py      Trace（JSONL 轨迹）
-tests/test_runtime.py                33 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存/journal/compact/fsync/旧格式兼容
+tests/test_runtime.py                34 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存/journal/compact/fsync/深嵌套/旧格式兼容
 benchmarks/bench.py                  同一负载基准（基线 commit 6b26899 vs 当前）
 docs/performance.md                  优化前后对比、剩余上限、复现方法
 examples/demo.py                     4 步任务的完整演示

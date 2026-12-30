@@ -608,3 +608,24 @@ def test_scheme2_skip_does_not_build_payload(tmp_path, monkeypatch):
     st = r2.run()
     assert st.status == STATUS_DONE
     assert calls == [], "全部跳过时不应构造任何 payload"
+
+
+def test_deep_nested_json_fails_gracefully(tmp_path):
+    """超深嵌套（JSON 递归溢出）不应让 run() 崩溃，按步骤失败处理；context 则初始化报错。"""
+    def deep(n):
+        root = []
+        cur = root
+        for _ in range(n):
+            nxt = []
+            cur.append(nxt)
+            cur = nxt
+        return root
+
+    d = deep(3000)
+    st = Runner([Step("deep", lambda p: StepResult(data=d))], tmp_path / "data").run()
+    assert st.status == STATUS_FAILED
+    assert "JSON" in st.error
+    disk = json.loads((tmp_path / "data" / "state.json").read_text(encoding="utf-8"))
+    assert disk["status"] == "failed"
+    with pytest.raises(ValueError):
+        Runner([Step("a", lambda p: StepResult(data=1))], tmp_path / "ctx", context={"deep": d})

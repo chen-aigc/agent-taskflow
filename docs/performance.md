@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.2.2（`key_scheme=2`：`state.json` 只放任务级字段 + `steps.jsonl` 追加式 journal + 增量指纹链 + 可选缓存 + DONE 自动 compact + 句柄复用 + 单次序列化 + 可选 `fsync=False` 快速档）
+> 优化：v0.2.3（`key_scheme=2`：`state.json` 只放任务级字段 + `steps.jsonl` 追加式 journal + 增量指纹链 + 可选缓存 + DONE 自动 compact + 句柄复用 + 单次序列化 + `fsync` 可选 + 流式读取/压缩）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -43,7 +43,7 @@
 5. **旧任务不强制迁移**：`state.json` 没有 `key_scheme` 的旧任务按 scheme=1 处理（旧 key 算法 + 内联数据格式），升级后照常跳过已完成步骤；只有新任务用新格式。
 6. **DONE 自动 compact（v0.2.1）**：任务完成时把 journal 压成「每步只留最后一行」；如果本来就没有重复行（首次完成 / 幂等复跑）则跳过重写，所以 50MB 大结果不会每次 DONE 都重写整份数据。也可手动 `RunStore(workdir).compact()`。
 
-## 三·五、极致档（v0.2.2）
+## 三·五、极致档（v0.2.2/v0.2.3）
 
 | 优化 | 内容 | 效果 |
 |---|---|---|
@@ -76,6 +76,9 @@
 | 并发写同一 workdir | **不支持**：两个 Runner 都报 done，但 journal 会互相穿插/覆盖 | 单写者；不要多进程/多线程共用目录；要并发换存储/调度 |
 | 崩溃语义 | at-least-once：正在执行的一步可能重跑一次；`fsync=False` 掉电可能丢尾部（重跑补齐，不写坏） | 步骤副作用做幂等；要掉电零重复用 `fsync=True`（默认） |
 | events.jsonl | 每条事件写入后 flush（无 fsync）；句柄复用后写入很快；50k 条前测读 0.13s | 长期高频重跑可定期归档 events |
+| 内存峰值 | `load()/events()/Cache._load()/compact()` 已流式逐行；内存上限 = 全部步骤结果之和（`prior` 引用全部前序数据）+ 当前步数据；50MB 单结果约 2.5× | 大产物存路径；超大任务拆多个 Runner/子任务 |
+| 溢出风险 | 计数用 Python 整数（无上限）；data_fp 为 80-bit 截断哈希；超深嵌套 JSON 的 `RecursionError` 已捕获 → 步骤 failed / context 初始化 ValueError | 不需要额外防溢出；注意 Python 默认递归深度与内存上限 |
+| events/cache 增长 | 只追加不淘汰（steps.jsonl 已由 DONE compact 压住）；单步结果无大小上限 | 长期高频重跑归档 events；大结果不要放 data；需要时可加轮转/上限 |
 | 缓存 | 仅 `Step(cache=True)` + `cache_dir`；按键命中不含代码版本；fallback/manual 不缓存 | 改步骤实现时清缓存/换 cache_dir |
 | 旧任务（scheme=1） | 仍用旧格式（O(N²) 慢），兼容优先 | 如需变快可新建任务目录重跑，或后续写离线迁移脚本 |
 | journal 重复行 | DONE 自动 compact；运行中途手动 `RunStore.compact()`；events.jsonl 仍随每次运行追加（很小） | 长期高频重跑可定期归档 events |

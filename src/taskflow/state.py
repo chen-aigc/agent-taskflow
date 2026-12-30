@@ -116,17 +116,17 @@ class TaskState:
         return sum(int((s or {}).get("cost_si") or 0) for s in self.steps.values())
 
 
-def _atomic_write_text(path: Path, text: str, fsync: bool = True) -> None:
-    """原子写：同目录临时文件 + os.replace，避免写一半被中断。
+def _atomic_write_lines(path: Path, lines, fsync: bool = True) -> None:
+    """流式原子写：逐行写入临时文件 + flush/可选 fsync + os.replace。
 
-    fsync=True（默认）额外落盘，防掉电/OS 崩溃；fsync=False 只用原子替换，
-    防进程被杀（页缓存仍在），更快但掉电可能丢最后若干步（下次重跑，不会写坏）。
+    不把全部内容拼成一个内存字符串，压缩大 journal 时内存峰值只有单行大小。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
+            for line in lines:
+                fh.write(line)
             fh.flush()
             if fsync:
                 os.fsync(fh.fileno())
@@ -137,6 +137,15 @@ def _atomic_write_text(path: Path, text: str, fsync: bool = True) -> None:
                 os.remove(tmp)
             except OSError:
                 pass
+
+
+def _atomic_write_text(path: Path, text: str, fsync: bool = True) -> None:
+    """原子写单段文本（state.json 很小，直接用这个）。
+
+    fsync=True（默认）额外落盘，防掉电/OS 崩溃；fsync=False 只用原子替换，
+    防进程被杀（页缓存仍在），更快但掉电可能丢最后若干步（下次重跑，不会写坏）。
+    """
+    _atomic_write_lines(path, [text], fsync=fsync)
 
 
 class RunStore:
@@ -213,18 +222,19 @@ class RunStore:
         if not self.steps_log_path.exists():
             return {}
         steps = {}
-        for line in self.steps_log_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-                name, state = row.get("name"), row.get("state")
-                if not isinstance(name, str) or not isinstance(state, dict):
+        with self.steps_log_path.open("r", encoding="utf-8") as fh:
+            for line in fh:            # 逐行流式读，不把整份 journal 读成一个大字符串
+                line = line.strip()
+                if not line:
                     continue
-            except Exception:  # noqa: BLE001  尾部半行/坏行跳过
-                continue
-            steps[name] = state
+                try:
+                    row = json.loads(line)
+                    name, state = row.get("name"), row.get("state")
+                    if not isinstance(name, str) or not isinstance(state, dict):
+                        continue
+                except Exception:  # noqa: BLE001  尾部半行/坏行跳过
+                    continue
+                steps[name] = state
         for entry in steps.values():
             entry["_journaled"] = True
         return steps
@@ -256,10 +266,13 @@ class RunStore:
         if lines_count == len(entries):
             # 已经是一步一行（没有重复行），无需重写——省掉大结果的重复落盘
             return {"steps": len(entries), "before": before, "after": before, "compacted": False}
-        lines = [json.dumps({"name": name, "state": entry}, ensure_ascii=False) + "\n"
-                 for name, entry in entries.items()]
-        text = "".join(lines)
-        _atomic_write_text(self.steps_log_path, text, fsync=self.fsync)
+        # 逐行流式写临时文件，避免把整份 journal 拼成内存大字符串
+        _atomic_write_lines(
+            self.steps_log_path,
+            (json.dumps({"name": name, "state": entry}, ensure_ascii=False) + "\n"
+             for name, entry in entries.items()),
+            fsync=self.fsync,
+        )
         after = self.steps_log_path.stat().st_size if self.steps_log_path.exists() else 0
         return {"steps": len(entries), "before": before, "after": after, "compacted": True}
 
@@ -309,12 +322,13 @@ class RunStore:
         if not self.events_path.exists():
             return []
         out = []
-        for line in self.events_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                out.append(json.loads(line))
-            except Exception:  # noqa: BLE001
-                continue
+        with self.events_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except Exception:  # noqa: BLE001
+                    continue
         return out
