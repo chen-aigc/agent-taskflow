@@ -119,6 +119,7 @@ class Runner:
                     if n not in seen:
                         raise ValueError("Step %s 的 needs 只能引用它前面的步骤：%s" % (name, n))
             seen.add(name)
+        self._index = {s.name: i for i, s in enumerate(self.steps)}
         self.store = RunStore(workdir, fsync=fsync)
         self.task_id = task_id
         self.cache = (Cache(cache_dir, max_entries=cache_max_entries)
@@ -137,6 +138,9 @@ class Runner:
         """获取 workdir 独占锁（并发直接 RuntimeError），跑完/暂停/失败后释放。"""
         self.store.acquire_lock(self.lock_timeout)
         try:
+            # 等锁期间持有者可能已经完成/推进了任务：拿到锁后必须重新读盘，
+            # 否则用 __init__ 时的旧状态会重复执行已完成步骤（lock_timeout>0 时尤其明显）。
+            self.state = self.store.load() or TaskState(task_id=self.task_id)
             return self._run_locked()
         finally:
             self._close()
@@ -370,12 +374,10 @@ class Runner:
                 if s.name in st.steps:
                     prior[s.name] = (st.steps[s.name] or {}).get("data")
         else:
-            # 只给声明过的前置步骤结果；顺序按 steps 列表顺序，保证稳定
-            for idx, s in enumerate(self.steps):
-                if idx >= st.cursor:
-                    break
-                if s.name in needs and s.name in st.steps:
-                    prior[s.name] = (st.steps[s.name] or {}).get("data")
+            # 只给声明过的前置步骤结果（按 steps 列表顺序）；用 name→index 直接取，O(len(needs))
+            for n in sorted(needs, key=lambda x: self._index[x]):
+                if self._index[n] < st.cursor and n in st.steps:
+                    prior[n] = (st.steps[n] or {}).get("data")
         # approved/note 只给「刚被批准的那一步」，不会传染给后面的步骤/后续新步骤
         approved = bool(st.waiting_input.get("approved")) and st.approved_step == step.name
         note = (st.waiting_input.get("note") or "") if approved else ""

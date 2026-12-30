@@ -78,7 +78,7 @@ r.run()                    # → done
 收尾压缩（DONE）    自动 compact：每步只留最后一行；无重复行则跳过重写（大结果不重复写）；可手动 RunStore.compact()
 性能                 1600 步×1KB：39s → 5.0s（默认）/ 0.29s（快速）；800 步幂等复跑：17s → 0.04s（详见 performance.md）
 按需依赖            Step(needs=[...])：只取指定前序结果；needs=[] 不取、None=全部；key 只依赖 needs+context
-并发                同一 workdir 同时只允许一个 Runner（OS 文件锁）；第二个 run() 立即 RuntimeError，结束后/崩溃自动释放
+并发                同一 workdir 同时只允许一个 Runner（OS 文件锁）；第二个 run() 立即 RuntimeError；等待者拿到锁后重新读盘，不重跑已完成步骤
 锁等待               Runner(..., lock_timeout=0.0)：默认立即失败；>0 每 50ms 重试，超时仍 RuntimeError
 events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N 条并原子重写
 状态损坏/类型不对    当作没有状态；步骤 data 不可 JSON 化记 failed（不把状态留在 running）
@@ -105,7 +105,7 @@ events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N �
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 1,000 行） |
+| 学习/维护成本 | 高 | 中 | 低（约 1,100 行） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；
 团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。

@@ -839,8 +839,10 @@ def test_lock_timeout_waits_until_released(tmp_path):
 
     started = threading.Event()
     release = threading.Event()
+    calls = []
 
     def slow(payload):
+        calls.append(1)
         started.set()
         release.wait(3)
         return StepResult(data=1)
@@ -854,9 +856,10 @@ def test_lock_timeout_waits_until_released(tmp_path):
         threading.Timer(0.2, release.set).start()
         r2 = Runner([Step("slow", slow, retries=0)], d, lock_timeout=2.0)
         t0 = time.perf_counter()
-        st = r2.run()          # 等 r1 释放锁后再跑（r2 在 r1 完成前构造，state 为空→会重新执行步骤）
+        st = r2.run()          # r2 在 r1 完成前构造并等锁；拿到锁后重读 state=done → 幂等跳过
         waited = time.perf_counter() - t0
         assert st.status == STATUS_DONE and waited >= 0.15
+        assert len(calls) == 1, "拿到锁后应重新读盘，看到 r1 已完成 → 幂等跳过，不重复执行"
     finally:
         release.set()
         t.join(5)

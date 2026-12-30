@@ -44,7 +44,7 @@
 <body>
 
 <h1>agent-taskflow · 系统架构</h1>
-<div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 1,000 行 · 一个目录就是数据库 · 重试 / 降级 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
+<div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 1,100 行 · 一个目录就是数据库 · 重试 / 降级 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
 <div class="meta">
   <div><b>github.com/chen-aigc/agent-taskflow</b> · Python ≥ 3.9 · MIT</div>
   <div><b>0 第三方依赖</b> · 4 个模块 · 44 个测试（pytest）· 状态机 5 态</div>
@@ -109,7 +109,7 @@
 
 <!-- ③ 主循环 -->
 <div class="layer" style="left:64px;top:570px;width:1872px;height:310px;--tint:#fff4e6;--tint-b:#f3d9b5;--layer-ac:var(--ac-run);">
-  <div class="lt"><span class="no">③</span>Runner 主循环 — runner.py（348 行）</div>
+<div class="lt"><span class="no">③</span>Runner 主循环 — runner.py（427 行）</div>
   <div class="ln">顺序执行 · 输入指纹幂等 · 重试 / 降级 · WAITING / approve · 每步落盘</div>
   <div class="card sm" style="left:24px;top:90px;width:360px;height:146px;--ac:var(--ac-run);">
     <h3>1 · 取输入 + 指纹</h3>
@@ -147,23 +147,23 @@
 <!-- ④ 模块 -->
 <div class="layer" style="left:64px;top:910px;width:1096px;height:410px;--tint:#eef8fc;--tint-b:#c9e5f2;--layer-ac:var(--ac-mod);">
   <div class="lt"><span class="no">④</span>四个模块 · 全部纯标准库</div>
-  <div class="ln">src/taskflow/ — 5 个文件 777 行（含注释）</div>
+<div class="ln">src/taskflow/ — 5 个文件 1088 行（含注释）</div>
   <div class="card sm" style="left:24px;top:62px;width:520px;height:150px;--ac:var(--ac-mod);">
-  <h3>runner.py <small>348 行 · 核心</small></h3>
+<h3>runner.py <small>427 行 · 核心</small></h3>
     <div class="l">· Step / StepResult / Runner：顺序执行、幂等 key、重试 / 降级、WAITING / approve</div>
     <div class="l">· <span class="k">run() / approve(note) / result_of(name) / cost_summary()</span></div>
     <div class="l">· 成本汇总：<span class="k">total_tokens() / total_cost_si()</span>（整数微元）</div>
     <div class="l">· scheme=2：每步 append_step（journal）+ event/trace；state.json 只在状态切换时 save</div>
   </div>
   <div class="card sm" style="left:564px;top:62px;width:508px;height:150px;--ac:var(--ac-mod);">
-    <h3>state.py <small>237 行 · 状态与落盘</small></h3>
+<h3>state.py <small>417 行 · 状态与落盘</small></h3>
     <div class="l">· StepState / TaskState / RunStore（workdir 目录）</div>
     <div class="l">· <span class="k">_atomic_write_text</span>：临时文件 + fsync + 原子替换</div>
     <div class="l">· state.json（任务级）+ steps.jsonl（追加 journal）+ events.jsonl</div>
     <div class="l">· 每步 append_step 追加一行；fsync 可选（默认开/快速档关）；DONE 自动 compact（无重复行跳过）</div>
   </div>
   <div class="card sm" style="left:24px;top:224px;width:520px;height:150px;--ac:var(--ac-mod);">
-    <h3>cache.py <small>107 行 · 幂等缓存</small></h3>
+<h3>cache.py <small>159 行 · 幂等缓存</small></h3>
     <div class="l">· <span class="k">fingerprint(value)</span>：输入指纹（稳定、与顺序无关）</div>
     <div class="l">· Cache：按输入指纹缓存贵调用；<span class="k">Step(cache=True)</span> 时 Runner 自动 get/put</div>
     <div class="l">· 兼容旧格式 <span class="k">{"h": 指纹, "r": 结果}</span>；<span class="k">cache_dir=None</span> 时不启用</div>

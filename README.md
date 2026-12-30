@@ -1,7 +1,7 @@
 # taskflow —— 通用 Agent 运行时（单机版）
 
 > 把「多步任务 + 崩溃恢复 + 重试 + 降级 + 人工确认 + 成本记账 + 轨迹」抽成 **零依赖的公共设施**。
-> 约 1,000 行纯 Python（标准库），一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
+> 约 1,100 行纯 Python（标准库），一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
 
 > 📦 独立包名：`agent-taskflow`，导入名：`taskflow`。
 > 源自 [manju-pipeline](https://github.com/chen-aigc/manju-pipeline) 的 `core/taskflow`（漫剧管线与狼人杀多 Agent 实验台共用）。
@@ -29,7 +29,7 @@
 
 ## 特性
 
-- **纯标准库**：`cache.py / state.py / trace.py / runner.py`，约 1,000 行，无第三方依赖
+- **纯标准库**：`cache.py / state.py / trace.py / runner.py`，约 1,100 行，无第三方依赖
 - **状态机极小**：`pending → running → done / waiting / failed`，没有玄学
 - **崩溃安全**：`state.json`（任务级小字段）原子写；每步结果追加进 `steps.jsonl` journal（一行 fsync，只追加不重写）；journal 尾部半行忽略，坏 `state.json` 当作没有状态不抛异常
 - **幂等**：同输入重跑已完成步骤直接跳过；输入变了自动重跑
@@ -158,7 +158,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 1,000 行） |
+| 学习/维护成本 | 高 | 中 | 低（约 1,100 行） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 本包够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已隔离在 `Runner` 后面。
 
@@ -174,7 +174,7 @@ pending ──run()──> running ──全部步骤完成──> done
 - `StepResult(ok=False)` 只记录失败标记，不会中断流程；要重试/降级/终止请抛异常。
 - `steps.jsonl` 是追加式 journal：同一步重跑会追加新行（加载时最后一行生效）；**任务 DONE 自动 compact** 压回每步一行，运行中途可手动 `RunStore(workdir).compact()`；`events.jsonl` 仍随每次运行追加（每步一条，很小），可用 `RunStore(workdir).trim_events(keep_last=N)` 手动裁剪。
 - scheme=2 的任务恢复时从第 0 步重扫（journal + key 幂等跳过），所以 `state.json` 的 `cursor` 在运行中可能滞后；外部读状态请用 `RunStore.load()`，不要直接解析 `state.json` 的步骤数据。
-- 并发写同一 workdir：由 OS 文件锁强制单写者（默认第二个 Runner 立即 `RuntimeError`；`lock_timeout>0` 时最多等待该秒数后仍失败，实测跨进程 A 被拒、B 正常跑完 20 步、状态无混杂）；不排队/不落任务，要并发请拆 workdir 或换存储/调度。
+- 并发写同一 workdir：由 OS 文件锁强制单写者（默认第二个 Runner 立即 `RuntimeError`；`lock_timeout>0` 时最多等待该秒数后仍失败：3 进程实测只第一个执行 10 步、其余拿到锁后重新读盘按 done 幂等跳过，calls 总计 10）；不排队/不落任务，要并发请拆 workdir 或换存储/调度。
 - `fsync=False` 快速档：进程被 kill 仍安全（实测恢复 30/30、最多重跑在途 1 步）；掉电/OS 崩溃可能丢尾部或 state.json 损坏 → 当无状态从 0 重跑，不会写坏数据。要掉电零重复请保持默认 `fsync=True`。
 - 内存/溢出边界：`tokens/cost_si/attempts` 用 Python 整数（不会溢出）；`load()/events()/Cache._load()/compact()` 已流式逐行处理，不再把整份 journal 读成一个大字符串；内存上限仍是“全部步骤结果之和”（`prior` 引用全部前序数据）+ 当前步数据。超深嵌套 JSON 会触发 RecursionError → 步骤按 `failed` 处理（不崩溃）；`context` 超深则初始化报 `ValueError`。
 - 磁盘上限：`steps.jsonl` 在 DONE 自动 compact（无重复行时跳过重写），`events.jsonl` 可手动 `trim_events` 裁剪，`cache` 可设 `cache_max_entries=N`（墓碑过多自动 compact）或手动 `Cache.compact()`；单步结果仍无大小上限（GB 级数据请只存路径，不要塞进 `StepResult.data`）。
