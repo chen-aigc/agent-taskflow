@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.5.6（上一行全部 + 混血执行：Python 编排 + Go 并发池 + C++ CPU worker + 压力测试/阻塞背压 + 安全/健壮性加固 + Linux CI 验证 + 20 分钟持续 soak，见 `docs/hybrid.md`、`docs/security.md`）
+> 优化：v0.6.0（上一行全部 + 本地极致增强（Step 超时/重试退避抖动/version 失效）+ 本地极限基准（10 万步/2 万 Go 作业/1000 C++ 作业），见 `docs/hybrid.md`、`docs/security.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -176,6 +176,26 @@
 
 说明：CI 保留短 race 浸泡（480 作业）做每次提交的快速回归；20 分钟 soak 适合本地/夜间长跑，不放进每次 push 的 CI。限制：单机、Windows、workers=8、fsync 仅 1/20 周期，未覆盖磁盘满/断电/权限错误/Python 被杀/24h 长稳；详见 `docs/security.md` 第 11 节。结果 JSON：`docs/hybrid_soak_results.json`、`docs/hybrid_soak_chaos_results.json`。
 
+## 五·十、本地极限基准（v0.6.0，2026-12-31，本机 16 核）
+
+`python benchmarks/local_extreme.py --out docs/local_extreme_results.json`（全部 `fsync=False`；7 场景 0 失败；Windows / Python 3.12.10）：
+
+| 场景 | 结果 |
+|---|---|
+| 100,000 独立步骤（max_workers=1，顺序路径） | **4.685s（21,347 步/秒）**；journal 100,000 行；Python RSS 75.0→161.6MB（含 10 万步 trace.rows/状态对象） |
+| 20,000 独立步骤（max_workers=32，并行调度） | **1.364s（14,666 步/秒）**；RSS 159.2→161.0MB |
+| 5,000 步串行依赖链（needs=[prev]，顺序） | **0.232s（21,509 步/秒）** |
+| 20 层×50 全连接 DAG + join（1001 步，max_workers=32） | **0.118s（8,507 步/秒）**；join 的 prior 正好 50 项（O(N+E) 就绪队列） |
+| 100 步×1MB 结果（约 100MB journal，顺序） | **0.807s**；100 行（无重复行时 DONE 不重写） |
+| 20,000 个 Go sleep(0) 作业（workers=64） | **2.452s（8,156 jobs/s）**；提交 20,000、journal 20,000 行、q=0/pump=0；Go RSS 6.9→12.4MB |
+| 1,000 个 C++ hash(200k×2) 作业（workers=32） | **2.828s（353.6 jobs/s）**；hash 全部 = `4ce4713a407b2125`；Go RSS 6.6→22.3MB |
+
+说明：
+- 10 万步场景接近线性：约 21k 步/秒（顺序）、14.7k 步/秒（32 线程并行，线程调度开销大于小步骤本身），未出现 O(N²) 回退；内存峰值约 162MB（其中 trace.rows 保留全部轨迹；不需要轨迹可自行清空/不传 trace_path，但内存结构仍在）。
+- 与 v0.5.6 新增的 Step 超时/退避/version 默认关闭（timeout=None、retry_delay=0、version=None），对上述吞吐无影响；默认 key 与旧版一致。
+- 100k/20k 是单机、`fsync=False` 的数字；`fsync=True` 默认档仍以每步落盘为主（1600 步×1KB 约 5s）。大结果 100×1MB 证明 journal 无重复写时不会二次落盘。
+- 原始数据（含 RSS/耗时）在 `docs/local_extreme_results.json`。
+
 ## 六、复现
 
 ```bash
@@ -195,4 +215,7 @@ python benchmarks/hybrid_security_probe.py --out docs/hybrid_security_results.js
 # 持续浸泡（本地/夜间；20 分钟主浸泡 + 3 分钟 chaos 专项）
 python benchmarks/hybrid_soak.py --minutes 20 --workers 8 --seed 20261231 --gate-every 7 --chaos-every 2500 --fsync-every 20 --out docs/hybrid_soak_results.json
 python benchmarks/hybrid_soak.py --minutes 3 --workers 8 --seed 99 --gate-every 5 --chaos-every 40 --fsync-every 10 --out docs/hybrid_soak_chaos_results.json
+
+# 本地极限基准（10 万步/深链/宽 DAG/大结果/混血高吞吐）
+python benchmarks/local_extreme.py --out docs/local_extreme_results.json
 ```

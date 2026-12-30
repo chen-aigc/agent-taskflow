@@ -1,7 +1,7 @@
 # taskflow —— 通用 Agent 运行时（单机版）
 
 > 把「多步任务 + 崩溃恢复 + 重试 + 降级 + 人工确认 + 成本记账 + 轨迹」抽成 **零依赖的公共设施**。
-> 约 2,060 行 Python（标准库）+ 可选 Go/C++ 混血组件，一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
+> 约 2,170 行 Python（标准库）+ 可选 Go/C++ 混血组件，一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
 
 > 📦 独立包名：`agent-taskflow`，导入名：`taskflow`。
 > 源自 [manju-pipeline](https://github.com/chen-aigc/manju-pipeline) 的 `core/taskflow`（漫剧管线与狼人杀多 Agent 实验台共用）。
@@ -30,13 +30,15 @@
 
 ## 特性
 
-- **纯标准库**：`cache.py / state.py / trace.py / hybrid.py / runner.py`，约 2,060 行，无第三方依赖（Go/C++ 是可选的混血组件）
+- **纯标准库**：`cache.py / state.py / trace.py / hybrid.py / runner.py`，约 2,170 行，无第三方依赖（Go/C++ 是可选的混血组件）
 - **状态机极小**：`pending → running → done / waiting / failed`，没有玄学
 - **崩溃安全**：`state.json`（任务级小字段）原子写；每步结果追加进 `steps.jsonl` journal（一行 fsync，只追加不重写）；journal 尾部半行忽略，坏 `state.json` 当作没有状态不抛异常
 - **幂等**：同输入重跑已完成步骤直接跳过；输入变了自动重跑
-- **重试 / 降级**：`Step(name, fn, retries=3, fallback=...)`
+- **重试 / 退避 / 降级**：`Step(name, fn, retries=3, fallback=..., retry_delay=..., retry_backoff=..., retry_max_delay=..., retry_jitter=...)`；指数退避 + 封顶 + 可选抖动，Python 步骤与外部 job 都生效
+- **每步超时**：`Step(..., timeout=秒)`；job 步骤由 Go 端硬超时（`cpp` 杀子进程、`go` hash 可中断、`sleep` 可取消；覆盖调度器默认 `job_timeout_ms`）；Python 步骤为软超时（线程无法强杀，超时后后台线程可能继续跑完）——超时都走重试 → fallback → failed
+- **实现版本失效**：`Step(..., version="v2")` 参与 key；改了步骤实现/提示词/算法但输入没变时，改 version 即可让幂等跳过与 cache 失效（不设则完全兼容旧 key）
 - **人工确认**：步骤返回 `WAITING`；`approve(note)` 后从该步继续
-- **按需依赖（`Step(needs=[...])`）**：只把指定前序步骤的结果放进 `payload["prior"]`，`needs=[]` 不取前序、`needs=None` 兼容旧行为（全部前序）；key 只依赖声明的 needs + context，payload 更小、无关步骤变化不触发重跑
+- **按需依赖（`Step(needs=[...])`）**：只把指定前序步骤的结果放进 `payload["prior"]`，`needs=[]` 不取前序、`needs=None` 兼容旧行为（全部前序）；key 只依赖声明的 needs + context（以及可选的 Step.version），payload 更小、无关步骤变化不触发重跑
 - **单写者锁**：同一 workdir 同时只允许一个 Runner 运行（OS 文件锁，进程崩溃自动释放）；`lock_timeout=0` 时并发的第二个 Runner 立即抛 `RuntimeError`，设 `lock_timeout>0` 则最多等这么久，不再静默覆盖/丢行
 - **单机并行 DAG（`max_workers=N`）**：`Step(needs=[...])` 表达依赖，就绪步骤用 `ThreadPoolExecutor` 并行执行，支持 fan-out / fan-in join；`needs=[]` 无依赖、`needs=None` 仍依赖全部前序（串行）。key 与顺序模式一致（顺序↔并行可互相续跑）；worker 只跑步骤函数，journal/state 仍由主线程单写者落盘
 - **混血执行（Python 编排 + Go 并发 + C++ CPU）**：`Step(..., fn=None, job={...})` 把 CPU 重活交给常驻 Go worker 池（`GoScheduler`），Go 并发拉起 C++ `cpu_worker`（或跑 Go 原生计算）；Python 仍负责 DAG/key/journal/缓存/审批/重试。详见 `docs/hybrid.md`
@@ -115,9 +117,9 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 
 压力测试：`python benchmarks/hybrid_stress.py --out docs\hybrid_stress_results.json`（10000 作业 1.263s / 7,916 jobs/s；200 个 C++ hash 1.016–1.288s；500 fan-out→join 0.171s；同一 Go 池复用 100 轮 RSS 稳定约 12MB、线程/事件队列归零；超时风暴后无残留子进程）。压力测试发现并修复了一个真实问题：Go 作业队列（容量 1024）满时旧实现报“提交队列已满”导致失败，现改为**阻塞提交（背压）**；`Runner.max_workers=1500` + Go 4 workers + 1300 作业实测 0.834s 全部完成（旧实现约第 1056 个作业失败）。详见 `docs/hybrid.md` 第八节。
 
-安全测试（v0.5.6）：`benchmarks/hybrid_security_probe.py` + `tests/test_hybrid_security.py`（11 条，其中 POSIX 锁边界 1 条在 Windows skip）+ `benchmarks/hybrid_cpp_fuzz.py`（236 例参数 fuzz）+ Go 单测/fuzz + 随机 race 浸泡 + 持续 soak。job 字段注入、步骤名注入协议、shell 元字符路径均未成功；修复：① worker 输出洪泛——旧 Go 在 64MiB stdout 下峰值 RSS **457.6MB**，加 **stdout 1MiB / stderr 64KiB** 上限后 0.16s 失败、峰值 **11.3MB**；② `Step.job` 分发时重新校验；③ 非法 UTF-8 的 journal/events/cache 行只跳过该行；④ 含孤立 Unicode 代理项的步骤名/task_id/context 初始化即拒绝；⑤ `cpp_bin` 相对路径在 `GoScheduler` 初始化时解析为绝对路径（不再出现“初始化通过、执行时被 Go 拒绝”）。**明确边界**：workdir 里的 `state.json`/journal/缓存可被有写权限者伪造（可绕过 approval、改写 journal/cache 结果、硬链接写穿 journal）；POSIX 删除 `.lock` 可绕过单写者锁（Linux CI 有测试验证）；`GoScheduler.submit()`/Go stdin 可执行任意绝对路径二进制——不要把 workdir 放在共享目录，不要把低层 API/Go stdin 暴露给不可信输入。完整报告见 `docs/security.md`。
+安全测试（v0.6.0）：`benchmarks/hybrid_security_probe.py` + `tests/test_hybrid_security.py`（11 条，其中 POSIX 锁边界 1 条在 Windows skip）+ `benchmarks/hybrid_cpp_fuzz.py`（236 例参数 fuzz）+ Go 单测/fuzz + 随机 race 浸泡 + 持续 soak。job 字段注入、步骤名注入协议、shell 元字符路径均未成功；修复：① worker 输出洪泛——旧 Go 在 64MiB stdout 下峰值 RSS **457.6MB**，加 **stdout 1MiB / stderr 64KiB** 上限后 0.16s 失败、峰值 **11.3MB**；② `Step.job` 分发时重新校验；③ 非法 UTF-8 的 journal/events/cache 行只跳过该行；④ 含孤立 Unicode 代理项的步骤名/task_id/context 初始化即拒绝；⑤ `cpp_bin` 相对路径在 `GoScheduler` 初始化时解析为绝对路径（不再出现“初始化通过、执行时被 Go 拒绝”）。**明确边界**：workdir 里的 `state.json`/journal/缓存可被有写权限者伪造（可绕过 approval、改写 journal/cache 结果、硬链接写穿 journal）；POSIX 删除 `.lock` 可绕过单写者锁（Linux CI 有测试验证）；`GoScheduler.submit()`/Go stdin 可执行任意绝对路径二进制——不要把 workdir 放在共享目录，不要把低层 API/Go stdin 暴露给不可信输入。Python 步骤的 `timeout` 是软超时（无法强杀线程，副作用可能继续）；完整报告见 `docs/security.md`。
 
-**Linux CI 已验证（2026-12-31，GitHub Actions `ubuntu-latest`，run `52803141640`（代码提交 `d86532c`）全部 success；其后文档提交 `764f0e2` 的 run `52803566446` 同样全绿）**：`go vet`、Go 单测（`-race`）、Go fuzz（两个 target 各 5s）、Go race 随机浸泡（3 轮×160 = 480 个混合并发作业，0 DATA RACE）、C++ ASan/UBSan 下 **236 例参数 fuzz**、全量 pytest（**79 passed**，含 POSIX 锁边界与混血/安全用例）、C++ `-D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG` 加固构建 fuzz + 23 测试均通过；`actions/checkout`、`setup-python`、`setup-go` 已固定到 commit SHA，workflow `permissions: contents: read`。此前自 v0.2.3 起 CI 在 Linux 一直失败（`test_deep_nested_json_fails_gracefully` 假设 3000 层嵌套必然 `RecursionError`，而 CI 的 Python 能序列化 → 任务正常 `done`），已改为解释器自适应测试。
+**Linux CI 已验证（2026-12-31，GitHub Actions `ubuntu-latest`，run `52812398021`（v0.6.0 代码提交 `4144da4`）全部 success）**：`go vet`、Go 单测（`-race`，6 个 Test + 2 Fuzz）、Go fuzz（两个 target 各 5s）、Go race 随机浸泡（3 轮×160 = 480 个混合并发作业，0 DATA RACE）、C++ ASan/UBSan 下 **236 例参数 fuzz**、全量 pytest（**85 passed**，含 POSIX 锁边界、混血/安全与本地极致增强用例）、C++ `-D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG` 加固构建 fuzz + 23 测试均通过；`actions/checkout`、`setup-python`、`setup-go` 已固定到 commit SHA，workflow `permissions: contents: read`。此前自 v0.2.3 起 CI 在 Linux 一直失败（`test_deep_nested_json_fails_gracefully` 假设 3000 层嵌套必然 `RecursionError`，而 CI 的 Python 能序列化 → 任务正常 `done`），已改为解释器自适应测试。
 > 未安装 clang/LLVM/MSVC 且 MSYS2 gcc 缺 `libasan`/`libubsan`，所以 Windows 本地用 `_GLIBCXX_DEBUG`/`_GLIBCXX_ASSERTIONS` + release 各跑 236 例 fuzz（bad=0）与 `g++ -fanalyzer`；真正 ASan/UBSan 在 Linux CI 执行。
 
 **持续浸泡（2026-12-31，本机 16 核，`benchmarks/hybrid_soak.py`；不放进每次 CI，作为本地/夜间长跑）**：
@@ -129,7 +131,21 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 
 > 为什么此前放在 CI 里的只是“3 轮×160 作业”的短浸泡：CI 每次提交需要 1–3 分钟级反馈，20 分钟长跑不适合每次 push；长稳结论应由独立 soak（本地或夜间/手动 workflow）给出。脚本、JSON 结果与限制见 `docs/security.md` 第 11 节、[docs/hybrid_soak_results.json](docs/hybrid_soak_results.json)、[docs/hybrid_soak_chaos_results.json](docs/hybrid_soak_chaos_results.json)。
 
-## 行为保证（都有测试钉死，79 个用例；Windows 本地 78 passed + 1 skipped）
+**本地极限基准（2026-12-31，本机 16 核，`benchmarks/local_extreme.py`，全部 `fsync=False`，7 场景 0 失败）**：
+
+| 场景 | 结果 |
+|---|---|
+| 100,000 独立步骤（max_workers=1，顺序路径） | **4.685s（21,347 步/秒）**；journal 100,000 行；Python RSS 75.0→161.6MB |
+| 20,000 独立步骤（max_workers=32） | 1.364s（14,666 步/秒）；RSS 159.2→161.0MB |
+| 5,000 步串行依赖链 `needs=[prev]` | 0.232s（21,509 步/秒） |
+| 20 层×50 全连接 DAG + join（1001 步，workers=32） | **0.118s**；join 的 prior 正好 50 项 |
+| 100 步×1MB 结果（约 100MB journal） | 0.807s；100 行；无重复写 |
+| 20,000 个 Go sleep(0) 作业（workers=64） | **2.452s（8,156 jobs/s）**；提交 20,000、journal 20,000 行、q=0/pump=0；Go RSS 6.9→12.4MB |
+| 1,000 个 C++ hash(200k×2) 作业（workers=32） | **2.828s（353.6 jobs/s）**；hash 全部 = `4ce4713a407b2125`；Go RSS 6.6→22.3MB |
+
+说明：`fsync=False` 快速档，机器 16 核 Windows / Python 3.12.10；100k 测试的 Python 进程 RSS 含 trace.rows 等内存结构；结果文件 [docs/local_extreme_results.json](docs/local_extreme_results.json)，细节见 `docs/performance.md` 五·十。
+
+## 行为保证（都有测试钉死，85 个用例；Windows 本地 84 passed + 1 skipped）
 
 | 场景 | 行为 |
 |---|---|
@@ -157,6 +173,9 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 | 混血背压 | Go `jobs` 队列满时阻塞提交而非报错；Go 池 1 worker、`Runner.max_workers=1500`、1200 个作业也能全部完成（旧实现会报“提交队列已满”）；失败/超时仍按重试→降级→failed 处理 |
 | 混血安全（输入） | job 只认白名单字段（多余 `bin/args/cmd/shell` 丢弃）、非法类型/范围初始化即拒绝；分发时再次规范化（防运行期改写 `step.job`）；步骤名含换行/引号/NUL/伪协议不生效；`cpp_bin` 路径含 `&`/空格/中文不经 shell |
 | 混血安全（输出/故障） | worker stdout 超 1MiB / stderr 超 64KiB → 步骤失败（不再整段收进内存）；非 JSON 结果/协议错误/Go 提前退出 → `failed`；未知 id 的结果被忽略；畸形 Go stdin 只产生合法 JSON 错误，不崩溃 |
+| 每步超时（`Step(timeout=秒)`） | job 步骤：Go 端硬超时（`cpp` 杀 C++ 子进程；`go` hash 检查 context；`sleep` 可取消），用 `spec.timeout_ms` 覆盖调度器 `job_timeout_ms`，错误信息形如 `cpp 超时（40ms）`/`go 计算超时（50ms）`/`sleep 超时（60ms）`；超时按 `retries`/`fallback` 处理。Python 步骤：软超时（daemon 线程 `join(timeout)`，超时抛 `TimeoutError`，后台线程无法被强杀） |
+| 重试退避/抖动（`retry_delay/backoff/max_delay/jitter`） | 第 n 次失败后等待 `min(max_delay, delay*backoff^(n-1))`，抖动在 `[1-j,1+j]` 乘性区间；trace 的 retry 事件记录 `delay`；Python 步骤在工作线程内等待，job 步骤用退避定时器（退避期间仍占在途名额，失败/WAITING 后不再提交） |
+| 版本失效（`Step(version=...)`） | 非 None 时进入顺序/并行/混血所有路径的 key（job 步骤同时含 job 规格）；改 version 会让幂等跳过与 cache 失效；不设时 key 与旧版完全一致（兼容旧任务） |
 | 坏编码/坏文件 | `steps.jsonl` 中非法 UTF-8 行被跳过（其余步骤仍是已完成，不再整份 journal 当无状态重跑）；`events.jsonl` 非法行被 `events()`/`trim_events()` 跳过；`cache` 坏行跳过、好行可用；`state.json` 损坏仍按无状态处理 |
 | 非法 Unicode 输入 | 步骤名/needs/task_id/context 含未配对代理项 → 初始化 `ValueError`（不让 `run()` 中途抛 UnicodeEncodeError）；含代理项的步骤 data 按“结果不可 JSON 化”记 `failed`；正常中文/emoji 名称与 context 可运行 |
 | POSIX 锁边界（Linux CI） | 删除 `.lock` 后第二个 Runner 可并发进入（flock 跟随 inode）；Windows 上打开中的 `.lock` 无法删除、第二个 Runner 仍被拒绝；该锁不是跨用户安全边界，靠 workdir ACL |
@@ -167,12 +186,12 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 | 旧任务格式（无 `key_scheme`） | 按 scheme=1 处理：旧 key 算法 + 内联 `state.json`，升级不强制重跑；新增步骤照常执行 |
 
 ```bash
-python -m pytest tests -q      # Linux 79 passed；Windows 78 passed + 1 skipped（仅 POSIX 锁测试）；缺 g++/go 时混血/安全测试 skip
+python -m pytest tests -q      # Linux 85 passed；Windows 84 passed + 1 skipped（仅 POSIX 锁测试）；缺 g++/go 时混血/安全测试 skip
 ```
 
 ## 性能（2026-12-30 优化前后实测）
 
-同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.5.6：
+同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.6.0：
 
 | 负载 | 优化前 | 默认（fsync=True） | 极致档（fsync=False） |
 |---|---:|---:|---:|
@@ -208,7 +227,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | `RunStore` | `state.json`（原子写）+ `events.jsonl` | 崩溃后能接着跑的关键 |
 | `Cache` / `Trace` | 动作缓存 + 轨迹 | 贵的调用只花一次；每步都有记录 |
 
-`Runner(steps, workdir, task_id="task", cache_dir=None, trace_path=None, context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0, max_workers=None, scheduler=None)`；`r.run()`；`r.approve(note="")`；`r.result_of(name)`；`r.cost_summary()`。`Step(name, fn=None, retries=1, fallback=None, description="", cache=False, needs=None, job=None)`；`GoScheduler(go_bin, cpp_bin=None, workers=None, job_timeout_ms=600000)`。
+`Runner(steps, workdir, task_id="task", cache_dir=None, trace_path=None, context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0, max_workers=None, scheduler=None)`；`r.run()`；`r.approve(note="")`；`r.result_of(name)`；`r.cost_summary()`。`Step(name, fn=None, retries=1, fallback=None, description="", cache=False, needs=None, job=None, timeout=None, retry_delay=0.0, retry_backoff=2.0, retry_max_delay=30.0, retry_jitter=0.0, version=None)`；`GoScheduler(go_bin, cpp_bin=None, workers=None, job_timeout_ms=600000)`。
 
 ## 为什么不直接用 Temporal / LangGraph
 
@@ -220,7 +239,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 2,060 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 2,170 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 本包够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已隔离在 `Runner` 后面。
 
@@ -231,7 +250,7 @@ pending ──run()──> running ──全部步骤完成──> done
 - 不支持跨机器调度 —— 需要时换框架，不硬造；
 - 不做单步超时 —— 交给 LLM client / 外部任务自己处理；
 - `state.json` 不是数据库 —— 单写者、单任务目录；多人并发要换存储。
-- 缓存只按“输入指纹”命中，**不含代码版本**：改了步骤实现且输入没变时会命中旧缓存；升级步骤逻辑请换 `cache_dir` 或清掉缓存文件。
+- 缓存/幂等 key 默认只按“输入指纹”命中、**不含代码版本**：改了步骤实现且输入没变时会命中旧结果；用 `Step(..., version="v2")` 可主动失效（顺序/并行/混血 key 一致），或换 `cache_dir`/清缓存。
 - 缓存是选配：只有 `Step(..., cache=True)` 的纯/幂等步骤会被缓存；`fallback` 结果不缓存（否则以后永远不再试主路径）；`cache_max_entries=N` 才启用上限（默认无上限/FIFO 淘汰），要清理旧行可手动 `Cache.compact()`。
 - 成本 `total_tokens() / total_cost_si()` 是**当前各步骤结果之和**（缓存命中计 0），不是跨多次重跑的历史累计；历史花费看 `events.jsonl` 里各次 `step_ok`。
 - `StepResult(ok=False)` 只记录失败标记，不会中断流程；要重试/降级/终止请抛异常。
@@ -261,6 +280,7 @@ taskflow/
 ├─ tests/test_runtime.py   55 个用例
 ├─ tests/test_hybrid.py    13 个混血用例（缺 g++/go 时 skip）
 ├─ tests/test_hybrid_security.py 11 个安全回归（注入/协议/输出上限/异常结果/坏编码/代理项/POSIX 锁边界）
+├─ tests/test_local_extreme.py 6 个本地增强用例（超时/退避/version）
 ├─ examples/demo.py        4 步演示（重试/人工/续跑/幂等）
 ├─ examples/hybrid_demo.py 混血演示（Python 编排 → Go → C++）
 ├─ docs/design.md          设计说明（一页讲清）
@@ -276,6 +296,8 @@ taskflow/
 ├─ benchmarks/hybrid_soak.py 持续浸泡（混合 DAG/重试/审批/缓存/故障恢复/资源采样）
 ├─ docs/hybrid_soak_results.json 20 分钟主浸泡结果
 ├─ docs/hybrid_soak_chaos_results.json 3 分钟高频 kill Go 专项结果
+├─ benchmarks/local_extreme.py 本地极限基准（10 万步/深链/宽 DAG/大结果/混血高吞吐）
+├─ docs/local_extreme_results.json 本地极限基准结果
 ├─ hybrid/go_scheduler/main_test.go Go 单测（5 个）+ Fuzz（2 个）
 ├─ docs/hybrid_security_results.json 最近一次安全探针结果
 ├─ docs/security.md        安全测试报告（威胁模型/测试矩阵/已修/残余风险）
@@ -289,5 +311,5 @@ taskflow/
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
-- 状态格式（v0.5.6）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs` 与 `job`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列），`Runner(scheduler=GoScheduler(...))` 支持 Python 编排 + Go 并发 + C++ CPU 的混血执行（含阻塞背压、worker 输出上限、job 分发再校验、坏编码行跳过与孤立代理项校验）；Linux CI 含 Go 单测/fuzz/race 浸泡、C++ ASan/UBSan 236 例参数 fuzz 与 GLIBCXX 加固构建；20 分钟 soak 已在本地跑完（见上）。
+- 状态格式（v0.6.0）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs` 与 `job`（含每步超时/重试退避/version），workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列），`Runner(scheduler=GoScheduler(...))` 支持 Python 编排 + Go 并发 + C++ CPU 的混血执行（含阻塞背压、worker 输出上限、job 分发再校验、坏编码行跳过与孤立代理项校验）；Linux CI 含 Go 单测/fuzz/race 浸泡、C++ ASan/UBSan 236 例参数 fuzz 与 GLIBCXX 加固构建；20 分钟 soak 与本地极限基准（10 万步/2 万 Go 作业/1000 C++ 作业）已在本地跑完。
 - 许可：MIT。

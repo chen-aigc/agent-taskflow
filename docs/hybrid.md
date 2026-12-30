@@ -1,6 +1,6 @@
 # 混血架构：Python 编排 + Go 并发执行池 + C++ CPU worker
 
-> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.5.6）
+> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.6.0）
 
 ![taskflow 混血架构](hybrid_architecture.png)
 
@@ -118,16 +118,18 @@ C++ / Go 输出都是**确定性 JSON**（不含耗时/随机数）；耗时只�
 | 背压 | Go `jobs` channel（容量 1024）满时**阻塞提交**等 worker 腾位，不返回“队列已满”错误；`Runner.max_workers` 可以远大于 Go 池（压力测试：1300 作业 × Go 4 workers / `max_workers=1500` 全部完成） |
 | key | 与并行模式相同公式；job 步骤额外把规范化 `job` 规格放进 key——改 N/size/rounds 会重跑；同规格幂等复跑直接跳过（Go/C++ 零调用；实测 8 步复跑 0 次提交） |
 | 顺序 ↔ 并行 | 同为混血调度时 `max_workers=1` 与 `>1` 的 key 一致，可互相续跑（测试覆盖） |
-| 重试 / 降级 | Go 返回 `ok=false`（C++ 非零退出、超时、参数错误等）按 `retries` 重新提交；仍失败走 `fallback(payload)`；没有则 `failed`。`attempts` 记录总尝试次数；fallback 的 `source="fallback"` |
+| 重试 / 降级 / 退避（v0.6.0） | Go 返回 `ok=false`（C++ 非零退出、超时、参数错误等）按 `retries` 重新提交；`retry_delay/backoff/max_delay/jitter` 控制退避：job 失败后在 `delayed_go` 里等定时器（仍占在途名额，失败/WAITING 后不再提交），trace 的 retry 记录 `delay`；仍失败走 `fallback(payload)`；没有则 `failed`。`attempts` 记录总尝试次数；fallback 的 `source="fallback"` |
+| 每步超时（v0.6.0） | `Step(timeout=秒)`：`cpp` 按 `spec.timeout_ms` 由 Go 杀子进程；`go` hash 通过 `context` 每 65536 次迭代检查中断；`sleep` 到点取消；覆盖调度器默认 `job_timeout_ms`。Python 步骤为软超时（daemon 线程无法强杀）。超时按 retries → fallback → failed 处理 |
+| version（v0.6.0） | `Step(version=...)` 非 None 时进入 key（job 步骤同时含 job 规格）；改 version 让幂等与缓存失效；默认 None 保持旧 key |
 | WAITING / approve | job 作业本身不返回 WAITING（结果是确定性数据）；Python 步骤的 WAITING 语义不变：批准前不提交依赖它的作业，`approve()` 后已完成步骤跳过、只补跑等待/未跑步骤 |
 | 缓存 | `Step(..., cache=True)` + `Runner(cache_dir=...)`：job 步骤按含 job 规格的 key 跨 workdir 命中；命中 `tokens=0, source="cache"`；fallback 不缓存 |
 | 结果来源 | 成功 job 的 `StepResult.source = "hybrid:cpp" / "hybrid:go" / "hybrid:sleep"`；`data` 是 C++/Go 输出 JSON 解析后的对象 |
-| 失败事件 | C++ 非零退出：Go 把 stderr 尾部放进 `error`，`exit_code` 为退出码；C++ 超时（默认 10 分钟，`GoScheduler(job_timeout_ms=...)` 可调）由 Go 杀掉子进程并返回失败 |
+| 失败事件 | C++ 非零退出：Go 把 stderr 尾部放进 `error`，`exit_code` 为退出码；超时（`Step.timeout` 优先，否则调度器 `job_timeout_ms`，默认 10 分钟）：`cpp` 杀子进程、`go` 计算中断、`sleep` 取消，均返回失败 |
 | 故障 | Go 进程意外退出/协议坏行：在途 job 记为失败、停止提交，等在跑 Python 步骤收尾后任务 `failed`；错误信息带 Go stderr 尾部 |
 
 ### key 与顺序模式的差异说明
 
-只有 **job 步骤**的 key 多了 `job` 字段；纯 Python 步骤的 key 与 v0.4.1 完全一致。因此纯 Python 步骤可以在普通并行模式与混血模式之间共享已完成结果；含 job 步骤的任务需带 `scheduler` 运行（否则 Runner 初始化直接报错），不支持“无 scheduler 的顺序模式”续跑 job 步骤。
+只有 **job 步骤**的 key 多了 `job` 字段（v0.6.0 起 `Step.version` 非 None 时所有步骤 key 都多一个 `version` 字段）；默认（无 version、纯 Python）的 key 与旧版完全一致。因此纯 Python 步骤可以在普通并行模式与混血模式之间共享已完成结果；含 job 步骤的任务需带 `scheduler` 运行（否则 Runner 初始化直接报错），不支持“无 scheduler 的顺序模式”续跑 job 步骤。
 
 ## 五、协议（JSON Lines）
 
@@ -204,12 +206,14 @@ python examples\hybrid_demo.py
 python benchmarks\hybrid_bench.py --repeat 3
 python benchmarks\hybrid_stress.py --out docs\hybrid_stress_results.json
 python benchmarks\hybrid_security_probe.py --out docs\hybrid_security_results.json
-python -m pytest tests -q          # Linux 79 passed；Windows 78 passed + 1 skipped（POSIX 锁边界）；缺 g++/go 时混血/安全 skip
+python -m pytest tests -q          # Linux 85 passed；Windows 84 passed + 1 skipped（POSIX 锁边界）；缺 g++/go 时混血/安全 skip
 ```
 
-Linux CI（`ubuntu-latest`）已验证（run `52803141640`，commit `d86532c`）：Go 单测（`-race`）+ 两个 fuzz target（各 5s）、随机 race 浸泡（480 作业，0 DATA RACE）、C++ ASan/UBSan 236 例参数 fuzz、全量 79 测试、GLIBCXX 加固构建 236 例 fuzz + 23 测试；详见 `docs/security.md` 第 9/10 节。
+Linux CI（`ubuntu-latest`）已验证（run `52812398021`，commit `4144da4`）：Go 单测（`-race`，6 个 Test + 2 Fuzz）+ 两个 fuzz target（各 5s）、随机 race 浸泡（480 作业，0 DATA RACE）、C++ ASan/UBSan 236 例参数 fuzz、全量 85 测试、GLIBCXX 加固构建 236 例 fuzz + 23 测试；详见 `docs/security.md` 第 9/10 节。
 
 持续浸泡（v0.5.6，本地 16 核，`benchmarks/hybrid_soak.py`）：20 分钟主浸泡 **10,502 周期 / 211,508 步 / 168,048 外部作业 / 0 失败**（1,500 个 WAITING+approve、10,497 次缓存命中、4/4 次 kill Go 恢复；Go RSS 6.3→峰值 19.8→末 18.1MB、Py 24.1→25.6MB、线程 4–7）；3 分钟 chaos 专项 **32/32 次 kill Go 恢复**、0 失败。详见 `docs/security.md` 第 11 节、`docs/hybrid_soak_results.json`、`docs/hybrid_soak_chaos_results.json`。20 分钟长跑不放进每次 push 的 CI（CI 保留短 race 浸泡做快速回归）。
+
+本地极限基准（v0.6.0，`benchmarks/local_extreme.py`，`fsync=False`）：10 万独立步 4.685s（21,347 steps/s）、2 万步并行 1.364s、5 千链 0.232s、20×50 DAG 0.118s、100×1MB 结果 0.807s、2 万 Go sleep(0) 作业 2.452s（8,156 jobs/s，Go RSS 6.9→12.4MB）、1,000 C++ hash 作业 2.828s（353.6 jobs/s，Go RSS 6.6→22.3MB）；详见 `docs/performance.md` 五·十、`docs/local_extreme_results.json`。
 
 ## 八、压力测试（2026-12-31，v0.5.1）
 
@@ -255,8 +259,8 @@ hybrid/go_scheduler/main.go   Go 并发执行池（-workers；ping/submit/shutdo
 hybrid/go_scheduler/go.mod
 hybrid/cpp/cpu_worker.cpp     C++ CPU worker（primes / hash；stdout 一行确定性 JSON）
 hybrid/build.ps1 / build.sh   构建脚本（产物 hybrid/bin/，gitignore）
-src/taskflow/hybrid.py        GoScheduler / normalize_job / job_to_wire（约 328 行；v0.5.2 分发时重新 normalize；v0.5.4 解析 cpp_bin 绝对路径）
-src/taskflow/runner.py        Step(job=...) + Runner(scheduler=...)：_run_hybrid_locked 调度（约 1,047 行）
+src/taskflow/hybrid.py        GoScheduler / normalize_job / job_to_wire（约 333 行；v0.5.2 分发时重新 normalize；v0.5.4 解析 cpp_bin 绝对路径；v0.6.0 支持每步 timeout_ms）
+src/taskflow/runner.py        Step(job=...) + Runner(scheduler=...)：_run_hybrid_locked 调度（约 1,156 行）
 examples/hybrid_demo.py       端到端演示
 benchmarks/hybrid_bench.py    对比基准
 benchmarks/hybrid_stress.py   压力测试（吞吐/CPU 饱和/大 DAG/超时风暴/长作业/复用泄漏/kill Go/背压）
@@ -264,12 +268,15 @@ docs/hybrid_stress_results.json  最近一次压力测试结果（可复现）
 benchmarks/hybrid_security_probe.py 安全探针（输出洪泛内存 + 信任边界 PoC）
 benchmarks/hybrid_race_check.py     Go race detector 并发检查（140 作业）
 benchmarks/hybrid_cpp_fuzz.py       C++ 参数 fuzz（36 边界 + 200 随机；可配合 ASan/UBSan）
-hybrid/go_scheduler/main_test.go    Go 单测（5 个）+ Fuzz（2 个）
+hybrid/go_scheduler/main_test.go    Go 单测（6 个）+ Fuzz（2 个）
 benchmarks/hybrid_soak.py           持续浸泡（混合 DAG/重试/审批/缓存/chaos/资源采样）
+benchmarks/local_extreme.py         本地极限基准（10 万步/深链/宽 DAG/大结果/混血高吞吐）
+docs/local_extreme_results.json     本地极限基准结果
 docs/hybrid_soak_results.json       20 分钟主浸泡结果
 docs/hybrid_soak_chaos_results.json 3 分钟高频 chaos 专项结果
 docs/hybrid_security_results.json   最近一次安全探针结果
 docs/security.md              安全测试报告（威胁模型/测试矩阵/已修/残余风险）
 tests/test_hybrid.py          13 条混血用例
 tests/test_hybrid_security.py 11 条安全回归
+tests/test_local_extreme.py   6 条本地增强用例（超时/退避/version）
 ```

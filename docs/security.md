@@ -1,4 +1,4 @@
-# 安全测试报告（taskflow 混血版，v0.5.6）
+# 安全测试报告（taskflow 混血版，v0.6.0）
 
 > 日期：2026-12-31 · 范围：`feat/hybrid-go-cpp` 分支的 Python 编排 + Go 执行池 + C++ CPU worker（不包含 manju 等调用方业务）。测试仅在本机对本人仓库进行，未对任何外部系统做探测。
 
@@ -13,6 +13,7 @@
 | 已修复（v0.5.4） | ⑤ `GoScheduler(cpp_bin=相对路径)` 初始化解析为绝对路径（原来初始化通过、执行时被 Go 以“必须是绝对路径”拒绝）；⑥ Linux CI 自 v0.2.3 起一直失败的根因：`test_deep_nested_json_fails_gracefully` 硬假设 3000 层嵌套必然 `RecursionError`，CI 的 Python 能序列化 → 改为解释器自适应；同时 CI 增加 Go race、ASan/UBSan、GLIBCXX 加固构建与失败 annotations |
 | 补充验证（v0.5.5） | ⑦ C++ ASan/UBSan 从 8 例冒烟扩到 **236 例参数 fuzz**（36 固定边界 + 200 随机，固定 seed）；⑧ Go 新增 5 个单测 + 2 个 fuzz target（`go test -race` + fuzz 各 5s）；⑨ Go race 从固定 140 作业扩为 **3 轮×160 随机作业浸泡**（480 作业）；CI run `52803141640` 全部 success |
 | 持续浸泡（v0.5.6） | 20 分钟主浸泡：**10,502 周期 / 211,508 步 / 168,048 作业 / 0 失败**（1,500 个 WAITING+approve、10,497 次缓存命中、4/4 次 kill Go 恢复；Go RSS 6.3→18.1MB 峰值 19.8MB、Py 24.1→25.6MB、线程 4–7）；3 分钟 chaos 专项：**32/32 次 kill Go 恢复**、0 失败 |
+| 本地极致增强（v0.6.0） | `Step(timeout)`（job 硬超时 / Python 软超时）、`retry_delay/backoff/max_delay/jitter`、`Step(version)` 参与 key；新增 6 条测试（全量 85：Linux 85 passed / Windows 84 passed + 1 skipped）；本地极限基准 10 万步 4.685s、2 万 Go 作业 2.452s、1000 C++ 作业 2.828s；CI run `52812398021` 全绿 |
 | 未发现的问题 | 通过 `Step(job=...)` 的 job 字段注入、步骤名注入协议、shell 元字符路径注入、畸形 Go 协议打崩/挂起、非 JSON 结果被当成功等均未发现成功利用 |
 | 接受的残余风险 | workdir 状态/审批/缓存无完整性签名（可伪造 approval）；journal 追加跟随预先创建的硬链接/符号链接；`GoScheduler.submit()`/Go stdin 是受信低层执行原语；worker 无 OS 沙箱且继承环境变量；SHA-1 指纹不是 MAC |
 
@@ -200,6 +201,14 @@ CI run **`52803141640`**（commit `d86532c`）全部 success（其后文档提�
 - 这不是 24h/多机长稳：单机、Windows、workers=8、作业规模偏小（C++ primes 1M / hash 500k×2）、fsync 只覆盖 1/20 周期；未覆盖磁盘满、断电、权限拒绝、磁盘 IO 错误、Python 进程被杀、多进程并发写同一 workdir、Go 被 SIGKILL 时 C++ 子进程清理（已知孤儿边界）。生产上线前应按真实作业规模/时长（建议 ≥ 24h 或按业务峰值模型）在目标 OS 上重跑本脚本，并加磁盘/断电/权限故障注入与外部监控。
 - 夜间/长跑方式：直接 `python benchmarks/hybrid_soak.py --minutes 60 --workers 8 --chaos-every 2500 --out ...`，或按需加一个手动触发的 GitHub Actions workflow（本轮未加，避免默认消耗 Actions 分钟数）。
 
+### 12. 本地极致增强的边界（v0.6.0）
+
+- **Python 步骤 `Step(timeout=秒)` 是软超时**：`_call_with_timeout` 用 daemon 线程 `join(timeout)`，超时后抛 `TimeoutError` 进入重试/fallback/failed，但被放弃的线程**无法强杀**，会继续运行到自然结束，可能继续修改外部状态/占用资源。需要硬超时/可杀的任务请写成 `job` 步骤（Go 端按 `spec.timeout_ms` 杀 C++ 子进程或中断 go/sleep）；Python 步骤仍建议把重活拆给外部服务并让调用可取消。
+- **job 步骤超时**：`Step.timeout` 换算为毫秒通过 `submit_job(..., timeout_ms=)` 传给 Go，覆盖调度器级 `job_timeout_ms`；`cpp` 用 `exec.CommandContext` 杀进程、`go hash` 每 65536 次迭代检查 context、`sleep` 到点取消。超时错误计入 `retries`，退避后重试，仍失败走 `fallback`。
+- **重试退避/抖动**：`retry_delay * backoff^(n-1)`，封顶 `retry_max_delay`，乘性抖动 `[1-j, 1+j]`（j∈[0,1]）；job 重试由 daemon 定时线程在退避到期后投递 `go_retry_ready`，退避期间仍占在途名额；任务已失败/WAITING 时不再提交退避中的重试。`jitter` 使用 `random`，不保证可复现的精确耗时（结果数据仍确定）。
+- **`Step.version`**：非 None 时进入所有路径的 key；这是**主动失效**机制——改了实现/提示词/算法但输入不变时，不升 version 仍会命中旧结果/旧缓存（与旧版一致）。默认 None 保持旧 key 不变，可无缝续跑旧任务。
+- **本地极限基准**（`docs/local_extreme_results.json`）：10 万步 4.685s（RSS 161.6MB）、2 万 Go 作业 2.452s、1000 C++ 作业 2.828s 等均为 `fsync=False`、单机 16 核 Windows 的结果；不代表 `fsync=True` 掉电安全档，也不代表 24h 长稳（见第 11 节）。
+
 ## 四、建议（部署/使用时）
 
 1. **workdir 必须私有**：权限仅当前用户可写（Windows ACL / `chmod 700`），不要在多用户共享目录或攻击者可预先写文件的目录里跑任务；这是审批/状态/硬链接风险的根因，优先级最高。
@@ -213,7 +222,7 @@ CI run **`52803141640`**（commit `d86532c`）全部 success（其后文档提�
 
 ```bash
 # 安全回归（11 条；Windows 上 POSIX 锁边界 1 条 skip；缺 g++/go 自动 skip）
-python -m pytest tests -q                 # Linux: 79 passed；Windows: 78 passed + 1 skipped
+python -m pytest tests -q                 # Linux: 85 passed；Windows: 84 passed + 1 skipped
 
 # v0.5.5 补充：Go 单测/fuzz、race 浸泡、C++ 参数 fuzz
 (cd hybrid/go_scheduler && go test -race -count=1 ./...)
@@ -239,9 +248,12 @@ g++ -O2 -std=c++17 -Wall -Wextra -Wpedantic -fsyntax-only hybrid/cpp/cpu_worker.
 
 ```
 tests/test_hybrid_security.py          11 条安全回归（注入/协议/输出上限/异常结果/坏编码/代理项/POSIX 锁边界）
+tests/test_local_extreme.py            6 条本地增强用例（超时/退避/version）
 benchmarks/hybrid_security_probe.py    输出洪泛内存测量 + 信任边界 PoC
 benchmarks/hybrid_race_check.py        Go race detector 并发检查（140 作业）
 benchmarks/hybrid_cpp_fuzz.py          C++ 参数 fuzz（36 边界 + 200 随机；可配合 ASan/UBSan 二进制）
+benchmarks/local_extreme.py            本地极限基准（10 万步/深链/宽 DAG/大结果/混血高吞吐）
+docs/local_extreme_results.json        本地极限基准结果
 hybrid/go_scheduler/main_test.go       Go 单测（5 个）+ Fuzz（2 个）
 benchmarks/hybrid_soak.py              持续浸泡（混合 DAG/重试/审批/缓存/chaos/资源采样）
 docs/hybrid_soak_results.json          20 分钟主浸泡结果
