@@ -337,8 +337,12 @@ def test_hybrid_job_validation(tmp_path):
     # 白名单字段之外的多余键被丢弃（不会变成 argv/命令）
     assert normalize_job({"kind": "sleep", "ms": 5, "argv": ["rm", "-rf"]}) == {"kind": "sleep", "ms": 5}
 
-    with pytest.raises(ValueError):
-        Runner([Step("x", None, job={"kind": "sleep", "ms": 1})], tmp_path / "w0")
+    # 不传 scheduler 不再报错：自动用纯 Python PyScheduler 保底执行
+    r = Runner([Step("x", None, job={"kind": "sleep", "ms": 1})], tmp_path / "w0")
+    st = r.run()
+    assert st.status == STATUS_DONE
+    assert r.result_of("x") == {"mode": "sleep", "ms": 1}
+    assert st.steps["x"]["source"] == "python:sleep"
     # 固定内置操作只需要 scheduler（不再有 cpp_bin/外部 worker 配置）
     r = Runner([Step("x", None, job={"kind": "primes", "n": 100})],
                tmp_path / "w1", scheduler=FakeScheduler(workers=1))

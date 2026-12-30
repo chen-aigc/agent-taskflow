@@ -11,7 +11,7 @@
     --ok:#15803d; --warn:#b45309;
   }
   *{box-sizing:border-box;margin:0;padding:0}
-  body{width:2000px;height:1180px;background:var(--bg);color:var(--ink);
+  body{width:2000px;height:1260px;background:var(--bg);color:var(--ink);
        font-family:"Microsoft YaHei","Segoe UI",Arial,sans-serif;padding:44px 52px;
        background-image:radial-gradient(#dcd6c8 1px, transparent 1px);background-size:22px 22px;}
   header{display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:26px;}
@@ -77,12 +77,12 @@
 <body>
 <header>
   <div>
-    <h1>taskflow <span>Go 原生并发</span>：<em>Python 编排 + Go 并发池</em></h1>
-    <div class="sub">Python 管 DAG / key / journal / 缓存 / 审批 / 重试退避 / 超时 &nbsp;→&nbsp; Go 常驻 worker 池 · 固定内置 primes / hash / sleep（全 Go 原生：无 C++ / 无 exec / 无插件）&nbsp;·&nbsp; v0.7.0</div>
+    <h1>taskflow <span>固定内置并发</span>：<em>Go 原生池 + Python 保底</em></h1>
+    <div class="sub">Python 管 DAG / key / journal / 缓存 / 审批 / 重试退避 / 超时 &nbsp;→&nbsp; Go 常驻 worker 池 · 固定内置 primes / hash / sleep（全 Go 原生：无 C++ / 无 exec / 无插件）&nbsp;·&nbsp; 无 Go 时自动 PyScheduler 保底 &nbsp;·&nbsp; v0.8.0</div>
   </div>
   <div class="pills">
     <div class="pill"><b>0</b> 第三方 Python 依赖</div>
-    <div class="pill"><b>83</b> 测试（55 + 13 + 9 + 6）</div>
+    <div class="pill"><b>91</b> 测试（55 + 13 + 9 + 6 + 8）</div>
     <div class="pill"><b>JSON Lines</b> 协议</div>
     <div class="pill"><b>docs/hybrid.md</b></div>
   </div>
@@ -128,6 +128,9 @@
         <span class="chip"><b>p0…p3</b> primes 2M–5M</span>
         <span class="chip"><b>hash_a</b> 5M×4</span><span class="chip"><b>hash_b</b> 2M×3</span>
         <span class="op">→</span><span class="chip"><b>merge()</b> join（prior 汇总）</span>
+      </div>
+      <div class="flow">
+        <span class="chip"><b>无 Go 时</b>：不传 scheduler → Runner 自动 PyScheduler 保底（workers=max_workers，默认 1）· 同 primes/hash/sleep · source=python:* · GIL 限制</span>
       </div>
     </div>
 
@@ -201,15 +204,16 @@
         <tr><td>编排开销（200 × sleep 0）</td><td><span class="num">0.57ms</span>/个（Python 空步 0.14ms）</td></tr>
         <tr><td>1000 个小 hash 作业（200k×2）</td><td><span class="num">0.223s</span>（4,475 jobs/s）</td></tr>
         <tr><td>20000 个 sleep(0) 作业（64w）</td><td><span class="num">2.53s</span>（7,904 jobs/s）</td></tr>
+        <tr><td>Python 保底 hash 10M×10 ×4</td><td>Go 0.163s → Py <span class="num">32.913s</span>（GIL 串行）</td></tr>
       </table>
-      <div class="honest"><b>诚实结论：</b>旧版“每作业一个 C++ 子进程”的 1000 个小 hash 作业需 2.828s（进程启动开销主导），Go 原生实现 <b>0.223s</b>（约 12.7×），且不再需要 C++ 工具链/exec/孤儿清理。Go 层的价值是<b>统一并发池 + 确定性的原生计算 + Python 状态/幂等/审批/重试的分工</b>；纯 Python 计算仍受 GIL 限制。</div>
+      <div class="honest"><b>诚实结论：</b>Go 原生实现 1000 个小 hash 作业 <b>0.223s</b>（旧 C++ 子进程 2.828s），且不需要 C++ 工具链/exec/孤儿清理。无 Go 时自动走 <b>PyScheduler 保底</b>：同 kind/校验/输出/超时，小作业接近 Go（primes 1M 1.3×、hash 1M×2 2.7×），但 CPU 重活受 GIL 限制——hash 10M×10 单作业 8.14s vs 0.164s，4 并行 32.9s vs 0.163s。保底用于可用性，吞吐用 Go 池。</div>
     </div>
 
     <div class="side-card">
       <h3>边界（明确不做）</h3>
       <ul>
         <li>单机：不做多机 / 分布式 / 多用户 / UI，不监听端口</li>
-        <li>仅需本机 <code>go</code> 工具链构建 <code>hybrid/bin/</code>（产物不入库）；不需要 g++/C++ 工具链</li>
+        <li>仅需本机 <code>go</code> 工具链构建 <code>hybrid/bin/</code>（产物不入库）；不需要 g++/C++ 工具链；不构建/无 Go 也能跑：自动 <code>PyScheduler</code> 保底（慢）</li>
         <li>job 固定内置 primes / hash / sleep，不是任意命令执行器、不支持插件扩展</li>
         <li>Python 步骤仍受 GIL、timeout 是软超时（线程不可强杀）；Go job 为硬超时</li>
         <li>Go 池生命周期由调用方管理，同时只服务一个 Runner；协议无版本协商</li>
@@ -219,7 +223,7 @@
 </main>
 
 <footer>
-  <div><span class="badge">v0.7.0</span><span class="files">src/taskflow/{runner 1148, hybrid 303, state 432, cache 163, trace 59, __init__ 31} 行 = 2136 行 · hybrid/{go_scheduler/main.go, main_test.go, build.ps1, build.sh} · tests/test_hybrid.py（13）· test_hybrid_security.py（9）· test_local_extreme.py（6）· benchmarks/{hybrid_stress,hybrid_race_check,hybrid_soak,local_extreme}.py</span></div>
+  <div><span class="badge">v0.8.0</span><span class="files">src/taskflow/{runner 1158, hybrid 346, py_scheduler 253, state 432, cache 163, trace 59, __init__ 34} 行 = 2445 行 · hybrid/{go_scheduler/main.go, main_test.go, build.ps1, build.sh} · tests/test_hybrid.py（13）· test_hybrid_security.py（9）· test_local_extreme.py（6）· test_py_fallback.py（8）· benchmarks/{hybrid_stress,hybrid_race_check,hybrid_soak,local_extreme}.py</span></div>
   <div>docs/hybrid.md（协议 / job 规格 / 安全 / 基准 / 边界）　|　github.com/chen-aigc/agent-taskflow</div>
 </footer>
 </body>

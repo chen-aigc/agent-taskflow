@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.7.0（上一行全部 + Go 原生固定内置并发（primes/hash/sleep，无 C++/exec/插件）+ 本地极致增强（Step 超时/重试退避抖动/version 失效）+ 本地极限基准，见 `docs/hybrid.md`、`docs/security.md`）
+> 优化：v0.8.0（上一行全部 + Go 原生固定内置并发（primes/hash/sleep，无 C++/exec/插件）+ Python 保底执行器（无 Go 时 job 步骤自动 `PyScheduler`，结果/key 与 Go 一致）+ 本地极致增强（Step 超时/重试退避抖动/version 失效）+ 本地极限基准，见 `docs/hybrid.md`、`docs/security.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -126,6 +126,23 @@
 | 编排开销：200 Go sleep(0) vs 200 Python 空步骤 | 0.113s（**0.57ms/个**） vs 0.028s（0.14ms/个） |
 
 > 与 v0.5.x 的“Python→Go→C++ 子进程”对比：C++ worker 模型下 1000 个小 hash 作业需 2.828s（进程启动开销主导）；Go 原生实现 **0.223s**（见五·十），约 12.7×；同时不再需要 C++ 工具链/二进制/exec/孤儿清理。旧版 C++ 对比基准（`Python 顺序调 C++ / 线程池 / Go+C++`）已随 C++ 组件移除而废弃。
+
+### Python 保底执行器 vs Go（v0.8.0，2026-12-31，本机 16 核）
+
+无 Go 二进制/工具链时 job 步骤自动走 `PyScheduler`（同输出/同校验/同超时，线程池受 GIL 限制）。同一批 job、同一台机器的对照（`fsync=False`，单作业除注明外；`D:\tmp\py_fallback_bench.py` / `py_fallback_bench2.py` 临时脚本）：
+
+| 场景 | Go 池 | Python 保底 | 差距 |
+|---|---:|---:|---:|
+| 单作业 primes 1M | 0.084s | 0.110s | 1.3× |
+| 单作业 hash 1M×2 | 0.087s | 0.237s | 2.7× |
+| 单作业 primes 40M | 0.125s | 1.378s | 11× |
+| 单作业 hash 10M×10 | 0.164s | 8.137s | 49.5× |
+| 4 × hash 10M×10，workers=4 | 0.163s | 32.913s | 202×（GIL 串行化） |
+| 8 作业混合（4 primes 1M + 4 hash 1M×2），workers=8 | 0.071s | 0.843s | 11.9× |
+| 200 × sleep(0)，workers=8 | 0.102s | 0.091s | 固定开销相近 |
+| Runner 不传 scheduler（自动 PyScheduler，默认 max_workers=1；primes 1M + hash 1M×2） | — | 0.269s（done，source=python:*） | 保底路径冒烟 |
+
+> 结论：小作业/等待型作业保底够用；CPU 重活受 GIL 限制慢 1–2 个数量级（4 并行 hash 时 Python 线程实际串行）。结果 JSON、key、协议事件与 Go 一致（`tests/test_py_fallback.py` 8 条，含与 Go 逐项对拍）。要吞吐请构建 Go 池。
 
 ## 五·八、Go 原生压力测试（v0.7.0，2026-12-31）
 

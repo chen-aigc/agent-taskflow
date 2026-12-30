@@ -44,10 +44,10 @@
 <body>
 
 <h1>agent-taskflow · 系统架构</h1>
-<div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 2,140 行 + 可选 Go 原生并发（固定内置 primes/hash/sleep）· 一个目录就是数据库 · 顺序 / 并行 / DAG · 重试/退避 / 降级 / 超时 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
+<div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 2,450 行 + 可选 Go 原生并发（固定内置 primes/hash/sleep；无 Go 时 Python 保底）· 一个目录就是数据库 · 顺序 / 并行 / DAG · 重试/退避 / 降级 / 超时 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
 <div class="meta">
   <div><b>github.com/chen-aigc/agent-taskflow</b> · Python ≥ 3.9 · MIT</div>
-  <div><b>0 第三方依赖</b> · 5 个模块 · 83 个测试（pytest）· 状态机 5 态</div>
+  <div><b>0 第三方依赖</b> · 6 个模块 · 91 个测试（pytest）· 状态机 5 态</div>
 </div>
 
 <!-- ① 调用方 -->
@@ -109,8 +109,8 @@
 
 <!-- ③ 主循环 -->
 <div class="layer" style="left:64px;top:570px;width:1872px;height:310px;--tint:#fff4e6;--tint-b:#f3d9b5;--layer-ac:var(--ac-run);">
-<div class="lt"><span class="no">③</span>Runner 主循环 — runner.py（1,148 行）</div>
-  <div class="ln">顺序 / 线程池并行 / Go 原生并发 DAG · 输入指纹幂等 · 重试/退避 / 降级 / 超时 · WAITING / approve · 每步落盘</div>
+<div class="lt"><span class="no">③</span>Runner 主循环 — runner.py（1,158 行）</div>
+  <div class="ln">顺序 / 线程池并行 / Go 原生并发（无 Go 时 Python 保底）DAG · 输入指纹幂等 · 重试/退避 / 降级 / 超时 · WAITING / approve · 每步落盘</div>
   <div class="card sm" style="left:24px;top:90px;width:360px;height:146px;--ac:var(--ac-run);">
     <h3>1 · 取输入 + 指纹</h3>
     <div class="l"><span class="k">_step_input()</span>：context + 前面步骤结果 + 人工确认标记</div>
@@ -146,11 +146,11 @@
 
 <!-- ④ 模块 -->
 <div class="layer" style="left:64px;top:910px;width:1096px;height:410px;--tint:#eef8fc;--tint-b:#c9e5f2;--layer-ac:var(--ac-mod);">
-  <div class="lt"><span class="no">④</span>核心四模块 + Go 并发客户端（hybrid.py）· 全部纯标准库</div>
-<div class="ln">src/taskflow/ — 5 个文件 2,136 行（含注释；hybrid.py 303 行，Go 原生并发在 hybrid/）</div>
+  <div class="lt"><span class="no">④</span>核心四模块 + 执行层（hybrid.py / py_scheduler.py）</div>
+<div class="ln">src/taskflow/ — 7 个文件 2,445 行（hybrid.py 346、py_scheduler.py 253；Go 并发在 hybrid/）</div>
   <div class="card sm" style="left:24px;top:62px;width:520px;height:150px;--ac:var(--ac-mod);">
-<h3>runner.py <small>1,148 行 · 核心</small></h3>
-    <div class="l">· Step / StepResult / Runner：顺序执行、幂等 key、重试 / 降级、WAITING / approve</div>
+<h3>runner.py <small>1,158 行 · 核心</small></h3>
+    <div class="l">· 顺序/并行/Go·Python job 调度、幂等 key、重试/降级、WAITING/approve</div>
     <div class="l">· <span class="k">run() / approve(note) / result_of(name) / cost_summary()</span></div>
     <div class="l">· 成本汇总：<span class="k">total_tokens() / total_cost_si()</span>（整数微元）</div>
     <div class="l">· scheme=2：每步 append_step（journal）+ event/trace；state.json 只在状态切换时 save</div>
@@ -197,7 +197,7 @@
     <h3>cache/ <small>输入指纹 → 结果（可选）</small></h3>
     <div class="l"><span class="dimtxt" style="font-family:var(--sans);">贵调用缓存（结果 + tokens）；runs/demo/ 是 examples/demo.py 的真实产物</span></div>
   </div>
-<div class="note" style="left:24px;top:376px;">边界：单机 · 顺序/线程池并行/Go 原生并发（固定内置 primes/hash/sleep）· 不做跨机器/抢占/多用户 · job 硬超时、Python 软超时 · 单写者锁</div>
+<div class="note" style="left:24px;top:376px;">边界：单机 · 顺序/线程池并行/Go 原生并发（固定内置 primes/hash/sleep；无 Go 时 Python 保底）· 不做跨机器/抢占/多用户 · job 硬超时、Python 软超时 · 单写者锁</div>
 </div>
 
 <!-- ⑥ 状态机 -->
@@ -212,7 +212,7 @@
     <div class="l">done ──再次 run()──▶ running（cursor 归零；已完成按输入指纹跳过，新增步骤照跑）</div>
   </div>
   <div class="card sm" style="left:1044px;top:54px;width:804px;height:120px;--ac:var(--ac-fsm);font-size:12px;">
-    <h3>行为保证（83 个用例：test_runtime 55 + test_hybrid 13 + test_hybrid_security 9 + test_local_extreme 6）</h3>
+    <h3>行为保证（91 个用例：runtime 55 + hybrid 13 + security 9 + local_extreme 6 + py_fallback 8）</h3>
     <div class="l">· 同输入重跑：已完成步骤跳过（幂等），不重复扣费；输入变了：自动重跑</div>
     <div class="l">· 步骤抛异常：按 retries 重试（可退避）→ fallback → failed；返回 WAITING：落盘并退出，approve() 后继续</div>
     <div class="l">· 进程被杀：重放 journal 恢复（尾部半行跳过；正在执行的一步最多重跑一次）；state.json 损坏当无状态</div>
@@ -220,7 +220,7 @@
   </div>
 </div>
 
-<div class="ft">依据 2026-12-31 代码（v0.7.0，分支 feat/hybrid-go-cpp）：src/taskflow/{runner,hybrid,state,cache,trace}.py · tests/{test_runtime,test_hybrid,test_hybrid_security,test_local_extreme}.py · docs/{design,performance,hybrid,security}.md　|　github.com/chen-aigc/agent-taskflow　|　83 个测试（Linux CI 全过）</div>
+<div class="ft">依据 2026-12-31 代码（v0.8.0，分支 feat/hybrid-go-cpp）：src/taskflow/{runner,hybrid,py_scheduler,state,cache,trace}.py · tests/{test_runtime,test_hybrid,test_hybrid_security,test_local_extreme,test_py_fallback}.py · docs/*.md　|　github.com/chen-aigc/agent-taskflow　|　91 个测试（Linux CI 全过）</div>
 
 <!-- ============================ 连线 ============================ -->
 <svg class="wires" viewBox="0 0 2000 1600" xmlns="http://www.w3.org/2000/svg">

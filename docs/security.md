@@ -1,4 +1,4 @@
-# 安全测试报告（taskflow 单机 Go 并发版，v0.7.0）
+# 安全测试报告（taskflow 单机 Go 并发版，v0.8.0）
 
 > 日期：2026-12-31 · 范围：`feat/hybrid-go-cpp` 分支（Python 编排 + Go 固定内置 primes/hash/sleep；**无 C++ 子进程、无 exec、无插件/外部 worker**）。测试仅在本机对本人仓库进行，未对任何外部系统做探测。
 
@@ -6,9 +6,10 @@
 
 | 项 | 结果 |
 |---|---|
-| 自动化测试 | Python 全量 **83 条**（Linux CI 83 passed；Windows 82 passed + 1 skipped：POSIX 锁边界）；安全回归 `tests/test_hybrid_security.py` **9 条**；本地增强 `tests/test_local_extreme.py` 6 条 |
+| 自动化测试 | Python 全量 **91 条**（Linux CI 91 passed；Windows 90 passed + 1 skipped：POSIX 锁边界）；安全回归 `tests/test_hybrid_security.py` **9 条**；本地增强 `tests/test_local_extreme.py` 6 条；Python 保底 `tests/test_py_fallback.py` **8 条** |
 | Go 侧 | 5 个单测 + 2 个 fuzz（FuzzHash/FuzzPrimes）；`go vet`、`go test -race`、race 随机浸泡（3 轮×160 作业，0 DATA RACE）、Fuzz 各 5s 均通过 |
 | 输入面 | job 白名单（多余 `bin/args/cmd/shell` 丢弃）、类型/范围校验、分发再校验、步骤名协议注入、畸形 Go 协议、非 JSON 结果/协议错误/EOF 全部 fail-closed |
+| Python 保底 | 无 Go 时 job 步骤自动/显式 `PyScheduler`：只执行固定内置 `primes/hash/sleep` 的纯 Python 实现（无 exec/子进程/插件）；校验/范围/错误文案/事件形状与 Go 对齐（8 条测试含与 Go 逐项对拍）；`open_scheduler` 仅在 Go 缺失/启动失败时回退并记录 `fallback_reason` |
 | 已消除的攻击面 | v0.7.0 移除了 C++ worker/`cpp_bin`/`exec`/job 插件层：原有的“任意绝对路径二进制执行”“外部 worker 输出洪泛”“C++ 子进程孤儿”等问题**不再存在**（不是修了，而是整条路径删除） |
 | 静态检查 | 无 `shell=True`/`os.system`/`eval`/`exec`/`pickle`；Go 无 `os/exec` 导入（不执行任何外部程序）；`go vet` 通过；无密钥/凭据命中；CI：`permissions: contents: read`、actions 固定 commit SHA、pytest 失败写 annotations |
 | 接受的信任边界 | workdir 状态/审批/journal/缓存无签名（可伪造 approval/结果/缓存、硬链接写穿 journal）；POSIX 删除 `.lock` 可绕过单写者锁（Linux CI 实测）；`GoScheduler.submit()`/Go stdin 是低层提交原语（固定 kind，可绕过 Python 范围校验）；Python 步骤 timeout 是软超时（线程不可强杀） |
@@ -39,7 +40,7 @@
 | `GoScheduler(submit)` 低层：缺 id、未知 kind、字符串 n、负数/越界参数、非法 JSON | 返回 `ok=false` 与可读错误；stdout 全是合法 JSON；不崩溃 |
 | 缺 `go_bin` 路径 | `FileNotFoundError`（启动前拒绝） |
 
-> 与 v0.5.x 的差异：不再存在 `cpp_bin`/外部可执行文件/argv 传递，所以“绝对路径二进制执行”这一原语消失；`GoScheduler.submit` 仍可绕过 Python 范围校验直接传 kind/spec，但它只能触发固定内置计算（DoS 面：Go 的 `primes/hash` 有整数上限，`timeout_ms` 可设小；不要暴露给不可信调用方）。
+> 与 v0.5.x 的差异：不再存在 `cpp_bin`/外部可执行文件/argv 传递，所以“绝对路径二进制执行”这一原语消失；`PyScheduler` 同样只接受固定 kind + 整数范围（低层 `submit` 坏 spec 回 `ok=false`）；`open_scheduler` 回退到 Python 只影响执行引擎与 `source` 前缀，不改变 key/恢复语义。`GoScheduler.submit` 仍可绕过 Python 范围校验直接传 kind/spec，但它只能触发固定内置计算（DoS 面：Go 的 `primes/hash` 有整数上限，`timeout_ms` 可设小；不要暴露给不可信调用方）。
 
 ### 2. 步骤名注入 JSON Lines 协议
 
@@ -71,7 +72,7 @@
 
 **(a) 伪造人工审批**：`state.json` 无签名。任务停在 `waiting`（gate）后，改成 `status=running, approved_step=gate, waiting_input.approved=true, note=forged`，新 Runner 直接执行并 `done`（`gate` 数据为 `{"approved": true, "note": "forged"}`）。有 workdir 写权限者可绕过 `approve()`。
 
-**(b) 硬链接/符号链接写穿 journal**：预置 `steps.jsonl` 为指向受害者文件的硬链接 → Runner 追加 journal 时写入受害者文件（PoC：`ORIGINAL\n` 后追加，225 字节）；`state.json` 原子替换不写穿。v0.7.0 未实现链接检查（并发下有 TOCTOU；防护靠 workdir 权限）。
+**(b) 硬链接/符号链接写穿 journal**：预置 `steps.jsonl` 为指向受害者文件的硬链接 → Runner 追加 journal 时写入受害者文件（PoC：`ORIGINAL\n` 后追加，225 字节）；`state.json` 原子替换不写穿。v0.8.0 未实现链接检查（并发下有 TOCTOU；防护靠 workdir 权限）。
 
 **(c) 伪造 journal / 缓存**：保留 key 改 journal 的 data → 重跑跳过、下游读到 `FORGED`（calls=0）；改 cache 的 value → 新 workdir 同 key 命中、`source=cache`、业务函数未执行（calls=0）。
 
@@ -89,7 +90,7 @@
 4. 本地定时/长跑 soak 建议独立于 push CI（当前 8 分钟主 + 2 分钟 chaos 为本地实测；24h 长稳需按目标 OS/真实负载另跑）。
 5. CI 已固定 actions 到 commit SHA；Go 工具链/本机二进制来自可信来源。
 
-## 五、Linux CI / Go race / fuzz（v0.7.0）
+## 五、Linux CI / Go race / fuzz（v0.8.0）
 
 `ubuntu-latest` CI 步骤：
 
@@ -100,14 +101,14 @@
 | Go unit tests (race) | 5 个 Test（哈希向量、素数已知值、参数校验、超时、并发）+ `-race` | 通过 |
 | Go fuzz (10s) | `FuzzHash` / `FuzzPrimes` 各 5s | 通过 |
 | Go race soak | `go build -race` + `benchmarks/hybrid_race_check.py`：3 轮×160 随机作业（sleep/hash/primes），检查 DATA RACE | 通过（本地 0 race_lines） |
-| Test | 全量 pytest：Linux **83 passed**（Windows 82 + 1 skip） | 通过 |
+| Test | 全量 pytest：Linux **91 passed**（Windows 90 + 1 skip）；缺 Go 时 `test_py_fallback.py` 仍运行 | 通过 |
 | 失败诊断 | pytest 失败行通过 workflow command 写 annotations | 已配置 |
 
 已移除：C++ 编译/ASan/UBSan、C++ 参数 fuzz、GLIBCXX 加固构建（C++ 组件已删除，这些检查不再适用）；`g++` 不再是构建依赖（Go `-race` 在 Linux 上用系统 gcc/cgo，GitHub runner 自带）。Actions 仍固定到 commit SHA（checkout `11d5960a…`、setup-python `a26af69b…`、setup-go `40f1582b…`）。
 
-**本地验证**：`go vet`、`go test -race`、`go test -fuzz`（3s 冒烟）、`pytest`（Windows 82 passed + 1 skipped）、`hybrid_stress`/`hybrid_bench`/`local_extreme`/`hybrid_security_probe`/`hybrid_soak` 均通过（结果 JSON 见 docs/）。
+**本地验证**：`go vet`、`go test -race`、`go test -fuzz`（3s 冒烟）、`pytest`（Windows 90 passed + 1 skipped，含 `test_py_fallback.py` 8 条）、`hybrid_stress`/`hybrid_bench`/`local_extreme`/`hybrid_security_probe`/`hybrid_soak` 均通过（结果 JSON 见 docs/）；Python 保底与 Go 对拍通过（`test_python_and_go_outputs_match`）。
 
-**仍属边界/未做**：Go 计算全部在进程内（单机、CPU 密集；没有 OS 沙箱/降权，但也不执行外部程序）；长稳 8+2 分钟 soak 不是 24h；超过 8MB 的步骤名让 Go scanner 退出；`GOMAXPROCS`/内存/并发配额未做多租户隔离；没有 macOS 实测。
+**仍属边界/未做**：Go 计算全部在进程内（单机、CPU 密集；没有 OS 沙箱/降权，但也不执行外部程序）；长稳 8+2 分钟 soak 不是 24h；超过 8MB 的步骤名让 Go scanner 退出；`GOMAXPROCS`/内存/并发配额未做多租户隔离；Python 保底（`PyScheduler`）受 GIL 限制、不是性能路径，其超时是协作 deadline（非抢占式）；没有 macOS 实测。
 
 ## 六、复现
 
@@ -118,7 +119,7 @@ sh hybrid/build.sh
 (cd hybrid/go_scheduler && go test -run '^$' -fuzz=FuzzHash -fuzztime=5s)
 (cd hybrid/go_scheduler && go test -run '^$' -fuzz=FuzzPrimes -fuzztime=5s)
 
-# Python 测试（Linux 83 passed；Windows 82 passed + 1 skipped）
+# Python 测试（Linux 91 passed；Windows 90 passed + 1 skipped）
 python -m pytest tests -q
 
 # 基准/压力/探针/浸泡
@@ -136,11 +137,13 @@ python benchmarks/hybrid_soak.py --minutes 2 --workers 8 --seed 99 --gate-every 
 tests/test_hybrid_security.py      9 条安全回归（注入/协议/坏编码/代理项/POSIX 锁；Windows skip 1）
 tests/test_hybrid.py               13 条 Go 并发/缓存/审批/幂等/退避/超时
 tests/test_local_extreme.py        6 条本地增强（超时/退避/version）
+tests/test_py_fallback.py          8 条 Python 保底（输出/自动回退/并发/校验/超时/对拍）
 benchmarks/hybrid_security_probe.py 信任边界 PoC（审批/journal/cache 伪造、硬链接、锁、超大步骤名）
 docs/hybrid_security_results.json  最近一次探针结果
-src/taskflow/hybrid.py             固定内置 job 校验/协议；GoScheduler（无 cpp_bin）
+src/taskflow/hybrid.py             固定内置 job 校验/协议；GoScheduler / open_scheduler（无 cpp_bin）
+src/taskflow/py_scheduler.py        PyScheduler（纯 Python 保底；固定内置 primes/hash/sleep；无 exec）
 src/taskflow/runner.py             timeout/retry_*/version；Go 调度（无外部 worker 配置）
 hybrid/go_scheduler/main.go        Go 原生 primes/hash/sleep；无 exec/C++
 hybrid/go_scheduler/main_test.go   5 个单测 + FuzzHash/FuzzPrimes
-.github/workflows/ci.yml           Linux CI（Go vet/单测 race/fuzz/race soak + 83 测试；actions 固定 SHA）
+.github/workflows/ci.yml           Linux CI（Go vet/单测 race/fuzz/race soak + 91 测试；actions 固定 SHA）
 ```

@@ -1,7 +1,7 @@
 # taskflow —— 通用 Agent 运行时（单机版）
 
 > 把「多步任务 + 崩溃恢复 + 重试/退避 + 降级 + 人工确认 + 成本记账 + 轨迹」抽成 **零依赖的公共设施**。
-> 约 2,140 行纯 Python（标准库）+ 可选 Go 并发组件（固定内置 `primes/hash/sleep`，无 C++/exec/插件）；一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
+> 约 2,450 行纯 Python（标准库）+ 可选 Go 并发组件（固定内置 `primes/hash/sleep`，无 C++/exec/插件；**没有 Go 时自动回退纯 Python 执行器**）；一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
 
 > 📦 独立包名：`agent-taskflow`，导入名：`taskflow`。
 > 源自 [manju-pipeline](https://github.com/chen-aigc/manju-pipeline) 的 `core/taskflow`（漫剧管线与狼人杀多 Agent 实验台共用）。
@@ -27,7 +27,7 @@
 
 ## 特性
 
-- **纯标准库**：`cache.py / state.py / trace.py / hybrid.py / runner.py`，约 2,140 行，无第三方依赖；Go 是可选的并发组件（需本机 Go 构建，无 C++ 工具链/子进程）
+- **纯标准库**：`cache.py / state.py / trace.py / hybrid.py / py_scheduler.py / runner.py`，约 2,450 行，无第三方依赖；Go 是可选的并发组件（需本机 Go 构建，无 C++ 工具链/子进程）；没有 Go 时 job 步骤自动走纯 Python 保底（结果/key 一致，CPU 重活慢得多）
 - **状态机极小**：`pending → running → done / waiting / failed`，没有玄学
 - **崩溃安全**：`state.json`（任务级小字段）原子写；每步结果追加进 `steps.jsonl` journal（一行 fsync，只追加不重写）；坏行/尾部半行跳过，坏 `state.json` 当作没有状态
 - **幂等 / 实现版本**：同输入重跑已完成步骤直接跳过；输入变了自动重跑；`Step(version="v2")` 主动让幂等与缓存失效（不设则兼容旧 key）
@@ -37,7 +37,7 @@
 - **按需依赖（`Step(needs=[...])`）**：只把指定前序步骤结果放进 `payload["prior"]`；`needs=[]` 无依赖、`needs=None` 兼容旧行为（全部前序）；key 只依赖声明的 needs + context（以及可选的 `Step.version`）
 - **单写者锁**：同一 workdir 同时只允许一个 Runner（OS 文件锁，进程崩溃自动释放）；`lock_timeout=0` 并发立即 `RuntimeError`，`>0` 最多等待这么久
 - **单机并行 DAG（`max_workers=N`）**：`Step(needs=[...])` 表达依赖，就绪步骤用 `ThreadPoolExecutor` 并行；支持 fan-out / fan-in join；key 与顺序模式一致（可互相续跑）；journal/state 仍由主线程单写者落盘
-- **Go 并发执行**：`Step(..., fn=None, job={"kind": "primes|hash|sleep", ...})`，Go 常驻 worker 池执行**固定内置**计算（Go 原生实现；没有 C++ 子进程、没有 `exec`、没有插件/外部 worker 配置）；有界在途、背压、超时、缓存、失败语义与 Python 步骤一致。详见 `docs/hybrid.md`
+- **Go 并发执行**：`Step(..., fn=None, job={"kind": "primes|hash|sleep", ...})`，Go 常驻 worker 池执行**固定内置**计算（Go 原生实现；没有 C++ 子进程、没有 `exec`、没有插件/外部 worker 配置）；有界在途、背压、超时、缓存、失败语义与 Python 步骤一致；**Python 保底**：没有 Go/不传 scheduler 时自动用 `PyScheduler`（同 kind/同校验/同输出/同超时，`source="python:…"`，受 GIL 限制），`open_scheduler(go_bin=...)` 在 Go 缺失/启动失败时自动回退。详见 `docs/hybrid.md`
 - **成本内建**：`StepResult(tokens=..., cost_si=...)`；任务级 `total_tokens() / total_cost_si()`；金额用整数（1 元 = 100 万微元），避免浮点误差
 - **缓存**：`Step(..., cache=True)` + `Runner(cache_dir=...)` 按 key 跨 workdir 命中（命中 `tokens=0, source="cache"`；默认关闭；fallback 不缓存）；`cache_max_entries=N` FIFO 淘汰 + 墓碑 + 自动/手动 `Cache.compact()`
 - **轨迹**：`Trace` 写 JSONL；`RunStore.events()` 读事件流（`trim_events(keep_last=N)` 手动裁剪）
@@ -49,7 +49,7 @@
 pip install -e .            # 仅 Python ≥ 3.9 标准库；开发/测试需 pytest
 ```
 
-Go 并发组件（可选；只有使用 `job` 步骤才需要，且只需要 Go）：
+Go 并发组件（可选；想要 Go 原生性能时构建，只需要 Go；不构建/没有 Go 也能跑 `job` 步骤——自动走纯 Python 保底，见下文）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File hybrid\build.ps1   # 产物 hybrid/bin/go_scheduler.exe（gitignore）
@@ -124,7 +124,14 @@ with GoScheduler("hybrid/bin/go_scheduler.exe", workers=4) as sched:
 - 安全：固定内置操作不执行任何外部二进制/argv；job 只认 `kind/n/size/rounds/ms`，多余 `bin/args/cmd/shell` 丢弃；分发时重新规范化（防运行期改写 `Step.job`）；步骤名/协议畸形不会注入 Go 协议。
 - Python 步骤 WAITING 前不提交依赖它的 Go 作业；`approve()` 后已完成跳过，只补跑剩余。
 
-## 行为保证（都有测试钉死，83 个用例；Windows 本地 82 passed + 1 skipped）
+**Python 保底（没有 Go 也能跑 job 步骤）**：
+
+- **自动保底**：`Runner(steps, workdir)` 不传 `scheduler` 时，遇到 job 步骤自动创建 `PyScheduler`（`workers = max_workers`，默认 1）；结果来源 `source="python:primes|hash|sleep"`。输出 JSON、key、幂等、缓存、审批、重试/退避/超时/降级语义与 Go 一致（同一 workdir 可在 Go 与 Python 之间互相续跑）。
+- **显式选择**：`PyScheduler(workers=4)` 直接走 Python；`open_scheduler(go_bin="hybrid/bin/go_scheduler.exe", workers=4)`：Go 二进制可用就用 Go，缺失/启动失败自动退回 Python（`sched.backend` 为 `"go"`/`"python"`，回退时 `sched.fallback_reason` 给出原因；`python_fallback=False` 则直接抛错）。
+- **性能边界**：纯 Python 线程受 GIL 限制，只适合保底与小作业。实测单作业 `hash 10M×10`：Go 0.164s vs Python 8.14s（约 49×）；4 个并行：Go 0.163s vs Python 32.9s（约 202×）；`primes 40M`：0.125s vs 1.38s（约 11×）；小作业（primes 1M、hash 1M×2、sleep 0）差距 1–3 倍。要吞吐请用 Go 池。
+- **超时**：`primes`/`hash` 在循环里协作检查 deadline，`sleep` 到点取消；到点返回 `primes 超时（Nms）` 等错误（与 Go 同文案），随后走重试/降级/failed。
+
+## 行为保证（都有测试钉死，91 个用例；Windows 本地 90 passed + 1 skipped）
 
 | 场景 | 行为 |
 |---|---|
@@ -139,7 +146,8 @@ with GoScheduler("hybrid/bin/go_scheduler.exe", workers=4) as sched:
 | 缓存 | 同输入跨 workdir 命中（`tokens=0, source="cache"`）；fallback 不缓存；`cache_max_entries` FIFO 淘汰/墓碑/compact |
 | `Step(needs=[...])` | 只把指定前序结果放进 prior；`needs=[]` 不取、`needs=None` 全部；key 只依赖 needs+context(+version) |
 | 并行 DAG（`max_workers>1`） | 有界在途（≤ max_workers，其余留在就绪队列）；失败/WAITING 后停止提交未开始步骤；join 等齐依赖；键与顺序模式一致可互相续跑 |
-| Go job 步骤 | 必须带 `scheduler=GoScheduler(...)`；提交 Go 池并发执行；成功 `source="hybrid:primes|hash|sleep"`；`data` 为 Go 输出 JSON |
+| Go job 步骤 | 传 `scheduler=GoScheduler(...)` 用 Go 池（成功 `source="hybrid:primes|hash|sleep"`）；不传 scheduler 自动 `PyScheduler` 保底（`source="python:primes|hash|sleep"`）；`data` 为输出 JSON |
+| Python 保底 | `PyScheduler` 固定内置三种操作，输出/key 与 Go 一致（有对拍测试）；`open_scheduler` 在 Go 缺失/启动失败时回退并记录 `fallback_reason`；未传 scheduler 时默认 `max_workers=1` |
 | Go 失败/退避/降级 | 参数错误/超时/坏输出 → `retries`（指数退避 + 封顶 + 抖动；退避期间仍占在途名额，失败/WAITING 后不再提交）→ `fallback` → `failed` |
 | Go 并发/审批/缓存 | Go 池并发受 `workers` 限制；Python 步骤 WAITING 前不提交依赖作业；`cache=True` 的 job 步骤跨 workdir 命中；`max_workers=1` 与 `>1` key 一致 |
 | Go 背压 | Go `jobs` 队列满时阻塞提交；Go 池 1 worker、`max_workers=1500`、1200/1300 个作业全部完成 |
@@ -152,7 +160,7 @@ with GoScheduler("hybrid/bin/go_scheduler.exe", workers=4) as sched:
 | 旧任务格式（无 `key_scheme`） | 按 scheme=1 处理（旧 key + 内联 state），升级不强制重跑 |
 
 ```bash
-python -m pytest tests -q      # Linux 83 passed；Windows 82 passed + 1 skipped（仅 POSIX 锁测试）；缺 go 时 Go 相关用例 skip
+python -m pytest tests -q      # Linux 91 passed；Windows 90 passed + 1 skipped（仅 POSIX 锁测试）；缺 go 时需 Go 的用例 skip，Python 保底用例照跑
 ```
 
 ## 性能
@@ -178,6 +186,20 @@ python -m pytest tests -q      # Linux 83 passed；Windows 82 passed + 1 skipped
 | 混合 DAG：plan → 4 primes(20M) + 4 hash(10M×5) → join，workers=8 | **0.127s**；join jobs=8、primes=4、hash_bytes=200,000,000 |
 | 幂等复跑 8 个 hash 作业 | **0.070s**；Go 提交 **0** 次 |
 | 编排开销：200 个 Go sleep(0) vs 200 个 Python 空步骤 | 0.113s（**0.57ms/个**） vs 0.028s（0.14ms/个） |
+
+**Python 保底执行器 vs Go（2026-12-31，本机 16 核，`fsync=False`；`PyScheduler` 同接口）**：
+
+| 场景 | Go | Python 保底 | 差距 |
+|---|---:|---:|---:|
+| 单作业 primes 1M | 0.084s | 0.110s | 1.3× |
+| 单作业 hash 1M×2 | 0.087s | 0.237s | 2.7× |
+| 单作业 primes 40M | 0.125s | 1.378s | 11× |
+| 单作业 hash 10M×10 | 0.164s | 8.137s | 49.5× |
+| 4 × hash 10M×10，workers=4 | 0.163s | 32.913s | 202×（GIL 串行化） |
+| 8 作业混合（4 primes 1M + 4 hash 1M×2），workers=8 | 0.071s | 0.843s | 11.9× |
+| 200 × sleep(0)，workers=8 | 0.102s | 0.091s | 固定开销相近 |
+
+> 保底定位：小作业/等待型作业够用，CPU 重活明显更慢（线程受 GIL 限制）；结果、key、协议事件与 Go 完全一致（8 条 `tests/test_py_fallback.py` 覆盖，含逐项对拍）。
 
 **本地极限基准（`benchmarks/local_extreme.py`，`fsync=False`，7 场景 0 失败）**：
 
@@ -211,7 +233,7 @@ python -m pytest tests -q      # Linux 83 passed；Windows 82 passed + 1 skipped
 
 > 期望值对拍：`hash_small=4ce4713a407b2125`、`hash_big=58c16223072b1225`、`primes(1M)=78498`；每次恢复后 `recovered_chaos` 都等于 `chaos_cycles`。
 
-> 说明：以上 Go/soak/极限数字是 `fsync=False`、单机 Windows（16 核、Python 3.12）的快速档结果；`fsync=True` 默认档仍以每步落盘为主。Python 步骤 `timeout` 是软超时；Go job 才是硬超时。完整分析/边界见 `docs/performance.md`、`docs/security.md`。CI 的 Linux 结果：Go 单测（`-race`，5 Test + 2 Fuzz）+ FuzzHash/FuzzPrimes 各 5s、随机 race 浸泡（480 作业）、全量 83 测试；详见 `docs/security.md`。
+> 说明：以上 Go/soak/极限数字是 `fsync=False`、单机 Windows（16 核、Python 3.12）的快速档结果；`fsync=True` 默认档仍以每步落盘为主。Python 步骤 `timeout` 是软超时；Go job 才是硬超时。完整分析/边界见 `docs/performance.md`、`docs/security.md`。CI 的 Linux 结果：Go 单测（`-race`，5 Test + 2 Fuzz）+ FuzzHash/FuzzPrimes 各 5s、随机 race 浸泡（480 作业）、全量 91 测试；详见 `docs/security.md`。
 
 ## 状态机
 
@@ -231,9 +253,10 @@ pending ──run()──> running ──全部步骤完成──> done
 | `RunStore` | `state.json`（原子写）+ `steps.jsonl` journal + `events.jsonl` | 崩溃后能接着跑的关键 |
 | `Cache` / `Trace` | 动作缓存 + 轨迹 | 贵的调用只花一次；每步都有记录 |
 | `GoScheduler` | Go 并发 worker 池 | 固定内置 `primes/hash/sleep`，Go 原生计算，无 C++/exec/插件 |
+| `PyScheduler` / `open_scheduler` | 纯 Python 保底执行器 / 自动选择 | 没有 Go 也能跑 job 步骤（同校验/同输出/同超时，GIL 慢）；`open_scheduler` 优先 Go，缺失或启动失败时回退 Python |
 
 `Runner(steps, workdir, task_id="task", cache_dir=None, trace_path=None, context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0, max_workers=None, scheduler=None)`；`r.run()`；`r.approve(note="")`；`r.result_of(name)`；`r.cost_summary()`。
-`Step(name, fn=None, retries=1, fallback=None, description="", cache=False, needs=None, job=None, timeout=None, retry_delay=0.0, retry_backoff=2.0, retry_max_delay=30.0, retry_jitter=0.0, version=None)`；`GoScheduler(go_bin, workers=None, job_timeout_ms=600000)`。
+`Step(name, fn=None, retries=1, fallback=None, description="", cache=False, needs=None, job=None, timeout=None, retry_delay=0.0, retry_backoff=2.0, retry_max_delay=30.0, retry_jitter=0.0, version=None)`；`GoScheduler(go_bin, workers=None, job_timeout_ms=600000)`；`PyScheduler(workers=None, job_timeout_ms=600000)`；`open_scheduler(go_bin=None, workers=None, python_fallback=True)`。
 
 ## 为什么不直接用 Temporal / LangGraph
 
@@ -245,14 +268,15 @@ pending ──run()──> running ──全部步骤完成──> done
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 2,140 行 + 可选 Go） |
+| 学习/维护成本 | 高 | 中 | 低（约 2,450 行 + 可选 Go） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 本包够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已隔离在 `Runner` 后面。
 
 ## 边界（明确不做）
 
 - 本地单机、不追求平台：**不做**多用户/多租户/RBAC/SSO/UI/HTTP 服务/跨机调度/高可用；Go 池在单机内，不做分布式队列。
-- 混血是 **Python 编排 + Go 固定内置计算**：只支持 `primes/hash/sleep` 三种固定操作（无插件/外部 worker/C++ 子进程/`exec`）；Go 池由调用方创建/关闭，同一时刻只服务一个 Runner；`max_workers>1` 的 Go 任务只支持 scheme=2 新任务。
+- 执行层是 **Python 编排 + 固定内置计算**（`primes/hash/sleep`；无插件/外部 worker/C++ 子进程/`exec`）：优先 Go 池（需 Go 构建/二进制，由调用方创建/关闭，同一时刻只服务一个 Runner），没有 Go 时自动用纯 Python `PyScheduler` 保底；`max_workers>1` 的 job 任务只支持 scheme=2 新任务。
+- **Python 保底不是性能路径**：纯 Python 线程受 GIL 限制（实测 hash 10M×10 单作业 Go 0.164s vs Python 8.14s，4 并行 Go 0.163s vs Python 32.9s）；超时靠循环内 deadline 协作检查（到点尽快返回，不是抢占式）；未传 scheduler 时默认 `max_workers=1`。
 - **每步超时**：Go job 硬超时（`primes`/`hash`/`sleep` 检查 context；`sleep` 到点取消；超时后没有子进程/孤儿）；Python 步骤是软超时（daemon 线程无法强杀，后台线程可能跑完并继续产生副作用）——重活请用 Go job 或可取消的外部调用。
 - **缓存/幂等 key** 默认只含输入指纹（步骤名 + context + needs + 可选的 job/version），不含代码版本；改实现而输入不变时请用 `Step(version="v2")` 主动失效（顺序/并行/Go 并发 key 一致）。
 - **持久化**：单写者锁是 fail-fast（`lock_timeout` 仅重试等待，不排队）；POSIX 上删除 `.lock` 重建可绕过（Linux CI 实测），锁不是跨用户安全边界，靠 workdir ACL。`state.json`/journal/cache 没有签名/加密：有 workdir 写权限者可伪造 approval/结果/缓存，也可预置硬链接写穿 journal；不要把 workdir 放在共享/不可信目录。
@@ -270,22 +294,24 @@ pending ──run()──> running ──全部步骤完成──> done
 
 ```
 taskflow/
-├─ src/taskflow/            # 约 2,140 行（纯标准库）
+├─ src/taskflow/            # 约 2,450 行（纯标准库，7 个文件）
 │  ├─ __init__.py           导出 Cache / GoScheduler / Runner / RunStore / Step / StepResult / TaskState / Trace / WAITING
-│  ├─ runner.py  1,148 行   Step / StepResult / Runner / WAITING / 顺序·并行·Go 调度
+│  ├─ runner.py  1,158 行   Step / StepResult / Runner / WAITING / 顺序·并行·Go/Python 调度
 │  ├─ state.py    432 行    TaskState / RunStore / 原子写 / journal / events
 │  ├─ cache.py    163 行    指纹 / Cache（上限/淘汰/compact）
 │  ├─ trace.py     59 行    Trace（JSONL）
-│  └─ hybrid.py   303 行    GoScheduler / job 规格校验与协议翻译（固定内置 primes/hash/sleep）
+│  ├─ hybrid.py   346 行    GoScheduler / open_scheduler / job 规格校验与协议翻译（固定内置 primes/hash/sleep）
+│  └─ py_scheduler.py 253 行 PyScheduler（纯 Python 保底：primes/hash/sleep + 线程池 + 协作超时）
 ├─ hybrid/
 │  ├─ go_scheduler/main.go      Go 并发池 + 固定内置 primes/hash/sleep（Go 原生，无 C++/exec）
 │  ├─ go_scheduler/main_test.go Go 单测（5 个）+ Fuzz（2 个：FuzzHash/FuzzPrimes）
 │  ├─ build.ps1 / build.sh      只构建 Go（产物 hybrid/bin/，gitignore）
-├─ tests/                   # 83 条
+├─ tests/                   # 91 条
 │  ├─ test_runtime.py       55 条（核心/并行/锁/needs/缓存/…）
 │  ├─ test_hybrid.py        13 条（Go 并发/缓存/审批/退避/超时/幂等）
 │  ├─ test_hybrid_security.py 9 条（注入/协议/坏编码/代理项/POSIX 锁；Windows skip 1 条）
-│  └─ test_local_extreme.py 6 条（超时/退避/version）
+│  ├─ test_local_extreme.py 6 条（超时/退避/version）
+│  └─ test_py_fallback.py   8 条（Python 保底：输出/自动回退/并发/校验/超时/对拍）
 ├─ examples/demo.py         4 步演示
 ├─ examples/hybrid_demo.py  Go 原生并发演示
 ├─ benchmarks/
@@ -302,7 +328,7 @@ taskflow/
 │  ├─ hybrid_stress_results.json · hybrid_security_results.json
 │  ├─ hybrid_soak_results.json · hybrid_soak_chaos_results.json
 │  └─ local_extreme_results.json
-├─ .github/workflows/ci.yml  # Linux CI：Go vet/单测(race)/fuzz/race soak + 83 测试（actions 固定 SHA）
+├─ .github/workflows/ci.yml  # Linux CI：Go vet/单测(race)/fuzz/race soak + 91 测试（actions 固定 SHA）
 ├─ pyproject.toml · LICENSE (MIT) · README.md
 ```
 
@@ -310,5 +336,5 @@ taskflow/
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
-- 状态格式（v0.7.0）：`state.json` 只放任务级字段（`key_scheme: 2`）；步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持兼容；Step 支持 `needs/job/timeout/retry_*/version`；Go 并发组件为固定内置 `primes/hash/sleep`（无 C++/exec/插件）；Linux CI 含 Go 单测(race)/fuzz/race soak 与 83 测试。
+- 状态格式（v0.8.0）：`state.json` 只放任务级字段（`key_scheme: 2`）；步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持兼容；Step 支持 `needs/job/timeout/retry_*/version`；job 执行优先 Go 池（固定内置 `primes/hash/sleep`，无 C++/exec/插件），没有 Go 时自动 `PyScheduler` 保底（`source="python:…"`）；Linux CI 含 Go 单测(race)/fuzz/race soak 与 91 测试。
 - 许可：MIT。

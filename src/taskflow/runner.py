@@ -10,9 +10,9 @@
     6. 每步结果写盘 + 轨迹 + 成本累加
 
 设计的边界（故意不做）：
-    · 不支持并行/DAG —— 顺序执行已经覆盖当前所有场景；要 DAG 再演进
-    · 不支持跨机器调度 —— 需要时换 Temporal/Prefect，接口已隔离在 Runner 后面
-    · 不做超时控制 —— 单步超时交给 LLM client / 外部任务自己处理
+    · 不做多用户/跨机器调度 —— 需要时换 Temporal/Prefect，接口已隔离在 Runner 后面
+    · Python 步骤 timeout 是软超时（线程无法强杀）；硬超时用 Go/Py job（协作 deadline）
+    · 执行引擎：Go 池（可选构建）或纯 Python 保底（PyScheduler，没有 Go 时自动）
 """
 import hashlib
 import json
@@ -23,6 +23,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from .cache import Cache, chain_fingerprint, fingerprint
 from .hybrid import normalize_job
+from .py_scheduler import PyScheduler
 from .state import (
     STATUS_DONE, STATUS_FAILED, STATUS_RUNNING, STATUS_WAITING,
     RunStore, StepState, TaskState,
@@ -224,12 +225,10 @@ class Runner:
                       if cache_dir else None)
         self.lock_timeout = max(0.0, float(lock_timeout or 0.0))
         self.scheduler = scheduler
+        self._auto_scheduler = None
         self._has_jobs = any(getattr(s, "job", None) is not None for s in self.steps)
-        if self._has_jobs:
-            if scheduler is None:
-                raise ValueError("存在 job 步骤时必须传入 Runner(..., scheduler=GoScheduler(...))")
         if max_workers is None:
-            # 混血任务默认用 Go 池大小作为并发上限；其它模式保持默认 1（顺序）
+            # 有 job 步骤时：传了 scheduler 就用它的 workers；没传则默认 1（Python 保底顺序执行）
             self.max_workers = (max(1, int(getattr(scheduler, "workers", 1) or 1))
                                 if self._has_jobs else 1)
         else:
@@ -253,7 +252,15 @@ class Runner:
             # 否则用 __init__ 时的旧状态会重复执行已完成步骤（lock_timeout>0 时尤其明显）。
             self.state = self.store.load() or TaskState(task_id=self.task_id)
             if self._has_jobs:
-                return self._run_hybrid_locked()
+                if self.scheduler is not None:
+                    return self._run_hybrid_locked()
+                # 没有 scheduler：用纯 Python 执行器保底（没有 Go 二进制/工具链也能跑 job 步骤）
+                with PyScheduler(workers=self.max_workers) as auto_sched:
+                    self._auto_scheduler = auto_sched
+                    try:
+                        return self._run_hybrid_locked()
+                    finally:
+                        self._auto_scheduler = None
             if self.max_workers > 1:
                 return self._run_parallel_locked()
             return self._run_locked()
@@ -504,7 +511,9 @@ class Runner:
         import threading
         from collections import deque
 
-        scheduler = self.scheduler
+        scheduler = self.scheduler if self.scheduler is not None else self._auto_scheduler
+        if scheduler is None:
+            raise RuntimeError("内部错误：缺少 job 执行器")
         st = self.state
         steps = self.steps
         n = len(steps)
@@ -788,7 +797,8 @@ class Runner:
                             finish_job_failure(step, idx, key, payload, attempt,
                                                "job 输出不是合法 JSON: %s" % str(exc)[:150])
                             continue
-                        sr = StepResult(data=data, source="hybrid:%s" % step.job["kind"])
+                        engine = "python" if getattr(scheduler, "backend", "go") == "python" else "hybrid"
+                        sr = StepResult(data=data, source="%s:%s" % (engine, step.job["kind"]))
                         sr.attempts = attempt
                         record_job_success(idx, key, payload, sr)
                     elif etype == "go_submit_error":

@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Go 并发执行池客户端：Python 编排 + Go 原生并发计算（固定内置操作）。
+"""Go 并发执行池客户端 + Python 保底调度器（固定内置操作 primes/hash/sleep）。
 
 分工：
     · Python（taskflow Runner）：DAG/依赖、输入指纹 key、journal/state、缓存、审批、重试/退避/降级
     · Go（go_scheduler）：常驻进程 + worker 池；固定内置计算 `primes` / `hash` / `sleep`，
       全部在 Go 内实现（没有 C++ 子进程、没有 exec、没有插件/外部 worker 配置）
+    · Python 保底（py_scheduler.PyScheduler）：没有 Go 二进制/工具链时执行同样的固定内置
+      计算（同校验/同输出/同超时语义，但受 GIL 限制、慢得多）；`open_scheduler()` 自动选择，
+      `Runner` 未传 scheduler 时自动使用 PyScheduler
 
 协议：JSON Lines（一行一条）。stdin 收请求、stdout 只写协议、stderr 只留日志；内部协议、
 单客户端、单机；Go 进程由调用方（`with GoScheduler(...)` 或 `close()`）管理生命周期。
@@ -22,6 +25,8 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
+
+from .py_scheduler import DEFAULT_JOB_TIMEOUT_MS, PyScheduler
 
 # 与 hybrid/go_scheduler/main.go 中的校验保持一致
 PRIMES_MAX = 200_000_000
@@ -86,6 +91,8 @@ class GoScheduler:
 
     生命周期由调用方管理（Runner 不会关闭它）；一个 scheduler 同一时刻只应服务一个 Runner。
     """
+
+    backend = "go"
 
     def __init__(self, go_bin, workers=None, cwd=None, env=None,
                  startup_timeout=10.0, job_timeout_ms=600_000):
@@ -301,3 +308,39 @@ class GoScheduler:
     def __exit__(self, exc_type, exc, tb):
         self.close()
         return False
+
+
+def open_scheduler(go_bin=None, workers=None, job_timeout_ms=DEFAULT_JOB_TIMEOUT_MS,
+                   python_fallback=True, **go_kwargs):
+    """选择 job 执行器：Go 二进制可用就用 Go 池，否则退回纯 Python 保底。
+
+    · go_bin 指向存在的文件 → 启动 GoScheduler；启动失败时若 python_fallback=True 则退回 PyScheduler
+    · go_bin 为 None / 文件不存在 → PyScheduler（python_fallback=False 时抛 FileNotFoundError）
+    · 返回对象都有 backend 属性（"go" / "python"）、workers、submit_job、get_event、close；
+      走保底时会带 fallback_reason 说明原因
+    """
+    reason = ""
+    if go_bin is not None:
+        path = Path(str(go_bin))
+        if path.is_file():
+            try:
+                sched = GoScheduler(str(path), workers=workers,
+                                    job_timeout_ms=job_timeout_ms, **go_kwargs)
+            except Exception as exc:  # noqa: BLE001  启动失败（无法执行/握手超时/立刻退出）
+                if not python_fallback:
+                    raise
+                reason = "Go 调度器启动失败：%s" % str(exc)[:200]
+            else:
+                sched.requested_go_bin = str(path)
+                return sched
+        else:
+            if not python_fallback:
+                raise FileNotFoundError(
+                    "Go 调度器不存在：%s（先运行 hybrid/build.ps1 或 hybrid/build.sh）" % path)
+            reason = "Go 调度器不存在：%s" % path
+    elif not python_fallback:
+        raise FileNotFoundError("未提供 go_bin（python_fallback=False）")
+    sched = PyScheduler(workers=workers, job_timeout_ms=job_timeout_ms)
+    sched.requested_go_bin = str(go_bin) if go_bin is not None else None
+    sched.fallback_reason = reason or "未提供 go_bin"
+    return sched
