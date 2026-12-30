@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.2.3（`key_scheme=2`：`state.json` 只放任务级字段 + `steps.jsonl` 追加式 journal + 增量指纹链 + 可选缓存 + DONE 自动 compact + 句柄复用 + 单次序列化 + `fsync` 可选 + 流式读取/压缩）
+> 优化：v0.3.0（`key_scheme=2`：`state.json` 只放任务级字段 + `steps.jsonl` 追加式 journal + 增量指纹链 + 可选缓存 + DONE 自动 compact + 句柄复用 + 单次序列化 + `fsync` 可选 + 流式读取/压缩 + `Step(needs)` + workdir 单写者锁）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -43,7 +43,7 @@
 5. **旧任务不强制迁移**：`state.json` 没有 `key_scheme` 的旧任务按 scheme=1 处理（旧 key 算法 + 内联数据格式），升级后照常跳过已完成步骤；只有新任务用新格式。
 6. **DONE 自动 compact（v0.2.1）**：任务完成时把 journal 压成「每步只留最后一行」；如果本来就没有重复行（首次完成 / 幂等复跑）则跳过重写，所以 50MB 大结果不会每次 DONE 都重写整份数据。也可手动 `RunStore(workdir).compact()`。
 
-## 三·五、极致档（v0.2.2/v0.2.3）
+## 三·五、极致档（v0.2.2/v0.2.3；v0.3.0 增加 needs/锁）
 
 | 优化 | 内容 | 效果 |
 |---|---|---|
@@ -71,9 +71,9 @@
 | 项 | 现状 | 缓解方式 |
 |---|---|---|
 | 长链路 | **≈线性**：默认每步一次 journal fsync（1600 步约 5s）；`fsync=False` 约 0.3s | 换 Linux SSD 一般更快；要极致用快速档（接受掉电丢尾部） |
-| 每步 payload | 步骤函数仍拿到**前面所有结果**的 `prior`（引用，不深拷贝）；若步骤自己把 prior 全序列化，仍是 O(N²) | 下一步可给 `Step(needs=[...])` 按需取前置结果 |
+| 每步 payload | 默认仍拿**前面所有结果**的 `prior`（引用，不深拷贝）；`Step(needs=[...])` 可只取指定前序结果（needs=[] 不取），payload 与 key 都只依赖声明的依赖 | 对大 prior 的步骤显式写 `needs=[...]`；注意 context 变化仍会重跑所有步骤 |
 | 大结果 | 数据仍在 journal 内联；50MB 单结果/幂等复跑约 0.42~0.44s/0.29~0.31s（JSON 主导），内存峰值约 2.5×；DONE 无重复行跳过 compact 重写 | 约定大产物只存路径/URL，不把二进制/大 JSON 放 `StepResult.data` |
-| 并发写同一 workdir | **不支持**：两个 Runner 都报 done，但 journal 会互相穿插/覆盖 | 单写者；不要多进程/多线程共用目录；要并发换存储/调度 |
+| 并发写同一 workdir | **已强制单写者**：Runner.run() 持 OS 文件锁，第二个并发 Runner 立即 `RuntimeError`（跨进程实测 A 被拒、B 正常完成 20 步、无丢行）；完成/WAITING/失败/崩溃自动释放；不等待不排队 | 要并发拆 workdir 或换存储/调度 |
 | 崩溃语义 | at-least-once：正在执行的一步可能重跑一次；`fsync=False` 掉电可能丢尾部（重跑补齐，不写坏） | 步骤副作用做幂等；要掉电零重复用 `fsync=True`（默认） |
 | events.jsonl | 每条事件写入后 flush（无 fsync）；句柄复用后写入很快；50k 条前测读 0.13s | 长期高频重跑可定期归档 events |
 | 内存峰值 | `load()/events()/Cache._load()/compact()` 已流式逐行；内存上限 = 全部步骤结果之和（`prior` 引用全部前序数据）+ 当前步数据；50MB 单结果约 2.5× | 大产物存路径；超大任务拆多个 Runner/子任务 |

@@ -629,3 +629,108 @@ def test_deep_nested_json_fails_gracefully(tmp_path):
     assert disk["status"] == "failed"
     with pytest.raises(ValueError):
         Runner([Step("a", lambda p: StepResult(data=1))], tmp_path / "ctx", context={"deep": d})
+
+
+# --------------------------------------------------------------------------
+# 2026-12-30 分支 feat/needs-and-lock：Step(needs) / workdir 单写者锁 / events 裁剪
+# --------------------------------------------------------------------------
+def test_step_needs_limits_prior_payload(tmp_path):
+    seen = {}
+
+    def mk(tag):
+        def fn(payload):
+            seen[tag] = sorted((payload.get("prior") or {}).keys())
+            return StepResult(data=tag)
+        return fn
+
+    steps = [
+        Step("a", mk("a")),
+        Step("b", mk("b"), needs=["a"]),
+        Step("c", mk("c"), needs=[]),
+        Step("d", mk("d")),                # needs=None：拿全部前序（兼容旧行为）
+    ]
+    st = Runner(steps, tmp_path).run()
+    assert st.status == STATUS_DONE
+    assert seen == {"a": [], "b": ["a"], "c": [], "d": ["a", "b", "c"]}
+
+    seen.clear()
+    st2 = Runner(steps, tmp_path).run()
+    assert st2.status == STATUS_DONE and seen == {}, "needs 步骤同样幂等跳过"
+
+
+def test_step_needs_validation(tmp_path):
+    fn = lambda p: StepResult(data=1)  # noqa: E731
+    with pytest.raises(ValueError):
+        Step("x", fn, needs="a")            # 单个字符串不接受
+    with pytest.raises(ValueError):
+        Runner([Step("a", fn), Step("b", fn, needs=["a", "a"])], tmp_path / "dup")
+    with pytest.raises(ValueError):
+        Runner([Step("a", fn, needs=["b"]), Step("b", fn)], tmp_path / "forward")
+    with pytest.raises(ValueError):
+        Runner([Step("a", fn, needs=["a"])], tmp_path / "self")
+    with pytest.raises(ValueError):
+        Runner([Step("a", fn, needs=["nope"])], tmp_path / "unknown")
+    with pytest.raises(ValueError):
+        Runner([Step("a", fn), Step("b", fn, needs=[""])], tmp_path / "empty")
+
+
+def test_workdir_lock_blocks_concurrent_runner(tmp_path):
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow(payload):
+        started.set()
+        release.wait(3)
+        return StepResult(data=1)
+
+    d = tmp_path / "shared"
+    r1 = Runner([Step("slow", slow, retries=0)], d)
+    errs = []
+
+    def run1():
+        try:
+            r1.run()
+        except Exception as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    t = threading.Thread(target=run1)
+    t.start()
+    try:
+        assert started.wait(2), "第一个 Runner 应已进入步骤执行（持锁）"
+        r2 = Runner([Step("slow", slow, retries=0)], d)
+        with pytest.raises(RuntimeError):
+            r2.run()
+    finally:
+        release.set()
+        t.join(5)
+    assert not errs, errs
+    # 锁释放后，新 Runner 可以正常恢复/幂等完成
+    st = Runner([Step("slow", slow, retries=0)], d).run()
+    assert st.status == STATUS_DONE
+    assert r1.store._lock_fh is None
+
+
+def test_workdir_lock_released_on_failure(tmp_path):
+    def boom(payload):
+        raise RuntimeError("fail")
+
+    d = tmp_path / "fail"
+    st = Runner([Step("x", boom, retries=0)], d).run()
+    assert st.status == STATUS_FAILED
+    # 失败后锁已释放，新 Runner 可重试
+    st2 = Runner([Step("x", lambda p: StepResult(data="ok"))], d).run()
+    assert st2.status == STATUS_DONE
+
+
+def test_trim_events_keeps_latest(tmp_path):
+    s = RunStore(tmp_path)
+    for i in range(10):
+        s.event("e", i=i)
+    info = s.trim_events(keep_last=3)
+    assert info["kept"] == 3 and info["removed"] == 7
+    rows = s.events()
+    assert [r["i"] for r in rows] == [7, 8, 9]
+    assert s.trim_events(0)["kept"] == 0 and s.events() == []
+    assert RunStore(tmp_path / "empty").trim_events()["kept"] == 0

@@ -72,7 +72,8 @@ class Step:
         · 返回 WAITING 表示需要人工确认
     """
 
-    def __init__(self, name, fn, retries=1, fallback=None, description="", cache=False):
+    def __init__(self, name, fn, retries=1, fallback=None, description="", cache=False,
+                 needs=None):
         self.name = name
         self.fn = fn
         self.retries = max(0, int(retries))
@@ -81,6 +82,13 @@ class Step:
         # cache=True 才允许 Runner 按输入 key 复用缓存结果（适合纯/幂等、贵的调用；
         # 有副作用或需要人工确认的步骤不要开，否则换新 workdir 会跳过真实执行）
         self.cache = bool(cache)
+        # needs=None 表示拿全部前序结果（兼容旧行为）；needs=[...] 只把指定前序步骤的结果放进
+        # payload["prior"]，key 也只依赖这些依赖（+context），减小 payload 与无关重跑。
+        if needs is not None:
+            if isinstance(needs, str) or not isinstance(needs, (list, tuple)):
+                raise ValueError("Step.needs 必须是步骤名列表（不能是单个字符串）")
+            needs = tuple(needs)
+        self.needs = needs
 
     def __repr__(self):
         return "Step(%r)" % self.name
@@ -100,6 +108,16 @@ class Runner:
             if name in seen:
                 # 状态按步骤名存；重名会互相覆盖 prior 和结果，必须在入口拒绝
                 raise ValueError("步骤名称重复：%s" % name)
+            needs = getattr(s, "needs", None)
+            if needs is not None:
+                if not isinstance(needs, (list, tuple)) or any(
+                        not isinstance(n, str) or not n.strip() for n in needs):
+                    raise ValueError("Step.needs 必须是步骤名列表：%r" % (needs,))
+                if len(set(needs)) != len(needs):
+                    raise ValueError("Step.needs 不能有重复项：%r" % (needs,))
+                for n in needs:
+                    if n not in seen:
+                        raise ValueError("Step %s 的 needs 只能引用它前面的步骤：%s" % (name, n))
             seen.add(name)
         self.store = RunStore(workdir, fsync=fsync)
         self.task_id = task_id
@@ -114,6 +132,14 @@ class Runner:
 
     # ---------------- 主流程 ----------------
     def run(self):
+        """获取 workdir 独占锁（并发直接 RuntimeError），跑完/暂停/失败后释放。"""
+        self.store.acquire_lock()
+        try:
+            return self._run_locked()
+        finally:
+            self._close()
+
+    def _run_locked(self):
         """执行到完成/失败/等待人工为止，返回最终状态。"""
         st = self.state
         if st.status == STATUS_DONE:
@@ -149,7 +175,16 @@ class Runner:
             if scheme == 2:
                 # scheme=2 的 key 只依赖 (step, ctx_fp, chain)，不需要先构造 prior payload；
                 # 跳过/缓存命中路径因此省掉构造 prior dict 的开销（长链/多 gate 恢复更明显）。
-                key = fingerprint({"step": step.name, "ctx": ctx_fp, "prior": chain})
+                needs = getattr(step, "needs", None)
+                if needs is None:
+                    key = fingerprint({"step": step.name, "ctx": ctx_fp, "prior": chain})
+                else:
+                    # 只依赖显式声明的 needs（+ context），无关前序步骤变化不触发本步重跑
+                    needed = []
+                    for n in needs:
+                        entry_n = st.steps.get(n)
+                        needed.append((n, self._entry_data_fp(entry_n) if entry_n is not None else None))
+                    key = fingerprint({"step": step.name, "ctx": ctx_fp, "needs": needed})
             else:
                 payload = self._step_input(st, step)
                 key = fingerprint({"step": step.name,
@@ -324,12 +359,21 @@ class Runner:
         """
         # 只取「当前步骤之前」的结果：如果拿全部步骤的结果算 key，
         # 后面步骤跑完后重扫时 key 会变，已完成步骤会被误判成「输入变了」而重跑。
+        needs = getattr(step, "needs", None)
         prior = {}
-        for idx, s in enumerate(self.steps):
-            if idx >= st.cursor:
-                break
-            if s.name in st.steps:
-                prior[s.name] = (st.steps[s.name] or {}).get("data")
+        if needs is None:
+            for idx, s in enumerate(self.steps):
+                if idx >= st.cursor:
+                    break
+                if s.name in st.steps:
+                    prior[s.name] = (st.steps[s.name] or {}).get("data")
+        else:
+            # 只给声明过的前置步骤结果；顺序按 steps 列表顺序，保证稳定
+            for idx, s in enumerate(self.steps):
+                if idx >= st.cursor:
+                    break
+                if s.name in needs and s.name in st.steps:
+                    prior[s.name] = (st.steps[s.name] or {}).get("data")
         # approved/note 只给「刚被批准的那一步」，不会传染给后面的步骤/后续新步骤
         approved = bool(st.waiting_input.get("approved")) and st.approved_step == step.name
         note = (st.waiting_input.get("note") or "") if approved else ""

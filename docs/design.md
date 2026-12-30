@@ -75,7 +75,10 @@ r.run()                    # → done
 进程被杀            下次 new Runner(...).run() 从 state.json 恢复
 恢复（scheme=2）    从 0 重扫：journal 里已有且 key 一致的步骤跳过；journal 尾部半行忽略
 收尾压缩（DONE）    自动 compact：每步只留最后一行；无重复行则跳过重写（大结果不重复写）；可手动 RunStore.compact()
-性能                 1600 步×1KB：39s → 6.9s；800 步幂等复跑：17s → 0.1s（详见 performance.md）
+性能                 1600 步×1KB：39s → 5.0s（默认）/ 0.29s（快速）；800 步幂等复跑：17s → 0.04s（详见 performance.md）
+按需依赖            Step(needs=[...])：只取指定前序结果；needs=[] 不取、None=全部；key 只依赖 needs+context
+并发                同一 workdir 同时只允许一个 Runner（OS 文件锁）；第二个 run() 立即 RuntimeError，结束后/崩溃自动释放
+events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N 条并原子重写
 状态损坏/类型不对    当作没有状态；步骤 data 不可 JSON 化记 failed（不把状态留在 running）
 ```
 
@@ -100,7 +103,7 @@ r.run()                    # → done
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 780 行） |
+| 学习/维护成本 | 高 | 中 | 低（约 1,000 行） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；
 团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
@@ -116,6 +119,8 @@ r.run()                    # → done
 · journal 只追加：同一步重跑追加新行、加载最后一行生效；DONE 自动 compact 压回每步一行，运行中途可手动 compact
 · fsync 可选：Runner(..., fsync=True) 默认掉电安全；fsync=False 去掉 os.fsync（进程被杀可恢复，掉电可能丢尾部/重跑）
 · scheme=2 跳过已完成步骤时只算 key/链，不构造 prior payload；step 结果只序列化一次（同一份 JSON 文本算 data_fp + 写 journal）
+· 并发写同一 workdir 由 workdir 锁强制拒绝（不等待/不排队）；要并发拆 workdir 或换存储/调度
+· events.jsonl 不自动裁剪，可手动 trim_events(keep_last=N)；cache 仍只追加不淘汰
 ```
 
 ## 八、已接过的业务（示例）
@@ -146,7 +151,7 @@ src/taskflow/runner.py     Step / Runner / StepResult / WAITING
 src/taskflow/state.py      TaskState / RunStore（state.json 原子写 + steps.jsonl 追加 journal）
 src/taskflow/cache.py      Cache（含旧格式兼容）
 src/taskflow/trace.py      Trace（JSONL 轨迹）
-tests/test_runtime.py                34 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存/journal/compact/fsync/深嵌套/旧格式兼容
+tests/test_runtime.py                39 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存/journal/compact/fsync/深嵌套/needs/并发锁/events 裁剪/旧格式兼容
 benchmarks/bench.py                  同一负载基准（基线 commit 6b26899 vs 当前）
 docs/performance.md                  优化前后对比、剩余上限、复现方法
 examples/demo.py                     4 步任务的完整演示
