@@ -159,6 +159,59 @@ class RunStore:
         self.fsync = bool(fsync)
         self._steps_fh = None
         self._events_fh = None
+        self._lock_fh = None
+        self.lock_path = self.root / ".lock"
+
+    # ---- 单写者锁：同一 workdir 同时只允许一个 Runner 在跑 ----
+    def acquire_lock(self, timeout=0.0):
+        """获取 workdir 独占锁；被占用时抛 RuntimeError（不再静默丢行）。
+
+        用 OS 文件锁（Windows msvcrt / POSIX flock）：进程崩溃时由操作系统自动释放，
+        不会留下“死锁文件”导致任务永远无法恢复。
+        timeout=0 立即失败；>0 则最多等待 timeout 秒（每 50ms 重试一次）。
+        """
+        if self._lock_fh is not None:
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        deadline = time.time() + max(0.0, float(timeout or 0.0))
+        fh = self.lock_path.open("a+b")
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._lock_fh = fh
+                return
+            except OSError:
+                if time.time() >= deadline:
+                    fh.close()
+                    raise RuntimeError("任务目录正在被另一个 Runner 占用：%s" % self.root)
+                time.sleep(0.05)
+
+    def release_lock(self):
+        fh = self._lock_fh
+        if fh is None:
+            return
+        self._lock_fh = None
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                fh.close()
+            except OSError:
+                pass
 
     # ---- 文件句柄复用（每个 Runner 生命周期内只 open 一次，减少每步 open/close 开销）----
     def _ensure_steps_fh(self):
@@ -180,14 +233,18 @@ class RunStore:
             finally:
                 self._steps_fh = None
 
-    def close(self):
-        """关闭事件/journal 文件句柄（Runner 结束时调用；可重复调用）。"""
-        self._close_steps_fh()
+    def _close_events_fh(self):
         if self._events_fh is not None:
             try:
                 self._events_fh.close()
             finally:
                 self._events_fh = None
+
+    def close(self):
+        """关闭事件/journal 文件句柄（Runner 结束时调用；可重复调用）。"""
+        self._close_steps_fh()
+        self._close_events_fh()
+        self.release_lock()
 
     # ---- 优化格式（key_scheme=2）----
     # 追加式 journal：每完成一步往 steps.jsonl 追加一行 {"name":步骤, "state":{...data...}}；
@@ -332,3 +389,29 @@ class RunStore:
                 except Exception:  # noqa: BLE001
                     continue
         return out
+
+    def trim_events(self, keep_last=1000):
+        """只保留最近 keep_last 条事件（流式读取 + 原子重写）；长期高频任务可定期调用。
+
+        返回 {"kept": 保留条数, "removed": 丢弃条数, "before": 原字节, "after": 新字节}。
+        """
+        keep_last = max(0, int(keep_last))
+        if not self.events_path.exists():
+            return {"kept": 0, "removed": 0, "before": 0, "after": 0}
+        self._close_events_fh()        # 重写前先关句柄（下次 event 会自动重开）
+        before = self.events_path.stat().st_size
+        from collections import deque
+
+        kept = deque(maxlen=keep_last) if keep_last > 0 else deque(maxlen=0)
+        total = 0
+        with self.events_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                total += 1
+                kept.append(line)        # 滑动窗口，内存 O(keep_last)
+        removed = total - len(kept)
+        _atomic_write_lines(self.events_path, (r + "\n" for r in kept), fsync=self.fsync)
+        after = self.events_path.stat().st_size
+        return {"kept": len(kept), "removed": removed, "before": before, "after": after}

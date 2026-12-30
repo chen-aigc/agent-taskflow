@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.2.3（`key_scheme=2`：`state.json` 只放任务级字段 + `steps.jsonl` 追加式 journal + 增量指纹链 + 可选缓存 + DONE 自动 compact + 句柄复用 + 单次序列化 + `fsync` 可选 + 流式读取/压缩）
+> 优化：v0.3.1（`key_scheme=2`：`state.json` 只放任务级字段 + `steps.jsonl` 追加式 journal + 增量指纹链 + 可选缓存（含上限/淘汰）+ DONE 自动 compact + 句柄复用 + 单次序列化 + `fsync` 可选 + 流式读取/压缩 + `Step(needs)` + workdir 单写者锁/等待超时）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -43,7 +43,7 @@
 5. **旧任务不强制迁移**：`state.json` 没有 `key_scheme` 的旧任务按 scheme=1 处理（旧 key 算法 + 内联数据格式），升级后照常跳过已完成步骤；只有新任务用新格式。
 6. **DONE 自动 compact（v0.2.1）**：任务完成时把 journal 压成「每步只留最后一行」；如果本来就没有重复行（首次完成 / 幂等复跑）则跳过重写，所以 50MB 大结果不会每次 DONE 都重写整份数据。也可手动 `RunStore(workdir).compact()`。
 
-## 三·五、极致档（v0.2.2/v0.2.3）
+## 三·五、极致档（v0.2.2/v0.2.3；v0.3.0 增加 needs/锁）
 
 | 优化 | 内容 | 效果 |
 |---|---|---|
@@ -71,17 +71,31 @@
 | 项 | 现状 | 缓解方式 |
 |---|---|---|
 | 长链路 | **≈线性**：默认每步一次 journal fsync（1600 步约 5s）；`fsync=False` 约 0.3s | 换 Linux SSD 一般更快；要极致用快速档（接受掉电丢尾部） |
-| 每步 payload | 步骤函数仍拿到**前面所有结果**的 `prior`（引用，不深拷贝）；若步骤自己把 prior 全序列化，仍是 O(N²) | 下一步可给 `Step(needs=[...])` 按需取前置结果 |
+| 每步 payload | 默认仍拿**前面所有结果**的 `prior`（引用，不深拷贝）；`Step(needs=[...])` 可只取指定前序结果（needs=[] 不取），payload 与 key 都只依赖声明的依赖 | 对大 prior 的步骤显式写 `needs=[...]`；注意 context 变化仍会重跑所有步骤 |
 | 大结果 | 数据仍在 journal 内联；50MB 单结果/幂等复跑约 0.42~0.44s/0.29~0.31s（JSON 主导），内存峰值约 2.5×；DONE 无重复行跳过 compact 重写 | 约定大产物只存路径/URL，不把二进制/大 JSON 放 `StepResult.data` |
-| 并发写同一 workdir | **不支持**：两个 Runner 都报 done，但 journal 会互相穿插/覆盖 | 单写者；不要多进程/多线程共用目录；要并发换存储/调度 |
+| 并发写同一 workdir | **已强制单写者**：Runner.run() 持 OS 文件锁；默认第二个立即 `RuntimeError`，`lock_timeout>0` 可等（跨进程实测 A 被拒、B 正常完成 20 步、无丢行）；完成/WAITING/失败/崩溃自动释放；不排队 | 要并发拆 workdir 或换存储/调度；可用 `lock_timeout` 容忍短暂占用 |
 | 崩溃语义 | at-least-once：正在执行的一步可能重跑一次；`fsync=False` 掉电可能丢尾部（重跑补齐，不写坏） | 步骤副作用做幂等；要掉电零重复用 `fsync=True`（默认） |
 | events.jsonl | 每条事件写入后 flush（无 fsync）；句柄复用后写入很快；50k 条前测读 0.13s | 长期高频重跑可定期归档 events |
 | 内存峰值 | `load()/events()/Cache._load()/compact()` 已流式逐行；内存上限 = 全部步骤结果之和（`prior` 引用全部前序数据）+ 当前步数据；50MB 单结果约 2.5× | 大产物存路径；超大任务拆多个 Runner/子任务 |
 | 溢出风险 | 计数用 Python 整数（无上限）；data_fp 为 80-bit 截断哈希；超深嵌套 JSON 的 `RecursionError` 已捕获 → 步骤 failed / context 初始化 ValueError | 不需要额外防溢出；注意 Python 默认递归深度与内存上限 |
 | events/cache 增长 | 只追加不淘汰（steps.jsonl 已由 DONE compact 压住）；单步结果无大小上限 | 长期高频重跑归档 events；大结果不要放 data；需要时可加轮转/上限 |
-| 缓存 | 仅 `Step(cache=True)` + `cache_dir`；按键命中不含代码版本；fallback/manual 不缓存 | 改步骤实现时清缓存/换 cache_dir |
+| 缓存 | 仅 `Step(cache=True)` + `cache_dir`；按键命中不含代码版本；fallback/manual 不缓存；`cache_max_entries=N` 启用 FIFO 淘汰（墓碑 + 自动/手动 compact），默认无上限 | 改步骤实现时清缓存/换 cache_dir；长期运行设上限 |
 | 旧任务（scheme=1） | 仍用旧格式（O(N²) 慢），兼容优先 | 如需变快可新建任务目录重跑，或后续写离线迁移脚本 |
 | journal 重复行 | DONE 自动 compact；运行中途手动 `RunStore.compact()`；events.jsonl 仍随每次运行追加（很小） | 长期高频重跑可定期归档 events |
+
+## 五·五、分支 feat/needs-and-lock 极限测试（v0.3.1）
+
+| 场景 | 结果 |
+|---|---|
+| 1600 步链，每步 `needs=[上一步]` | 默认档 4.504s / 快速档 0.095s；最后一步 `payload["prior"]` 只有 `['s1598']`（不再是全部 1599 个前序） |
+| 5000 步 `needs=[]`（无 prior） | 快速档 0.217s；5000 步全部 `prior` 为空；索引查找 O(len(needs)) |
+| `Cache(max_entries=1000)` 写入 20000 条（每条 200B+载荷） | put 0.46s，淘汰 19000 条，活跃 1000 条；文件自动 compact 到 2964 行 / 0.6MB；重载 0.01s；最旧 key 未复活、最新 key 可读 |
+| 30000 条 events → `trim_events(1000)` | 写入 0.26s（句柄复用）；裁剪 0.02s；2.51MB → 0.08MB；保留最后 1000 条（末条 `s29999`） |
+| 3 个进程抢同一 workdir（`lock_timeout=10`，各 10 步 × 0.02s） | 3 个进程全部 rc=0；只有第一个执行 10 步（日志 tag 只有 a，共 10 行）；其余拿到锁后重读 state=done 幂等跳过；总耗时 0.44s；最终 state done/10 步 |
+| 崩溃 + 锁（默认 / 快速档各两次 kill） | 恢复后 30/30 步齐全，仅被杀时在途步骤重跑一次；OS 自动释放被 kill 进程的锁，`.lock` 文件残留不影响恢复 |
+| 全局回归 | 44 条测试全过；demo 通过；1600 步常规基准无回退 |
+
+> 这轮极限测试中修掉一个真问题：`lock_timeout>0` 的等待者原来在 `__init__` 就读了旧 state，等锁成功后会用旧状态重跑已完成步骤；现在 `Runner.run()` 拿到锁后重新 `load()`，等待者直接按 done/幂等跳过（3 进程实测只执行一遍）。
 
 ## 六、复现
 
