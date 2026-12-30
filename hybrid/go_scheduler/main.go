@@ -1,30 +1,33 @@
-// taskflow 混血执行池：Python 编排 → Go 并发 worker → C++ CPU worker / Go 原生计算。
+// taskflow Go 并发执行池：Python 编排 → Go worker 池 → 固定内置计算（primes / hash / sleep）。
+//
+// 不做插件/外部 worker：所有 CPU 计算都在 Go 内实现，没有 C++ 子进程、没有 exec、没有 cpp_bin。
 //
 // 协议：JSON Lines（一行一条）。stdin 收请求，stdout 只写协议结果，日志只写 stderr。
 //
 //	Python → Go:
 //	  {"op":"ping"}
-//	  {"op":"submit","id":"<step>","kind":"cpp|go|sleep","spec":{...}}
+//	  {"op":"submit","id":"<step>","kind":"primes|hash|sleep","spec":{...}}
 //	  {"op":"shutdown"}
 //	Go → Python:
 //	  {"op":"pong","workers":N}
-//	  {"op":"result","id":"...","ok":true,"kind":"cpp","output":"...","error":"","exit_code":0,"elapsed_ms":12}
+//	  {"op":"result","id":"...","ok":true,"kind":"primes","output":"{\"mode\":\"primes\",...}","error":"","exit_code":0,"elapsed_ms":12}
 //
-// 安全：cpp 作业只接受绝对路径的可执行文件，直接 exec 不经过 shell；参数由 Python
-// 从白名单字段（模式 + 整数）构造，Go 侧不做字符串拼接。
+// 固定内置操作：
+//
+//	primes: {"n": N, "timeout_ms": ms}                 埃氏筛（奇数位图），N ≤ 200,000,000
+//	hash:   {"size": S, "rounds": R, "timeout_ms": ms}  FNV-1a 64，S ≤ 50,000,000，R ≤ 100,000
+//	sleep:  {"ms": M, "timeout_ms": ms}                 M ≤ 3,600,000
 package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -55,20 +58,10 @@ type result struct {
 	ElapsedMs int64  `json:"elapsed_ms"`
 }
 
-type cppSpec struct {
-	Bin       string   `json:"bin"`
-	Args      []string `json:"args"`
-	TimeoutMs int64    `json:"timeout_ms"`
-}
-
-type goSpec struct {
-	Op        string `json:"op"`
-	Size      int64  `json:"size"`
-	Rounds    int64  `json:"rounds"`
-	TimeoutMs int64  `json:"timeout_ms"`
-}
-
-type sleepSpec struct {
+type jobSpec struct {
+	N         int64 `json:"n"`
+	Size      int64 `json:"size"`
+	Rounds    int64 `json:"rounds"`
 	Ms        int64 `json:"ms"`
 	TimeoutMs int64 `json:"timeout_ms"`
 }
@@ -81,38 +74,14 @@ func timeoutMillis(ms int64) int64 {
 	return ms
 }
 
-// C++ worker 的 stdout/stderr 上限：防止异常/恶意 worker 用大量输出耗尽内存
-// （Go 会把输出整段收进内存，再作为 result JSON 发给 Python）。
-const (
-	maxCppStdout = 1 << 20  // 1 MiB
-	maxCppStderr = 64 << 10 // 64 KiB
-)
-
-type limitedBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
+func ctxErr(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+		return nil
 	}
-	if b.buf.Len() < b.limit {
-		remain := b.limit - b.buf.Len()
-		if len(p) > remain {
-			b.buf.Write(p[:remain])
-			b.truncated = true
-		} else {
-			b.buf.Write(p)
-		}
-	} else {
-		b.truncated = true
-	}
-	return len(p), nil // 继续读走剩余输出，避免子进程因管道写满而阻塞
 }
-
-func (b *limitedBuffer) String() string { return b.buf.String() }
 
 func main() {
 	workers := flag.Int("workers", runtime.NumCPU(), "并发 worker 数量")
@@ -190,63 +159,64 @@ func runJob(j job) result {
 	res := result{Op: "result", ID: j.ID, Kind: j.Kind, ExitCode: 0}
 	var output string
 	var err error
-	switch j.Kind {
-	case "cpp":
-		var spec cppSpec
-		if e := json.Unmarshal(j.Spec, &spec); e != nil {
-			err = fmt.Errorf("cpp spec 非法: %v", e)
-			break
-		}
-		output, res.ExitCode, err = runCpp(spec)
-	case "go":
-		var spec goSpec
-		if e := json.Unmarshal(j.Spec, &spec); e != nil {
-			err = fmt.Errorf("go spec 非法: %v", e)
-			break
-		}
-		if spec.Op != "hash" {
-			err = fmt.Errorf("不支持的 go 计算: %q", spec.Op)
-			break
-		}
-		if spec.Size < 1 || spec.Size > 50000000 || spec.Rounds < 1 || spec.Rounds > 100000 {
-			err = fmt.Errorf("go hash 参数越界: size=%d rounds=%d", spec.Size, spec.Rounds)
-			break
-		}
+	var spec jobSpec
+	if e := json.Unmarshal(j.Spec, &spec); e != nil {
+		err = fmt.Errorf("%s spec 非法: %v", j.Kind, e)
+	}
+	if err == nil {
 		tms := timeoutMillis(spec.TimeoutMs)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tms)*time.Millisecond)
-		out, herr := goHashCtx(ctx, spec.Size, spec.Rounds)
-		cancel()
-		if herr != nil {
-			if errors.Is(herr, context.DeadlineExceeded) {
-				err = fmt.Errorf("go 计算超时（%dms）", tms)
-			} else {
-				err = herr
+		switch j.Kind {
+		case "primes":
+			if spec.N < 2 || spec.N > 200000000 {
+				err = fmt.Errorf("primes 参数越界: n=%d（要求 2 ≤ n ≤ 200000000）", spec.N)
+				break
 			}
-			break
+			var count int64
+			var sum uint64
+			count, sum, err = primesCtx(ctx, spec.N)
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					err = fmt.Errorf("primes 超时（%dms）", tms)
+				}
+			} else {
+				output = fmt.Sprintf(`{"mode":"primes","n":%d,"count":%d,"sum":%d}`, spec.N, count, sum)
+			}
+		case "hash":
+			if spec.Size < 1 || spec.Size > 50000000 || spec.Rounds < 1 || spec.Rounds > 100000 {
+				err = fmt.Errorf("hash 参数越界: size=%d rounds=%d", spec.Size, spec.Rounds)
+				break
+			}
+			output, err = hashCtx(ctx, spec.Size, spec.Rounds)
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					err = fmt.Errorf("hash 超时（%dms）", tms)
+				}
+			}
+		case "sleep":
+			if spec.Ms < 0 || spec.Ms > 3600000 {
+				err = fmt.Errorf("sleep 参数越界: ms=%d", spec.Ms)
+				break
+			}
+			wait := time.Duration(spec.Ms) * time.Millisecond
+			timeout := time.Duration(tms) * time.Millisecond
+			if wait > timeout {
+				time.Sleep(timeout)
+				err = fmt.Errorf("sleep 超时（%dms）", tms)
+				break
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+				output = fmt.Sprintf(`{"mode":"sleep","ms":%d}`, spec.Ms)
+			case <-ctx.Done():
+				timer.Stop()
+				err = fmt.Errorf("sleep 超时（%dms）", tms)
+			}
+		default:
+			err = fmt.Errorf("不支持的 job kind: %q（固定内置：primes / hash / sleep）", j.Kind)
 		}
-		output = out
-	case "sleep":
-		var spec sleepSpec
-		if e := json.Unmarshal(j.Spec, &spec); e != nil {
-			err = fmt.Errorf("sleep spec 非法: %v", e)
-			break
-		}
-		if spec.Ms < 0 || spec.Ms > 3600000 {
-			err = fmt.Errorf("sleep ms 越界: %d", spec.Ms)
-			break
-		}
-		tms := timeoutMillis(spec.TimeoutMs)
-		wait := time.Duration(spec.Ms) * time.Millisecond
-		timeout := time.Duration(tms) * time.Millisecond
-		if wait > timeout {
-			time.Sleep(timeout)
-			err = fmt.Errorf("sleep 超时（%dms）", tms)
-			break
-		}
-		time.Sleep(wait)
-		output = fmt.Sprintf(`{"op":"sleep","ms":%d}`, spec.Ms)
-	default:
-		err = fmt.Errorf("不支持的 job kind: %q", j.Kind)
+		cancel()
 	}
 	if err != nil {
 		res.OK = false
@@ -259,84 +229,67 @@ func runJob(j job) result {
 	return res
 }
 
-func runCpp(spec cppSpec) (string, int, error) {
-	if spec.Bin == "" || !filepath.IsAbs(spec.Bin) {
-		return "", -1, errors.New("cpp bin 必须是绝对路径")
+// primesCtx：埃氏筛（只存奇数，位图；2 单独计数），可被 context 取消。
+func primesCtx(ctx context.Context, n int64) (int64, uint64, error) {
+	if n < 2 {
+		return 0, 0, nil
 	}
-	st, err := os.Stat(spec.Bin)
-	if err != nil || st.IsDir() {
-		return "", -1, fmt.Errorf("cpp bin 不存在或不是文件: %s", spec.Bin)
-	}
-	timeout := time.Duration(spec.TimeoutMs) * time.Millisecond
-	if timeout <= 0 {
-		timeout = 10 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	// 直接 exec，不经过 shell：避免命令注入。
-	cmd := exec.CommandContext(ctx, spec.Bin, spec.Args...)
-	stdout := &limitedBuffer{limit: maxCppStdout}
-	stderr := &limitedBuffer{limit: maxCppStderr}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	runErr := cmd.Run()
-	if runErr != nil {
-		code := -1
-		var ee *exec.ExitError
-		if errors.As(runErr, &ee) {
-			code = ee.ExitCode()
+	// 位 i 表示奇数 2*i+1
+	bits := n/2 + 1
+	comp := make([]uint64, (bits+63)/64)
+	root := int64(math.Sqrt(float64(n)))
+	for i := int64(3); i <= root; i += 2 {
+		if e := ctxErr(ctx); e != nil {
+			return 0, 0, e
 		}
-		if ctx.Err() == context.DeadlineExceeded {
-			return "", code, fmt.Errorf("cpp 超时（%dms）", spec.TimeoutMs)
+		idx := i >> 1
+		if comp[idx>>6]&(uint64(1)<<(uint(idx)&63)) != 0 {
+			continue
 		}
-		if stdout.truncated || stderr.truncated {
-			reason := "cpp 输出超过限制"
-			if stdout.truncated {
-				reason += "（stdout 1MiB）"
+		for j := i * i; j <= n; j += 2 * i {
+			k := j >> 1
+			comp[k>>6] |= uint64(1) << (uint(k) & 63)
+		}
+	}
+	count := int64(1) // 2
+	var sum uint64 = 2
+	for i := int64(3); i <= n; i += 2 {
+		if i&0xFFFFF == 1 {
+			if e := ctxErr(ctx); e != nil {
+				return 0, 0, e
 			}
-			if stderr.truncated {
-				reason += "（stderr 64KiB）"
-			}
-			return "", code, fmt.Errorf("%s", reason)
 		}
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return "", code, fmt.Errorf("exit code %d: %s", code, msg)
+		idx := i >> 1
+		if comp[idx>>6]&(uint64(1)<<(uint(idx)&63)) == 0 {
+			count++
+			sum += uint64(i)
 		}
-		return "", code, fmt.Errorf("cpp 执行失败: %v", runErr)
 	}
-	if stdout.truncated {
-		return "", 0, errors.New("cpp stdout 输出超过限制（1MiB）")
-	}
-	if stderr.truncated {
-		return "", 0, errors.New("cpp stderr 输出超过限制（64KiB）")
-	}
-	return strings.TrimSpace(stdout.String()), 0, nil
+	return count, sum, nil
 }
 
-// goHash：与 cpu_worker hash 完全相同的确定性 FNV-1a 64 计算（字节模式 (i*31+7)&0xff）。
-func goHash(size, rounds int64) string {
-	out, _ := goHashCtx(context.Background(), size, rounds)
-	return out
-}
-
-func goHashCtx(ctx context.Context, size, rounds int64) (string, error) {
+// hashCtx：确定性 FNV-1a 64（字节模式 (i*31+7)&0xff），每 65536 次迭代检查取消。
+func hashCtx(ctx context.Context, size, rounds int64) (string, error) {
 	const offset uint64 = 14695981039346656037
 	const prime uint64 = 1099511628211
 	h := offset
 	for r := int64(0); r < rounds; r++ {
 		for i := int64(0); i < size; i++ {
 			if i&0xFFFF == 0 {
-				select {
-				case <-ctx.Done():
-					return "", ctx.Err()
-				default:
+				if e := ctxErr(ctx); e != nil {
+					return "", e
 				}
 			}
 			h ^= uint64((i*31 + 7) & 0xff)
 			h *= prime
 		}
 	}
-	return fmt.Sprintf(`{"op":"hash","size":%d,"rounds":%d,"hash":"%016x","bytes":%d}`,
+	return fmt.Sprintf(`{"mode":"hash","size":%d,"rounds":%d,"hash":"%016x","bytes":%d}`,
 		size, rounds, h, size*rounds), nil
+}
+
+// goHash：无取消的便捷包装（单测/模糊测试用）。
+func goHash(size, rounds int64) string {
+	out, _ := hashCtx(context.Background(), size, rounds)
+	return out
 }

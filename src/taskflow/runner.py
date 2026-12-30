@@ -20,7 +20,6 @@ import random
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from pathlib import Path
 
 from .cache import Cache, chain_fingerprint, fingerprint
 from .hybrid import normalize_job
@@ -68,7 +67,7 @@ def _call_with_timeout(fn, payload, timeout):
     """执行 fn(payload)；timeout（秒）为 None 时直接调用。
 
     Python 无法强杀线程：超时后抛 TimeoutError，但工作线程（daemon）可能继续跑到自然结束，
-    所以这是“软超时”；需要硬超时的重活请用 Go/C++ job 步骤（由 Go 端超时并完成收尾）。
+    所以这是“软超时”；需要硬超时的重活请用 Go job 步骤（由 Go 原生计算并在到点时中断）。
     """
     if timeout is None:
         return fn(payload)
@@ -143,10 +142,10 @@ class Step:
         if job is not None:
             job = normalize_job(job)
             if fn is not None:
-                raise ValueError("Step 不能同时提供 fn 和 job（job 步骤由 Go/C++ 执行）")
+                raise ValueError("Step 不能同时提供 fn 和 job（job 步骤由 Go 原生计算执行）")
             self.fn = None
         elif not callable(fn):
-            raise ValueError("Step 需要可调用的 fn，或提供 job（Go/C++ 混血步骤）")
+            raise ValueError("Step 需要可调用的 fn，或提供 job（Go 原生并发步骤）")
         self.job = job
         self.retries = max(0, int(retries))
         self.fallback = fallback
@@ -188,7 +187,7 @@ class Step:
 
 
 class Runner:
-    """执行一组 Step，负责持久化、容错与调度（顺序 / 单机并行 / 混血 Go+C++）。"""
+    """执行一组 Step，负责持久化、容错与调度（顺序 / 单机并行 / Go 原生并发）。"""
 
     def __init__(self, steps, workdir, task_id="task", cache_dir=None, trace_path=None,
                  context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0,
@@ -229,13 +228,6 @@ class Runner:
         if self._has_jobs:
             if scheduler is None:
                 raise ValueError("存在 job 步骤时必须传入 Runner(..., scheduler=GoScheduler(...))")
-            for s in self.steps:
-                if s.job is not None and s.job["kind"] == "cpp":
-                    cpp_bin = getattr(scheduler, "cpp_bin", None)
-                    if not cpp_bin:
-                        raise ValueError("cpp 步骤需要 GoScheduler(cpp_bin=...)")
-                    if not Path(str(cpp_bin)).is_file():
-                        raise ValueError("cpp_bin 不存在：%s" % cpp_bin)
         if max_workers is None:
             # 混血任务默认用 Go 池大小作为并发上限；其它模式保持默认 1（顺序）
             self.max_workers = (max(1, int(getattr(scheduler, "workers", 1) or 1))
@@ -499,9 +491,9 @@ class Runner:
         self.trace.log("done", tokens=st.total_tokens(), cost_si=st.total_cost_si())
         return st
 
-    # ---------------- 混血调度（Python 编排 + Go 并发池 + C++ CPU） ----------------
+    # ---------------- Go 原生并发调度（Python 编排 + Go 并发池 + 固定内置计算） ----------------
     def _run_hybrid_locked(self):
-        """Python 负责 DAG/key/journal/cache/审批；job 步骤提交给 Go 并发池，由 Go 拉起 C++/原生计算。
+        """Python 负责 DAG/key/journal/cache/审批；job 步骤提交给 Go 并发池，由 Go 做固定内置计算（primes/hash/sleep）。
 
         与并行模式同一套语义：有界在途（Python 步骤 + Go 作业合计 ≤ max_workers）、
         依赖计数就绪队列 O(N+E)、needs=None 仍依赖全部前序、失败/WAITING 后停止提交并等在跑任务收尾。

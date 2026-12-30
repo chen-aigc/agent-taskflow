@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""混血架构测试：Python 编排 + Go 并发执行池 + C++ CPU worker。
+"""Go 原生并发测试：Python 编排 + Go 并发执行池（固定内置 primes/hash/sleep）。
 
-需要本机有 g++ 与 go 才能构建混血组件；缺失时整组 skip（taskflow 其余测试仍可跑）。
+需要本机有 go 才能构建 Go 调度器；缺失时整组 skip（taskflow 其余测试仍可跑）。
 """
 import json
 import queue
@@ -27,10 +27,9 @@ def _fnv1a64(size, rounds):
 class FakeScheduler:
     """可控的假 Go 调度器：按脚本返回结果（立即完成），用于测重试/降级/有界失败。"""
 
-    def __init__(self, outcomes=None, workers=4, cpp_bin=None):
+    def __init__(self, outcomes=None, workers=4):
         self.outcomes = {k: list(v) for k, v in (outcomes or {}).items()}
         self.workers = workers
-        self.cpp_bin = cpp_bin
         self.calls = []
         self._q = queue.Queue()
 
@@ -59,9 +58,9 @@ def _sleep_steps(n, ms=100):
 
 
 # --------------------------------------------------------------------------
-# 端到端：Python plan → Go 并发池 → C++/Go 计算 → Python join → journal
+# 端到端：Python plan → Go 并发池 → Go 原生计算 → Python join → journal
 # --------------------------------------------------------------------------
-def test_hybrid_python_go_cpp_dag_and_idempotent(tmp_path, built):
+def test_hybrid_python_go_dag_and_idempotent(tmp_path, built):
     calls = []
 
     def plan(payload):
@@ -76,23 +75,23 @@ def test_hybrid_python_go_cpp_dag_and_idempotent(tmp_path, built):
 
     steps = [
         Step("plan", plan, needs=[]),
-        Step("p1", None, needs=["plan"], job={"kind": "cpp", "mode": "primes", "n": 1000}),
-        Step("p2", None, needs=["plan"], job={"kind": "cpp", "mode": "primes", "n": 10000}),
-        Step("h1", None, needs=["plan"], job={"kind": "go", "op": "hash", "size": 1000, "rounds": 3}),
+        Step("p1", None, needs=["plan"], job={"kind": "primes", "n": 1000}),
+        Step("p2", None, needs=["plan"], job={"kind": "primes", "n": 10000}),
+        Step("h1", None, needs=["plan"], job={"kind": "hash", "size": 1000, "rounds": 3}),
         Step("join", join, needs=["p1", "p2", "h1"]),
     ]
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=4) as sched:
+    with GoScheduler(built["go"], workers=4) as sched:
         r = Runner(steps, tmp_path / "w", scheduler=sched, max_workers=4, fsync=False)
         st = r.run()
         assert st.status == STATUS_DONE
         assert sched.submitted == 3
         assert r.result_of("p1") == {"mode": "primes", "n": 1000, "count": 168, "sum": 76127}
         assert r.result_of("p2")["count"] == 1229
-        assert r.result_of("h1") == {"op": "hash", "size": 1000, "rounds": 3,
+        assert r.result_of("h1") == {"mode": "hash", "size": 1000, "rounds": 3,
                                      "hash": _fnv1a64(1000, 3), "bytes": 3000}
         assert r.result_of("join") == {"total": 168 + 1229, "jobs": ["h1", "p1", "p2"]}
-        assert st.steps["p1"]["source"] == "hybrid:cpp"
-        assert st.steps["h1"]["source"] == "hybrid:go"
+        assert st.steps["p1"]["source"] == "hybrid:primes"
+        assert st.steps["h1"]["source"] == "hybrid:hash"
         assert sorted(calls) == ["join", "plan"]
         assert len(st.steps) == 5
 
@@ -105,9 +104,9 @@ def test_hybrid_python_go_cpp_dag_and_idempotent(tmp_path, built):
     assert loaded.status == STATUS_DONE and len(loaded.steps) == 5
     assert len([ln for ln in lines if ln.strip()]) == 5, "DONE 后 journal 应 compact 为每步一行"
 
-    # 幂等复跑：Python 步骤跳过、Go/C++ 一次都不再调用
+    # 幂等复跑：Python 步骤跳过、Go 一次都不再调用
     calls.clear()
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=4) as sched2:
+    with GoScheduler(built["go"], workers=4) as sched2:
         r2 = Runner(steps, tmp_path / "w", scheduler=sched2, max_workers=4, fsync=False)
         st2 = r2.run()
         assert st2.status == STATUS_DONE and sched2.submitted == 0 and calls == []
@@ -117,26 +116,26 @@ def test_hybrid_python_go_cpp_dag_and_idempotent(tmp_path, built):
 def test_hybrid_hash_matches_python_reference(tmp_path, built):
     expected = _fnv1a64(4096, 3)
     steps = [
-        Step("cpp_hash", None, needs=[], job={"kind": "cpp", "mode": "hash", "size": 4096, "rounds": 3}),
-        Step("go_hash", None, needs=[], job={"kind": "go", "op": "hash", "size": 4096, "rounds": 3}),
+        Step("hash_a", None, needs=[], job={"kind": "hash", "size": 4096, "rounds": 3}),
+        Step("hash_b", None, needs=[], job={"kind": "hash", "size": 4096, "rounds": 3}),
     ]
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=2) as sched:
+    with GoScheduler(built["go"], workers=2) as sched:
         r = Runner(steps, tmp_path, scheduler=sched, max_workers=2, fsync=False)
         st = r.run()
     assert st.status == STATUS_DONE
-    assert r.result_of("cpp_hash") == {"mode": "hash", "size": 4096, "rounds": 3,
+    assert r.result_of("hash_a") == {"mode": "hash", "size": 4096, "rounds": 3,
                                        "hash": expected, "bytes": 12288}
-    assert r.result_of("go_hash") == {"op": "hash", "size": 4096, "rounds": 3,
+    assert r.result_of("hash_b") == {"mode": "hash", "size": 4096, "rounds": 3,
                                       "hash": expected, "bytes": 12288}
 
 
 # --------------------------------------------------------------------------
-# 并发：Go 池 sleep 控制变量测试 + C++ 真实 CPU 重活
+# 并发：Go 池 sleep 控制变量测试 + Go 原生 CPU 重活
 # --------------------------------------------------------------------------
 def test_hybrid_go_pool_concurrency_sleep(tmp_path, built):
     def run(workers, d):
         steps = _sleep_steps(8, 120)
-        with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=workers) as sched:
+        with GoScheduler(built["go"], workers=workers) as sched:
             t0 = time.perf_counter()
             st = Runner(steps, d, scheduler=sched, max_workers=workers, fsync=False).run()
             dt = time.perf_counter() - t0
@@ -151,12 +150,12 @@ def test_hybrid_go_pool_concurrency_sleep(tmp_path, built):
     assert t4 < t1 * 0.6
 
 
-def test_hybrid_cpp_cpu_concurrency(tmp_path, built):
+def test_hybrid_go_cpu_concurrency(tmp_path, built):
     def run(workers, d):
         steps = [Step("p%d" % i, None, needs=[],
-                      job={"kind": "cpp", "mode": "hash", "size": 10000000, "rounds": 10})
+                      job={"kind": "hash", "size": 10000000, "rounds": 10})
                  for i in range(8)]
-        with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=workers) as sched:
+        with GoScheduler(built["go"], workers=workers) as sched:
             t0 = time.perf_counter()
             r = Runner(steps, d, scheduler=sched, max_workers=workers, fsync=False)
             st = r.run()
@@ -217,12 +216,12 @@ def test_hybrid_failure_stops_queued_jobs_and_recovers_fake(tmp_path):
 
 
 def test_hybrid_job_spec_changes_invalidate_key(tmp_path, built):
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=2) as sched:
-        r1 = Runner([Step("p", None, needs=[], job={"kind": "cpp", "mode": "primes", "n": 1000})],
+    with GoScheduler(built["go"], workers=2) as sched:
+        r1 = Runner([Step("p", None, needs=[], job={"kind": "primes", "n": 1000})],
                     tmp_path / "w", scheduler=sched, max_workers=1, fsync=False)
         st1 = r1.run()
         assert st1.status == STATUS_DONE and r1.result_of("p")["count"] == 168
-        r2 = Runner([Step("p", None, needs=[], job={"kind": "cpp", "mode": "primes", "n": 10000})],
+        r2 = Runner([Step("p", None, needs=[], job={"kind": "primes", "n": 10000})],
                     tmp_path / "w", scheduler=sched, max_workers=1, fsync=False)
         st2 = r2.run()
         assert st2.status == STATUS_DONE and r2.result_of("p")["count"] == 1229
@@ -245,7 +244,7 @@ def test_hybrid_waiting_then_approve(tmp_path, built):
     steps += [Step("j%d" % i, None, needs=["gate"], job={"kind": "sleep", "ms": 20}) for i in range(4)]
     steps.append(Step("join", lambda p: StepResult(data={"n": len(p["prior"])}),
                       needs=["j0", "j1", "j2", "j3"]))
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=4) as sched:
+    with GoScheduler(built["go"], workers=4) as sched:
         r = Runner(steps, tmp_path / "w", scheduler=sched, max_workers=4, fsync=False)
         st = r.run()
         assert st.status == STATUS_WAITING and st.waiting_step == "gate"
@@ -263,16 +262,16 @@ def test_hybrid_waiting_then_approve(tmp_path, built):
 def test_hybrid_sequential_and_parallel_keys_match(tmp_path, built):
     steps = [
         Step("plan", lambda p: StepResult(data=1), needs=[]),
-        Step("p1", None, needs=["plan"], job={"kind": "cpp", "mode": "primes", "n": 1000}),
+        Step("p1", None, needs=["plan"], job={"kind": "primes", "n": 1000}),
         Step("p2", None, needs=["plan"], job={"kind": "sleep", "ms": 5}),
         Step("join", lambda p: StepResult(data={"sum": p["prior"]["p1"]["count"] + p["prior"]["p2"]["ms"]}),
              needs=["p1", "p2"]),
     ]
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=4) as s1:
+    with GoScheduler(built["go"], workers=4) as s1:
         st1 = Runner(steps, tmp_path / "w", scheduler=s1, max_workers=1, fsync=False).run()
         assert st1.status == STATUS_DONE and s1.submitted == 2
         assert st1.steps["join"]["data"] == {"sum": 173}
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=4) as s2:
+    with GoScheduler(built["go"], workers=4) as s2:
         st2 = Runner(steps, tmp_path / "w", scheduler=s2, max_workers=4, fsync=False).run()
         assert st2.status == STATUS_DONE and s2.submitted == 0
         assert st2.steps["join"]["key"] == st1.steps["join"]["key"]
@@ -280,16 +279,16 @@ def test_hybrid_sequential_and_parallel_keys_match(tmp_path, built):
 
 def test_hybrid_cache_cross_workdir(tmp_path, built):
     steps = [
-        Step("p1", None, needs=[], job={"kind": "cpp", "mode": "primes", "n": 1000}, cache=True),
-        Step("h1", None, needs=[], job={"kind": "go", "op": "hash", "size": 100, "rounds": 2}, cache=True),
+        Step("p1", None, needs=[], job={"kind": "primes", "n": 1000}, cache=True),
+        Step("h1", None, needs=[], job={"kind": "hash", "size": 100, "rounds": 2}, cache=True),
     ]
     cache_dir = str(tmp_path / "cache.jsonl")
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=2) as s1:
+    with GoScheduler(built["go"], workers=2) as s1:
         st1 = Runner(steps, tmp_path / "w1", cache_dir=cache_dir, scheduler=s1,
                      max_workers=2, fsync=False).run()
         assert st1.status == STATUS_DONE and s1.submitted == 2
-        assert st1.steps["p1"]["source"] == "hybrid:cpp"
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=2) as s2:
+        assert st1.steps["p1"]["source"] == "hybrid:primes"
+    with GoScheduler(built["go"], workers=2) as s2:
         st2 = Runner(steps, tmp_path / "w2", cache_dir=cache_dir, scheduler=s2,
                      max_workers=2, fsync=False).run()
         assert st2.status == STATUS_DONE and s2.submitted == 0
@@ -305,12 +304,12 @@ def test_hybrid_backpressure_when_max_workers_exceeds_pool(tmp_path, built):
     """
     steps = [Step("b%04d" % i, None, needs=[], job={"kind": "sleep", "ms": 1})
              for i in range(1200)]
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=1) as sched:
+    with GoScheduler(built["go"], workers=1) as sched:
         r = Runner(steps, tmp_path / "bp", scheduler=sched, max_workers=1500, fsync=False)
         st = r.run()
         assert st.status == STATUS_DONE and len(st.steps) == 1200
         assert sched.submitted == 1200
-        assert all(entry["data"] == {"op": "sleep", "ms": 1} for entry in st.steps.values())
+        assert all(entry["data"] == {"mode": "sleep", "ms": 1} for entry in st.steps.values())
 
 
 # --------------------------------------------------------------------------
@@ -322,11 +321,12 @@ def test_hybrid_job_validation(tmp_path):
     with pytest.raises(ValueError):
         Step("x", lambda p: 1, job={"kind": "sleep", "ms": 1})
     for bad in [
-        {"kind": "cpp", "mode": "primes", "n": True},
-        {"kind": "cpp", "mode": "primes", "n": 1},
-        {"kind": "cpp", "mode": "primes", "n": 200000001},
-        {"kind": "cpp", "mode": "nope"},
-        {"kind": "go", "op": "hash", "size": "10", "rounds": 1},
+        {"kind": "primes", "n": True},
+        {"kind": "primes", "n": 1},
+        {"kind": "primes", "n": 200000001},
+        {"kind": "primes", "n": "1000"},
+        {"kind": "hash", "size": 1, "rounds": 0},
+        {"kind": "hash", "size": "10", "rounds": 1},
         {"kind": "sleep", "ms": -1},
         {"kind": "sleep"},
         {"kind": "shell", "cmd": "whoami"},
@@ -339,16 +339,16 @@ def test_hybrid_job_validation(tmp_path):
 
     with pytest.raises(ValueError):
         Runner([Step("x", None, job={"kind": "sleep", "ms": 1})], tmp_path / "w0")
-    with pytest.raises(ValueError):
-        Runner([Step("x", None, job={"kind": "cpp", "mode": "primes", "n": 100})],
+    # 固定内置操作只需要 scheduler（不再有 cpp_bin/外部 worker 配置）
+    r = Runner([Step("x", None, job={"kind": "primes", "n": 100})],
                tmp_path / "w1", scheduler=FakeScheduler(workers=1))
+    assert r._has_jobs
 
 
 def test_go_scheduler_low_level_failure_and_ping(built):
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=2) as sched:
+    with GoScheduler(built["go"], workers=2) as sched:
         assert sched.ping()["workers"] == 2
-        sched.submit("bad", "cpp", {"bin": built["cpp"], "args": ["primes", "not-a-number"],
-                                    "timeout_ms": 5000})
+        sched.submit("bad", "primes", {"n": -5, "timeout_ms": 5000})
         msg = None
         deadline = time.time() + 10
         while time.time() < deadline:
@@ -357,6 +357,6 @@ def test_go_scheduler_low_level_failure_and_ping(built):
                 msg = ev
                 break
         assert msg is not None and msg["ok"] is False
-        assert msg["exit_code"] == 2 and "不是整数" in msg["error"]
+        assert "primes 参数越界" in msg["error"]
         assert sched.alive
         assert "go_scheduler" in sched.stderr_tail()

@@ -24,7 +24,7 @@ jobs:
           cache: false
       - name: Install
         run: python -m pip install -e .[dev]
-      - name: Build hybrid components
+      - name: Build Go scheduler
         run: sh hybrid/build.sh
       - name: Go vet
         run: go vet -C hybrid/go_scheduler ./...
@@ -32,29 +32,13 @@ jobs:
         run: (cd hybrid/go_scheduler && go test -race -count=1 ./...)
       - name: Go fuzz (10s)
         run: |
-          (cd hybrid/go_scheduler && go test -run '^$' -fuzz=FuzzLimitedBuffer -fuzztime=5s)
-          (cd hybrid/go_scheduler && go test -run '^$' -fuzz=FuzzGoHash -fuzztime=5s)
+          (cd hybrid/go_scheduler && go test -run '^$' -fuzz=FuzzHash -fuzztime=5s)
+          (cd hybrid/go_scheduler && go test -run '^$' -fuzz=FuzzPrimes -fuzztime=5s)
       - name: Go race soak (randomized)
         run: |
           go build -C hybrid/go_scheduler -race -o /tmp/go_scheduler_race .
-          python benchmarks/hybrid_race_check.py --go-bin /tmp/go_scheduler_race --cpp-bin hybrid/bin/cpu_worker \
+          python benchmarks/hybrid_race_check.py --go-bin /tmp/go_scheduler_race \
             --rounds 3 --jobs-per-round 160 --seed 20261231
-      - name: C++ sanitizers (ASan/UBSan) + arg fuzz
-        run: |
-          set +e
-          {
-            g++ -O1 -g -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-              -o /tmp/cpu_worker_san hybrid/cpp/cpu_worker.cpp
-            test $? -eq 0 || exit 1
-            python benchmarks/hybrid_cpp_fuzz.py --bin /tmp/cpu_worker_san --iterations 200 --seed 20261231
-          } > "$RUNNER_TEMP/san.log" 2>&1
-          rc=$?
-          cat "$RUNNER_TEMP/san.log"
-          if [ "$rc" -ne 0 ]; then
-            tail -n 20 "$RUNNER_TEMP/san.log" | while IFS= read -r line; do echo "::error::$line"; done
-            echo "::error::C++ sanitizer fuzz step failed with exit code $rc"
-          fi
-          exit "$rc"
       - name: Test
         run: |
           set +e
@@ -67,11 +51,3 @@ jobs:
             echo "::error::pytest failed with exit code $rc"
           fi
           exit "$rc"
-      - name: C++ hardened build + arg fuzz + tests
-        env:
-          TASKFLOW_CXXFLAGS: "-O1 -D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG -fstack-protector-strong"
-        run: |
-          g++ -O1 -std=c++17 -D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG -fstack-protector-strong \
-            -o /tmp/cpu_worker_hardened hybrid/cpp/cpu_worker.cpp
-          python benchmarks/hybrid_cpp_fuzz.py --bin /tmp/cpu_worker_hardened --iterations 200 --seed 20261231
-          python -m pytest -q tests/test_hybrid.py tests/test_hybrid_security.py

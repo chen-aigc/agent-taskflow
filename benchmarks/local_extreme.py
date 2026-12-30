@@ -27,6 +27,17 @@ def quick(i):
     return fn
 
 
+def fnv1a64(size, rounds):
+    h = 14695981039346656037
+    prime = 1099511628211
+    mask = (1 << 64) - 1
+    for _ in range(rounds):
+        for i in range(size):
+            h ^= (i * 31 + 7) & 0xFF
+            h = (h * prime) & mask
+    return "%016x" % h
+
+
 def run_py(label, title, steps, workdir, max_workers=1, verify=None):
     rss0 = hs.rss_mb(os.getpid())
     r = Runner(steps, workdir, max_workers=max_workers, fsync=False)
@@ -55,7 +66,6 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="")
     ap.add_argument("--go-bin", default=str(ROOT / "hybrid" / "bin" / ("go_scheduler" + exe)))
-    ap.add_argument("--cpp-bin", default=str(ROOT / "hybrid" / "bin" / ("cpu_worker" + exe)))
     args = ap.parse_args()
     work = Path(tempfile.mkdtemp(prefix="tf_local_extreme_"))
     rows = []
@@ -111,11 +121,11 @@ def main():
         if not row["ok"]:
             failures.append("100x1MB")
 
-        # 6) 混血：20,000 个 Go sleep(0) 作业，workers=64
-        if Path(args.go_bin).is_file() and Path(args.cpp_bin).is_file():
+        # 6) Go 池：20,000 个 sleep(0) 作业，workers=64
+        if Path(args.go_bin).is_file():
             steps = [Step("g%05d" % i, None, needs=[], job={"kind": "sleep", "ms": 0}) for i in range(20000)]
             wd = work / "go20k"
-            with GoScheduler(args.go_bin, cpp_bin=args.cpp_bin, workers=64) as sched:
+            with GoScheduler(args.go_bin, workers=64) as sched:
                 rss0 = hs.rss_mb(sched._proc.pid)
                 r = Runner(steps, wd, scheduler=sched, max_workers=64, fsync=False)
                 t0 = time.perf_counter()
@@ -136,13 +146,12 @@ def main():
             if not ok:
                 failures.append("Go 2万作业")
 
-            # 7) 混血：1000 个 C++ hash(200k×2)，workers=32
-            expected = json.loads(__import__("subprocess").run(
-                [args.cpp_bin, "hash", "200000", "2"], capture_output=True, text=True, check=True).stdout)["hash"]
+            # 7) Go 原生 hash：1000 个 hash(200k×2)，workers=32
+            expected = fnv1a64(200000, 2)
             steps = [Step("c%04d" % i, None, needs=[],
-                          job={"kind": "cpp", "mode": "hash", "size": 200000, "rounds": 2}) for i in range(1000)]
+                          job={"kind": "hash", "size": 200000, "rounds": 2}) for i in range(1000)]
             wd = work / "cpp1k"
-            with GoScheduler(args.go_bin, cpp_bin=args.cpp_bin, workers=32) as sched:
+            with GoScheduler(args.go_bin, workers=32) as sched:
                 rss0 = hs.rss_mb(sched._proc.pid)
                 r = Runner(steps, wd, scheduler=sched, max_workers=32, fsync=False)
                 t0 = time.perf_counter()
@@ -154,15 +163,15 @@ def main():
             lines = hs.journal_lines(wd)
             ok = (st.status == "done" and len(st.steps) == 1000 and lines == 1000
                   and submitted == 1000 and q == 0 and pumps == 0 and hashes_ok)
-            row = {"label": "C++ 1000作业", "title": "1,000 个 C++ hash(200k×2) 作业（workers=32）",
+            row = {"label": "hash 1000作业", "title": "1,000 个 Go hash(200k×2) 作业（workers=32）",
                    "sec": round(dt, 3), "jobs_per_sec": round(1000 / dt, 1), "journal_lines": lines,
                    "go_rss_mb": [rss0, rss1], "submitted": submitted, "hash_ok": hashes_ok, "ok": ok}
             rows.append(row)
-            print("[C++ 1000作业] %s: %.3fs (%.1f jobs/s) submitted=%d lines=%d GoRSS %.1f→%.1fMB hash=%s %s"
+            print("[hash 1000作业] %s: %.3fs (%.1f jobs/s) submitted=%d lines=%d GoRSS %.1f→%.1fMB hash=%s %s"
                   % (row["title"], dt, 1000 / dt, submitted, lines, rss0 or 0, rss1 or 0, expected,
                      "✓" if ok else "FAIL"), flush=True)
             if not ok:
-                failures.append("C++ 1000作业")
+                failures.append("hash 1000作业")
         else:
             print("跳过混血基准（缺少 hybrid/bin 构建产物）", flush=True)
 

@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.6.0（上一行全部 + 本地极致增强（Step 超时/重试退避抖动/version 失效）+ 本地极限基准（10 万步/2 万 Go 作业/1000 C++ 作业），见 `docs/hybrid.md`、`docs/security.md`）
+> 优化：v0.7.0（上一行全部 + Go 原生固定内置并发（primes/hash/sleep，无 C++/exec/插件）+ 本地极致增强（Step 超时/重试退避抖动/version 失效）+ 本地极限基准，见 `docs/hybrid.md`、`docs/security.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -113,88 +113,67 @@
 
 > 并行边界：`max_workers>1` 仅支持新格式任务（key_scheme=2）；`needs` 只能引用写在前面的步骤（无环）；不做多机、单步超时/强制取消、优先级抢占；CPU 密集步骤应把重活交给子进程/外部服务（Python GIL）。结果落盘（journal/state/cache）仍由主线程单写者完成，worker 只执行 `step.fn` 与写线程安全的 trace。
 
-## 五·七、混血基准（v0.5.0，feat/hybrid-go-cpp，2026-12-31）
+## 五·七、Go 原生并发基准（v0.7.0，2026-12-31，本机 16 核 Windows / Python 3.12 / Go 1.23.4）
 
-环境：Windows / 16 核 / g++ 16.2.0 `-O3 -std=c++17` / Go 1.23.4；`python benchmarks/hybrid_bench.py --repeat 3`（中位数，`fsync=False`）。同一批 C++ 重活对比三种跑法：
-
-| 场景 | Python 顺序调 C++ | Python 线程池 | 混血 Go 池 | 混血 vs 顺序 |
-|---|---:|---:|---:|---:|
-| C++ primes 40M × 4（4 workers） | 0.647s | 0.334s | **0.423s** | 1.53× |
-| C++ hash 10M×10 × 8（8 workers） | 0.852s | 0.124s | **0.203s** | 4.20×（vs 线程池 0.61×） |
-| Go 原生 hash 10M×10 × 8，workers 1/2/4/8 | — | — | 0.817 / 0.447 / 0.258 / **0.167s** | Go 池 8 vs 1 = 4.9× |
-| 混合 DAG：plan → 4 C++ primes(20M) + 4 Go hash → join | — | — | **0.196s** | 结果 8 作业、C++/Go hash 一致 |
-| 幂等复跑（8 步已完成任务） | — | — | **0.072s**，提交 0 次 | 零执行 |
-| 编排开销：200 个 Go sleep(0) vs 200 个 Python 空步骤 | — | — | 0.101s（0.50ms/个） vs 0.029s（0.14ms/个） | Go 路径多约 0.36ms/个 |
-| 端到端 demo（4 C++ primes + C++ hash + Go hash + 2 Python 步） | — | — | **0.136s**；复跑 0.058s / 0 提交 | `total_primes=997408`，hash 都是 `f64cb7694993ff25` |
-
-结论与边界：
-- C++ CPU 并行有效：hash（CPU 密集）8 并发约 4.2×；primes（筛法更吃内存带宽）4 并发约 1.5×。Go 原生 hash 在池内 1→8 workers 约 4.9×，且与 C++ 版结果逐位一致（测试对拍）。
-- **纯 subprocess 编排场景，混血不比 Python 线程池快**（hash 8 作业：0.203s vs 0.124s）：Go 启动约 40–60ms + 多一跳 JSON 协议；混血价值在统一并发池、Go 原生计算与 C++ 重活、Python 状态/幂等/审批的分工，不是替代线程池调子进程。
-- 并发上限：Python 步骤 + Go 作业合计 ≤ `max_workers`；Go 池容量 `GoScheduler(workers=N)`（默认 CPU 核数）；C++ 每个作业一个子进程，超时 `job_timeout_ms`（默认 10 分钟）由 Go 杀掉进程。
-- 失效语义：C++ 非零退出/超时/输出非 JSON → `retries` 重新提交 → `fallback` → `failed`；失败/WAITING 后不提交排队作业（FakeScheduler 精确测试：10 步 workers=2、首步失败只提交 2 个）。
-- 幂等：job 规格进 key；已完成任务重跑不调 Go/C++；`cache=True` 跨 workdir 命中；顺序（max_workers=1）与并行（>1）混血 key 一致。
-- 协议/安全：JSON Lines，stdout 只写协议、stderr 只留日志；job 白名单 primes/hash/sleep，C++ 二进制绝对路径，Go 直接 exec 不经 shell、不传任意 argv。
-- 仍未做：多机/分布式、Go 池跨 Runner 共享/自动重启、Python 步骤单步超时、二进制入库、C++ 二进制版本进 key。
-
-## 五·八、混血压力测试（v0.5.1，feat/hybrid-go-cpp，2026-12-31）
-
-命令：`python benchmarks/hybrid_stress.py --out docs/hybrid_stress_results.json`（Windows 16 核，已构建 `hybrid/bin/`；每项断言状态/计数/哈希/无残留/线程与事件队列归零，结果 JSON 入库）。
+`python benchmarks/hybrid_bench.py --repeat 2`（中位数，`fsync=False`；CPU 计算全部在 Go 内固定实现，无 C++ 子进程）：
 
 | 场景 | 结果 |
 |---|---|
-| 吞吐 2000 × Go sleep(0)，workers 4/8/16/32/64 | 0.308 / 0.312 / 0.291 / 0.324 / 0.306s（6.2k–6.9k jobs/s）；journal 2000 行；q=0、pump=0 |
-| 吞吐 10000 × Go sleep(0)，workers=64 | **1.263s（7,916 jobs/s）**；journal 10000 行；Go RSS 6.9→12.7MB |
-| CPU 饱和 200 × C++ hash(5M×5)，workers 8/16/32 | 1.288 / 1.143 / 1.016s（155 / 175 / 197 jobs/s；3.9 / 4.4 / 4.9 GB FNV/s）；hash 全部 `746ea2f6011bf625`；Go RSS ≤17MB |
-| 长作业 16 × C++ hash(50M×10)，workers=8 | **1.098s**；hash 全部 `71ec72cd48b2b325`；Go RSS 6.3→11.7MB |
-| 大 DAG plan → 500 × Go sleep(2ms) → join，workers=32 | 首次 0.171s 提交 500；改 1 个作业规格后重跑 0.081s，仅重提 1 个、join 重算第 2 次；journal 502 行 |
-| 混合 DAG 6 Python(50ms) + 300 Go sleep(2ms) + 100 C++ hash(0.5M×5) → join，workers=32 | **0.418s**；407 步、提交 400；join prior 406 项、100 个 hash 全对；journal 407 行 |
-| 超时风暴 24 × C++ primes(80M)，`job_timeout_ms=40`，workers=8 | 首次 0.152s `failed`，只提交 8 个，error=`p00: cpp 超时（40ms）`，0.4s 后残留 0；正常超时恢复 4.325s `done`、提交 24、24 步齐全 |
-| 调度器复用 100 轮 × 100 sleep(0)（同一 GoScheduler，workers=16） | 提交 10000；每轮中位 90.86ms；Go RSS 7.0→12.1MB，约 1 万作业后稳定在 ~12MB（另测 200 轮/2 万作业 11.9–12.4MB，无泄漏）；线程：基线 1 → 运行中 3（2 个 Go 读线程）→ close 后 1；每轮 q=0、pump=0 |
-| kill Go 中途（16 workers，64 × C++ hash 50M×10 长作业） | Runner 0.28s 返回 `failed`（`Go 调度器意外退出：进程已退出`）；强杀时在跑的 16 个 C++ 子进程成孤儿但自然跑完，1.5s 后残留 0 |
-| 超额提交背压：Go workers=4，Runner `max_workers=1500`，1300 × sleep(2ms) | **0.834s**、`done`、1300 步/提交/journal 齐全 |
+| Go hash 10M×10 ×8，workers 1/2/4/8 | 0.813 / 0.448 / 0.260 / **0.184s**（8 vs 1 = 4.4×；hash 全 = `e481fdedff14a325`） |
+| Go primes 40M ×4，workers 1/2/4 | 0.312 / 0.194 / **0.131s**（4 vs 1 = 2.38×；count 全 = 2433654） |
+| 混合 DAG：plan → 4 primes(20M) + 4 hash(10M×5) → join，workers=8 | **0.127s**；8 个作业、hash 全部一致（`cb913a1c205b6325`）、hash_bytes=200,000,000 |
+| 幂等复跑 8 个 hash 作业 | **0.070s**；Go 提交 **0** 次 |
+| 编排开销：200 Go sleep(0) vs 200 Python 空步骤 | 0.113s（**0.57ms/个**） vs 0.028s（0.14ms/个） |
 
-**压力测试发现并修复的问题（v0.5.1）**：旧实现中 Go `jobs` channel（容量 1024）满时直接返回 `ok=false, error="提交队列已满"`，当 `Runner.max_workers` 远大于 Go 池时会误判作业失败。A/B 实测：旧二进制 `1300 × sleep(1ms), workers=1, max_workers=1500` 在约 `b1035` 处 `failed`，`1300 × sleep(2ms), workers=4, max_workers=1500` 在约 `b1056` 处 `failed`；改成**阻塞提交（背压）**后两场景分别在 1.85s / 0.83s 全部 `done`。新增回归测试 `test_hybrid_backpressure_when_max_workers_exceeds_pool`（1200 作业、1 worker、`max_workers=1500`），测试 67 → **68**。
+> 与 v0.5.x 的“Python→Go→C++ 子进程”对比：C++ worker 模型下 1000 个小 hash 作业需 2.828s（进程启动开销主导）；Go 原生实现 **0.223s**（见五·十），约 12.7×；同时不再需要 C++ 工具链/二进制/exec/孤儿清理。旧版 C++ 对比基准（`Python 顺序调 C++ / 线程池 / Go+C++`）已随 C++ 组件移除而废弃。
 
-**仍是边界**：强杀 Go 时在跑 C++ 子进程不会自动回收（会跑完自然结束）；Go 侧阻塞提交依赖 Python 的 pump 线程持续读 stdout（Runner 路径满足；低层手写协议需自行读取结果）。
+## 五·八、Go 原生压力测试（v0.7.0，2026-12-31）
 
-**v0.5.2 安全加固（不计入吞吐）**：worker 输出上限 stdout 1MiB / stderr 64KiB；64MiB stdout 洪泛从旧 Go 峰值 RSS **457.6MB** / 0.81s `ok=true`，降到 **11.4MB** / 0.17s 失败；`job_to_wire` 分发时重新规范化可变 `Step.job`。安全测试 7 条、威胁模型与残余风险见 `docs/security.md`。
-
-**v0.5.3 健壮性加固**：journal/events/cache 逐行解码，非法 UTF-8 行只跳过该行（不再整份状态丢失或抛异常）；步骤名/task_id/context 的孤立代理项初始化即拒绝。安全测试 10 条（全量 78），详见 `docs/security.md` 第 7 节。
-
-**v0.5.4 跨平台/竞态验证（不计入吞吐）**：GitHub Actions `ubuntu-latest` 全绿（run `52801877476`；最终提交 `342b367` run `52802353375` 同样全绿）：`go vet`、Go `-race`（140 个混合并发作业，0 DATA RACE）、C++ ASan/UBSan 冒烟、全量 79 测试、GLIBCXX 加固构建 23 测试；`test_deep_nested_json_fails_gracefully` 改为解释器自适应（修复自 v0.2.3 起 Linux CI 一直失败的问题）；actions 固定 commit SHA。安全测试 11 条（全量 79：Linux 79 passed / Windows 78 passed + 1 skipped），详见 `docs/security.md` 第 9 节。
-
-**v0.5.5 补充验证（不计入吞吐）**：C++ ASan/UBSan 下 236 例参数 fuzz（36 固定边界 + 200 随机）、Go 5 个单测 + 2 个 fuzz target（`go test -race` + 各 5s fuzz）、随机 race 浸泡 3 轮×160=480 作业（0 DATA RACE）、加固构建 236 例 fuzz + 23 测试；CI run `52803141640` 全部 success；Windows 无 sanitizer 工具链，本地用 GLIBCXX debug/assertions 跑 236 例 fuzz（bad=0）。详见 `docs/security.md` 第 10 节。
-
-## 五·九、混血持续浸泡（v0.5.6，2026-12-31，本机 16 核）
-
-`benchmarks/hybrid_soak.py`：每周期 fresh workdir + 共享 cache，混合 Python 步骤（重试、缓存、join）、16 个 Go/C++ 作业（sleep/Go hash/C++ hash/C++ primes）、周期 WAITING+approve、周期 fsync=True、周期 kill Go + 恢复；每 5 秒采样 Go/Python RSS 与线程数。
-
-| 浸泡 | 规模 | 结果 |
-|---|---|---|
-| 20 分钟主浸泡（workers=8；每 7 周期 gate、每 20 周期 fsync、每 2500 周期 kill Go） | 10,502 周期 / 211,508 步 / 168,048 作业 | **0 失败**；1,500 个 WAITING/approve 周期、10,497 次缓存命中、4/4 次 kill Go 恢复；周期 p50 94.4ms / p95 186.7ms / max 858ms / avg 112.4ms；176.25 steps/s；Go RSS 6.3→峰值 19.8→末 18.1MB；Python RSS 24.1→25.6MB（峰值 25.8）；线程 4–7 |
-| 3 分钟高频 chaos 专项（每 40 周期 kill Go，seed 99） | 1,310 周期 / 26,173 步 / 21,088 作业 | **0 失败**；**32/32 次 kill Go 恢复**；p50 98.4ms / p95 251.2ms / max 870.8ms；Go RSS 6.3→峰值 14.3MB；Python RSS 24.1→25.2MB |
-
-说明：CI 保留短 race 浸泡（480 作业）做每次提交的快速回归；20 分钟 soak 适合本地/夜间长跑，不放进每次 push 的 CI。限制：单机、Windows、workers=8、fsync 仅 1/20 周期，未覆盖磁盘满/断电/权限错误/Python 被杀/24h 长稳；详见 `docs/security.md` 第 11 节。结果 JSON：`docs/hybrid_soak_results.json`、`docs/hybrid_soak_chaos_results.json`。
-
-## 五·十、本地极限基准（v0.6.0，2026-12-31，本机 16 核）
-
-`python benchmarks/local_extreme.py --out docs/local_extreme_results.json`（全部 `fsync=False`；7 场景 0 失败；Windows / Python 3.12.10）：
+`python benchmarks/hybrid_stress.py --out docs/hybrid_stress_results.json`（7+ 场景全部通过；`fsync=False`）：
 
 | 场景 | 结果 |
 |---|---|
-| 100,000 独立步骤（max_workers=1，顺序路径） | **4.685s（21,347 步/秒）**；journal 100,000 行；Python RSS 75.0→161.6MB（含 10 万步 trace.rows/状态对象） |
-| 20,000 独立步骤（max_workers=32，并行调度） | **1.364s（14,666 步/秒）**；RSS 159.2→161.0MB |
-| 5,000 步串行依赖链（needs=[prev]，顺序） | **0.232s（21,509 步/秒）** |
-| 20 层×50 全连接 DAG + join（1001 步，max_workers=32） | **0.118s（8,507 步/秒）**；join 的 prior 正好 50 项（O(N+E) 就绪队列） |
-| 100 步×1MB 结果（约 100MB journal，顺序） | **0.807s**；100 行（无重复行时 DONE 不重写） |
-| 20,000 个 Go sleep(0) 作业（workers=64） | **2.452s（8,156 jobs/s）**；提交 20,000、journal 20,000 行、q=0/pump=0；Go RSS 6.9→12.4MB |
-| 1,000 个 C++ hash(200k×2) 作业（workers=32） | **2.828s（353.6 jobs/s）**；hash 全部 = `4ce4713a407b2125`；Go RSS 6.6→22.3MB |
+| 2000 × sleep(0)，workers 4/8/16/32/64 | 0.338 / 0.319 / 0.325 / 0.336 / 0.318s（约 5.9k–6.3k jobs/s）；Go RSS 6.2→10.7~12.0MB |
+| 10000 × sleep(0)，workers=64 | **1.267s（7,893 jobs/s）**；journal 10000 行；Go RSS 6.9→14.2MB |
+| 200 × hash(5M×5)，workers 8/16/32 | **0.759 / 0.577 / 0.585s**（263/347/342 jobs/s；6.6/8.7/8.5 GB FNV/s）；hash 全 = `746ea2f6011bf625`；Go RSS ≤9.3MB |
+| 大 DAG：plan → 500 × sleep(2ms) → join，workers=32 | 首次 0.142s 提交 500；改 1 个规格后 0.085s 仅重提 1 个；join 重算 2 次；journal 502 |
+| 超时风暴：24 × primes(80M)，`timeout=0.04`，workers=8 | 首次 0.129s `failed`，只提交 8 个（`p01: primes 超时（40ms）`）；去掉 timeout 恢复：1.338s `done`、24 步/24 提交 |
+| 长作业：16 × hash(50M×10)，workers=8 | **1.189s**；hash 全 = `71ec72cd48b2b325`；Go RSS 6.2→7.9MB |
+| 混合 DAG：6 Python(50ms) + 300 sleep(2ms) + 100 hash(0.5M×5) → join，workers=32 | **0.141s**；407 步、提交 400；join 100 个 hash 全对；journal 407 |
+| 同一 GoScheduler 复用 100 轮 ×100 sleep(0) | 提交 10000；每轮中位 91.35ms（首 88.34 / 末 91.08）；Go RSS 7.5→约 12.5MB 后稳定；线程 1→3（2 个 Go 读线程）→ close 后 1；q=0/pump=0 |
+| kill Go 中途（16 workers，64 × hash 50M×10） | 0.256s 返回 `failed`（`Go 调度器意外退出`）；新调度器恢复 3.31s `done`、64 步；无 C++ 孤儿问题 |
+| 超额提交背压：Go 4 workers、`Runner.max_workers=1500`、1300 × sleep(2ms) | **0.843s** `done`、1300 步/提交/journal |
 
-说明：
-- 10 万步场景接近线性：约 21k 步/秒（顺序）、14.7k 步/秒（32 线程并行，线程调度开销大于小步骤本身），未出现 O(N²) 回退；内存峰值约 162MB（其中 trace.rows 保留全部轨迹；不需要轨迹可自行清空/不传 trace_path，但内存结构仍在）。
-- 与 v0.5.6 新增的 Step 超时/退避/version 默认关闭（timeout=None、retry_delay=0、version=None），对上述吞吐无影响；默认 key 与旧版一致。
-- 100k/20k 是单机、`fsync=False` 的数字；`fsync=True` 默认档仍以每步落盘为主（1600 步×1KB 约 5s）。大结果 100×1MB 证明 journal 无重复写时不会二次落盘。
-- 原始数据（含 RSS/耗时）在 `docs/local_extreme_results.json`。
+## 五·九、Go 持续浸泡（v0.7.0，2026-12-31，本机 16 核）
+
+`benchmarks/hybrid_soak.py`：每周期 fresh workdir + 共享 cache；Python 步骤（`py_a`、`py_flaky` 首失败重试、`cached` 缓存、`join` 校验）+ 16 个 Go 作业（10 sleep + 5 hash + 1 primes）；每 7 周期 `WAITING`/approve；每 20 周期 `fsync=True`；周期 kill Go + 恢复；每 5 秒采样 RSS/线程。
+
+| 浸泡 | 周期 | 步 / 作业 | 结果 |
+|---|---|---|---|
+| **8 分钟主浸泡**（workers=8，seed=20261231，gate-every 7，chaos-every 1500，fsync-every 20） | 4,878（normal 4,875 / waiting 696 / chaos 3） | 98,232 步 / 78,060 个 Go 作业 | **0 失败**；kill Go 3/3 恢复；缓存命中 4,874；204.65 步/秒；周期 p50 78.3ms / p95 170.6ms / max 856.6ms / avg 95.8ms；Go RSS 6.3→12.3MB（峰 13.1）；Python 25.2→26.1MB；线程 4–7 |
+| **2 分钟高频 chaos**（workers=8，seed=99，gate-every 5，chaos-every 30，fsync-every 10） | 941（normal 910 / waiting 157 / chaos 31） | 18,729 步 / 15,180 个 Go 作业 | **0 失败**；**kill Go 31/31 恢复**；缓存命中 909；155.85 步/秒；周期 p50 79.6ms / p95 232.6ms / max 868.6ms / avg 122.8ms；Go RSS 6.3→7.1MB（峰 10.7）；Python 24.3→25.0MB；线程 2–7 |
+
+- 每个正常周期：Python 步骤 `py_a` / `py_flaky`（首失败重试）/ `cached`（cache=True）/ `join`（校验全部结果）+ 16 个 Go 作业（10 × sleep + 5 × hash + 1 × primes(1M)）；`gate-every` 周期先 WAITING → approve → 继续（主浸泡 696 次、chaos 157 次）。
+- chaos：跑到一半 kill Go，Runner 返回 `failed`；换新 Go 调度器重跑同 workdir，补齐 12 步（约 0.85s）恢复 `done`；主浸泡 3/3、chaos 31/31 全部恢复。
+- 期望值对拍：`hash_small=4ce4713a407b2125`、`hash_big=58c16223072b1225`、`primes(1M)=78498`。结果 JSON：`docs/hybrid_soak_results.json`、`docs/hybrid_soak_chaos_results.json`。
+
+限制：单机 Windows、workers=8、作业规模偏小、fsync 仅约 1/20 周期；未覆盖磁盘满/断电/权限错误/Python 被杀/24h 长稳；不是生产级 24h soak。
+
+## 五·十、本地极限基准（v0.7.0，2026-12-31，本机 16 核）
+
+`python benchmarks/local_extreme.py --out docs/local_extreme_results.json`（`fsync=False`；7 场景 0 失败）：
+
+| 场景 | 结果 |
+|---|---|
+| 100,000 独立步骤（max_workers=1，顺序路径） | **4.535s（22,050 步/秒）**；journal 100,000 行；Python RSS 75.3→162.2MB（含 10 万步 trace.rows/状态对象） |
+| 20,000 独立步骤（max_workers=32） | **1.357s（14,743 步/秒）**；RSS 159.9→161.4MB |
+| 5,000 步串行依赖链（needs=[prev]） | **0.250s（19,976 步/秒）** |
+| 20 层×50 全连接 DAG + join（1001 步，workers=32） | **0.123s（8,121 步/秒）**；join prior 50 项 |
+| 100 步×1MB 结果（约 100MB journal） | **0.789s**；100 行（无重复行时 DONE 不重写） |
+| 20,000 个 Go sleep(0) 作业（workers=64） | **2.530s（7,904 jobs/s）**；Go RSS 6.9→14.0MB；journal 20000 行 |
+| 1,000 个 Go hash(200k×2) 作业（workers=32） | **0.223s（4,475 jobs/s）**；hash 全 = `4ce4713a407b2125`；Go RSS 6.4→10.9MB |
+
+说明：10 万步接近线性（约 22k 步/秒顺序、14.7k 步/秒 32 线程并行），未见 O(N²) 回退；内存峰值约 162MB（含 trace.rows 全量轨迹）。100k/20k 是 `fsync=False` 快速档；`fsync=True` 默认档仍以每步落盘为主（1600 步×1KB 约 5s）。Step 超时/退避/version 默认关闭，对吞吐无影响；默认 key 与旧版一致。
 
 ## 六、复现
 
@@ -205,17 +184,21 @@ python benchmarks/bench.py /tmp/taskflow-old/src baseline /tmp/before.json
 python benchmarks/bench.py src optimized /tmp/after.json
 python benchmarks/bench.py src fast /tmp/fast.json fast   # fsync=False 极致档
 
-# 混血基准（先构建 Go/C++）
+# Go 并发组件（只需要 Go）
 powershell -ExecutionPolicy Bypass -File hybrid\build.ps1   # 或 sh hybrid/build.sh
-python benchmarks/hybrid_bench.py --repeat 3
 python examples/hybrid_demo.py
+python benchmarks/hybrid_bench.py --repeat 2
 python benchmarks/hybrid_stress.py --out docs/hybrid_stress_results.json
 python benchmarks/hybrid_security_probe.py --out docs/hybrid_security_results.json
 
-# 持续浸泡（本地/夜间；20 分钟主浸泡 + 3 分钟 chaos 专项）
-python benchmarks/hybrid_soak.py --minutes 20 --workers 8 --seed 20261231 --gate-every 7 --chaos-every 2500 --fsync-every 20 --out docs/hybrid_soak_results.json
-python benchmarks/hybrid_soak.py --minutes 3 --workers 8 --seed 99 --gate-every 5 --chaos-every 40 --fsync-every 10 --out docs/hybrid_soak_chaos_results.json
+# 持续浸泡（本地/夜间；8 分钟主 + 2 分钟 chaos）
+python benchmarks/hybrid_soak.py --minutes 8 --workers 8 --seed 20261231 --gate-every 7 --chaos-every 1500 --fsync-every 20 --out docs/hybrid_soak_results.json
+python benchmarks/hybrid_soak.py --minutes 2 --workers 8 --seed 99 --gate-every 5 --chaos-every 30 --fsync-every 10 --out docs/hybrid_soak_chaos_results.json
 
-# 本地极限基准（10 万步/深链/宽 DAG/大结果/混血高吞吐）
+# 本地极限基准（10 万步/深链/宽 DAG/大结果/Go 高吞吐）
 python benchmarks/local_extreme.py --out docs/local_extreme_results.json
+
+# Linux race 检查
+go build -C hybrid/go_scheduler -race -o /tmp/go_scheduler_race .
+python benchmarks/hybrid_race_check.py --go-bin /tmp/go_scheduler_race --rounds 3 --jobs-per-round 160 --seed 20261231
 ```

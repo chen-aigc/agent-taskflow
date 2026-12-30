@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""混血持续浸泡（soak）：带业务形态的混合 DAG 循环，采样 RSS/线程/队列，定期注入故障。
+"""Go 原生并发持续浸泡（soak）：带业务形态的混合 DAG 循环，采样 RSS/线程/队列，定期注入故障。
 
 每个普通周期（fresh workdir，共享 cache）：
     Python 步骤 py_a / py_flaky(重试) / cached(cache=True)
-    + 10×Go sleep + 3×Go hash + 2×C++ hash + 1×C++ primes（共 16 个外部作业）
+    + 10×Go sleep + 5×Go hash + 1×Go primes（共 16 个 Go 作业）
     + Python join（校验所有结果/哈希/素数计数/重试次数）
     部分周期带 gate 步骤：首次运行 WAITING → approve() → 继续完成。
 部分周期注入：
@@ -33,15 +33,20 @@ sys.path.insert(0, str(ROOT / "benchmarks"))
 from taskflow import GoScheduler, Runner, Step, StepResult, WAITING  # noqa: E402
 import hybrid_stress as hs  # noqa: E402  （复用 rss_mb / journal_lines / pump_thread_count）
 
-N_SLEEP, N_GO, N_CPPH = 10, 3, 2
-N_JOBS = N_SLEEP + N_GO + N_CPPH + 1          # +1 个 C++ primes
+N_SLEEP, N_HASH = 10, 5
+N_JOBS = N_SLEEP + N_HASH + 1                 # +1 个 primes
 SLEEP_MS = [0, 0, 1, 2]
 
 
-def cpp_direct(cpp, *args):
-    import subprocess
-    r = subprocess.run([cpp] + [str(a) for a in args], capture_output=True, text=True, check=True)
-    return json.loads(r.stdout)
+def fnv1a64(size, rounds):
+    h = 14695981039346656037
+    prime = 1099511628211
+    mask = (1 << 64) - 1
+    for _ in range(rounds):
+        for i in range(size):
+            h ^= (i * 31 + 7) & 0xFF
+            h = (h * prime) & mask
+    return "%016x" % h
 
 
 def build_steps(cycle, rng, with_gate, chaos=False, workers=8):
@@ -88,19 +93,15 @@ def build_steps(cycle, rng, with_gate, chaos=False, workers=8):
         nm = "sleep_%02d" % i
         steps.append(Step(nm, None, needs=gate_dep, job={"kind": "sleep", "ms": rng.choice(SLEEP_MS)}))
         names.append(nm)
-    for i in range(N_GO):
-        nm = "go_%02d" % i
+    for i in range(N_HASH):
+        nm = "hash_%02d" % i
+        size = 500000 if i == N_HASH - 1 else 200000
         steps.append(Step(nm, None, needs=gate_dep,
-                          job={"kind": "go", "op": "hash", "size": 200000, "rounds": 2}))
+                          job={"kind": "hash", "size": size, "rounds": 2}))
         names.append(nm)
-    for i in range(N_CPPH):
-        nm = "cpph_%02d" % i
-        steps.append(Step(nm, None, needs=gate_dep,
-                          job={"kind": "cpp", "mode": "hash", "size": 500000, "rounds": 2}))
-        names.append(nm)
-    steps.append(Step("cppp_00", None, needs=gate_dep,
-                      job={"kind": "cpp", "mode": "primes", "n": 1000000}))
-    names.append("cppp_00")
+    steps.append(Step("prime_00", None, needs=gate_dep,
+                      job={"kind": "primes", "n": 1000000}))
+    names.append("prime_00")
 
     expected = EXPECTED
 
@@ -108,18 +109,15 @@ def build_steps(cycle, rng, with_gate, chaos=False, workers=8):
         prior = payload["prior"]
         for i in range(N_SLEEP):
             v = prior.get("sleep_%02d" % i)
-            if not isinstance(v, dict) or v.get("op") != "sleep":
+            if not isinstance(v, dict) or v.get("mode") != "sleep":
                 raise RuntimeError("sleep_%02d bad data: %r" % (i, v))
-        for i in range(N_GO):
-            v = prior.get("go_%02d" % i)
-            if not isinstance(v, dict) or v.get("hash") != expected["hash_go"]:
-                raise RuntimeError("go hash %d mismatch: %r" % (i, v))
-        for i in range(N_CPPH):
-            v = prior.get("cpph_%02d" % i)
-            if not isinstance(v, dict) or v.get("hash") != expected["hash_cpp"]:
-                raise RuntimeError("cpp hash %d mismatch: %r" % (i, v))
-        if (prior.get("cppp_00") or {}).get("count") != expected["primes"]:
-            raise RuntimeError("primes mismatch: %r" % (prior.get("cppp_00"),))
+        for i in range(N_HASH):
+            v = prior.get("hash_%02d" % i)
+            want = expected["hash_big"] if i == N_HASH - 1 else expected["hash_small"]
+            if not isinstance(v, dict) or v.get("hash") != want:
+                raise RuntimeError("hash %d mismatch: %r" % (i, v))
+        if (prior.get("prime_00") or {}).get("count") != expected["primes"]:
+            raise RuntimeError("primes mismatch: %r" % (prior.get("prime_00"),))
         if (prior.get("py_a") or {}).get("cycle") != cycle:
             raise RuntimeError("py_a cycle mismatch")
         if (prior.get("py_flaky") or {}).get("attempt") != 2:
@@ -148,14 +146,12 @@ def main():
     ap.add_argument("--chaos-every", type=int, default=0, help="每 N 个周期注入一次 kill Go + 恢复；0 关闭")
     ap.add_argument("--fsync-every", type=int, default=20, help="每 N 个周期用 fsync=True；0 全用 False")
     ap.add_argument("--no-cleanup", action="store_true", help="保留周期 workdir 便于检查（默认每个周期删除）")
-    ap.add_argument("--cpp-bin", default=str(ROOT / "hybrid" / "bin" / ("cpu_worker" + exe)))
     ap.add_argument("--go-bin", default=str(ROOT / "hybrid" / "bin" / ("go_scheduler" + exe)))
     args = ap.parse_args()
-    cpp, go = args.cpp_bin, args.go_bin
-    if not (Path(cpp).is_file() and Path(go).is_file()):
+    go = args.go_bin
+    if not Path(go).is_file():
         print("缺少构建产物，请先运行 hybrid/build.ps1 或 sh hybrid/build.sh")
         return 2
-    cpp = str(Path(cpp).resolve())
     go = str(Path(go).resolve())
     workers = max(1, args.workers)
     rng = random.Random(args.seed)
@@ -167,15 +163,15 @@ def main():
         failures.append(msg)
         print("  !! FAIL:", msg, flush=True)
 
-    # 期望值（C++/Go 算法对拍）
-    expected_go = cpp_direct(cpp, "hash", 200000, 2)["hash"]
-    expected_cpp = cpp_direct(cpp, "hash", 500000, 2)["hash"]
-    expected_primes = cpp_direct(cpp, "primes", 1000000)["count"]
+    # 期望值（Python 参考实现与 Go 原生计算对拍）
+    expected_go = fnv1a64(200000, 2)
+    expected_cpp = fnv1a64(500000, 2)
+    expected_primes = 78498
 
     # 把期望值注入 join 闭包：build_steps 里 expected 初始为 None，这里通过环境闭包补不行；
     # 改为把期望值挂在模块级（每进程单次运行）。
     global EXPECTED
-    EXPECTED = {"hash_go": expected_go, "hash_cpp": expected_cpp, "primes": expected_primes}
+    EXPECTED = {"hash_small": expected_go, "hash_big": expected_cpp, "primes": expected_primes}
 
     current = {"sched": None}
     sampler_stop = threading.Event()
@@ -199,7 +195,7 @@ def main():
             sampler_stop.wait(args.sample_seconds)
 
     def new_scheduler():
-        s = GoScheduler(go, cpp_bin=cpp, workers=workers)
+        s = GoScheduler(go, workers=workers)
         current["sched"] = s
         return s
 
@@ -398,7 +394,7 @@ def main():
         "threads_max": max(th_vals) if th_vals else None,
         "samples": samples,
         "chaos_records": chaos_records,
-        "expected": {"hash_go": expected_go, "hash_cpp": expected_cpp, "primes": expected_primes},
+        "expected": {"hash_small": expected_go, "hash_big": expected_cpp, "primes": expected_primes},
         "failures": failures,
     }
     print("\n=== soak summary ===")

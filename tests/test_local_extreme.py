@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""本地极致增强测试：Step timeout / retry backoff+jitter / version 失效（Python + 混血 job）。"""
+"""本地极致增强测试：Step timeout / retry backoff+jitter / version 失效（Python + Go 原生 job）。"""
 import time
 
 import pytest
@@ -34,7 +34,7 @@ def test_step_timeout_python_and_fallback(tmp_path):
 
 
 def test_step_timeout_job_real(tmp_path, built):
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=2, job_timeout_ms=600000) as sched:
+    with GoScheduler(built["go"], workers=2, job_timeout_ms=600000) as sched:
         t0 = time.perf_counter()
         st = Runner([Step("sleep_to", None, needs=[], timeout=0.06, retries=0,
                           job={"kind": "sleep", "ms": 400})],
@@ -43,15 +43,15 @@ def test_step_timeout_job_real(tmp_path, built):
         assert st.status == STATUS_FAILED and "sleep 超时（60ms）" in (st.error or "")
         assert dt < 0.4
 
-        st = Runner([Step("cpp_to", None, needs=[], timeout=0.04, retries=0,
-                          job={"kind": "cpp", "mode": "primes", "n": 80000000})],
-                    tmp_path / "w_cpp", scheduler=sched, max_workers=2, fsync=False).run()
-        assert st.status == STATUS_FAILED and "cpp 超时（40ms）" in (st.error or "")
+        st = Runner([Step("prime_to", None, needs=[], timeout=0.04, retries=0,
+                          job={"kind": "primes", "n": 80000000})],
+                    tmp_path / "w_primes", scheduler=sched, max_workers=2, fsync=False).run()
+        assert st.status == STATUS_FAILED and "primes 超时（40ms）" in (st.error or "")
 
-        st = Runner([Step("go_to", None, needs=[], timeout=0.05, retries=0,
-                          job={"kind": "go", "op": "hash", "size": 50000000, "rounds": 1000})],
+        st = Runner([Step("hash_to", None, needs=[], timeout=0.05, retries=0,
+                          job={"kind": "hash", "size": 50000000, "rounds": 1000})],
                     tmp_path / "w_go", scheduler=sched, max_workers=2, fsync=False).run()
-        assert st.status == STATUS_FAILED and "go 计算超时（50ms）" in (st.error or "")
+        assert st.status == STATUS_FAILED and "hash 超时（50ms）" in (st.error or "")
 
         # 超时内正常完成，且调度器默认 job_timeout_ms=600000 不受影响
         st = Runner([Step("ok_job", None, needs=[], timeout=1.5,
@@ -113,7 +113,7 @@ def test_step_retry_backoff_python(tmp_path):
 
 
 def test_step_retry_backoff_job_and_fallback(tmp_path, built):
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=2, job_timeout_ms=600000) as sched:
+    with GoScheduler(built["go"], workers=2, job_timeout_ms=600000) as sched:
         step = Step("j", None, needs=[], timeout=0.05, retries=2, retry_delay=0.05,
                     retry_backoff=2.0, retry_max_delay=1.0, retry_jitter=0.0,
                     fallback=lambda p: StepResult(data={"fb": True}),
@@ -172,7 +172,7 @@ def test_step_version_invalidates_runs_cache_and_jobs(tmp_path, built):
     assert st.status == STATUS_DONE and len(calls) == 2 and st.steps["a"]["source"] != "cache"
 
     # job 步骤：version 进 key → 改 version 会再次提交 Go 作业；不变则跳过
-    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=2) as sched:
+    with GoScheduler(built["go"], workers=2) as sched:
         def jobstep(ver):
             return [Step("j", None, needs=[], version=ver, job={"kind": "sleep", "ms": 1})]
 

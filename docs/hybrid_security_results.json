@@ -3,28 +3,6 @@
     "os": "nt",
     "cpu_count": 16
   },
-  "output_flood": {
-    "stdout_64MiB": {
-      "args": [],
-      "sec": 0.157,
-      "ok": false,
-      "output_len": 0,
-      "error": "cpp stdout 输出超过限制（1MiB）",
-      "peak_go_rss_mb": 11.3,
-      "peak_py_rss_mb": 23.9
-    },
-    "stderr_4MiB": {
-      "args": [
-        "stderr"
-      ],
-      "sec": 0.019,
-      "ok": false,
-      "output_len": 0,
-      "error": "cpp stderr 输出超过限制（64KiB）",
-      "peak_go_rss_mb": 7.2,
-      "peak_py_rss_mb": 24.0
-    }
-  },
   "accepted_risks": {
     "approval_forgery": {
       "first_status": "waiting",
@@ -47,7 +25,7 @@
         "tag": "FORGED"
       },
       "calls": 0,
-      "note": "journal 无签名/MAC；改写 data、保留 key 后仍被当作已完成跳过（下游读到伪造数据）"
+      "note": "journal 无签名/MAC；改写 data、保留 key 后仍被当作已完成跳过"
     },
     "cache_forgery": {
       "status": "done",
@@ -58,16 +36,11 @@
       "calls": 0,
       "note": "cache 文件可被写权限者篡改；同 key 命中、source=cache、业务函数未执行"
     },
-    "low_level_submit_exec": {
-      "ok": true,
-      "output": "LOWLEVEL_EXEC_OK",
-      "note": "GoScheduler.submit(kind=cpp) 可执行任意绝对路径二进制 + 任意 argv；白名单只在 Step(job=...) 路径生效"
-    },
     "lock_file": {
       "lock_removed": false,
-      "remove_error": "[WinError 32] 另一个程序正在使用此文件，进程无法访问。: 'D:\\\\tmp\\\\tf_hybrid_sec_xmqxtcdl\\\\lock_bypass\\\\.lock'",
+      "remove_error": "[WinError 32] 另一个程序正在使用此文件，进程无法访问。: 'D:\\\\tmp\\\\tf_go_sec_lllvy4k4\\\\lock_bypass\\\\.lock'",
       "second_runner": {
-        "error": "RuntimeError: 任务目录正在被另一个 Runner 占用：D:\\tmp\\tf_hybrid_sec_xmqxtcdl\\lock_bypass"
+        "error": "RuntimeError: 任务目录正在被另一个 Runner 占用：D:\\tmp\\tf_go_sec_lllvy4k4\\lock_bypass"
       },
       "note": "Windows 实测打开中的 .lock 无法删除；POSIX 上 flock 跟随 inode，删除重建可绕过（同一 workdir 写权限信任边界）"
     }
@@ -75,15 +48,9 @@
   "oversized_step_name": {
     "status": "failed",
     "error": "Go 调度器意外退出：进程已退出",
-    "sec": 0.079,
+    "sec": 0.077,
     "sched_alive": false,
     "note": "步骤名超过 Go scanner 8MB 上限 → Go fail-closed 退出；无挂起"
-  },
-  "probes": {
-    "cpp_arg_fuzz": {
-      "cases": 16,
-      "unexpected": []
-    }
   },
   "failures": []
 }
