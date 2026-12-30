@@ -1,6 +1,6 @@
 # 混血架构：Python 编排 + Go 并发执行池 + C++ CPU worker
 
-> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.5.4）
+> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.5.5）
 
 ![taskflow 混血架构](hybrid_architecture.png)
 
@@ -207,7 +207,7 @@ python benchmarks\hybrid_security_probe.py --out docs\hybrid_security_results.js
 python -m pytest tests -q          # Linux 79 passed；Windows 78 passed + 1 skipped（POSIX 锁边界）；缺 g++/go 时混血/安全 skip
 ```
 
-Linux CI（`ubuntu-latest`）已验证（run `52802353375`，commit `342b367`）：Go `-race`（140 混合并发作业，0 DATA RACE）、C++ ASan/UBSan 冒烟、全量 79 测试、`-D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG` 加固构建 23 测试；详见 `docs/security.md` 第 9 节。
+Linux CI（`ubuntu-latest`）已验证（run `52803141640`，commit `d86532c`）：Go 单测（`-race`）+ 两个 fuzz target（各 5s）、随机 race 浸泡（480 作业，0 DATA RACE）、C++ ASan/UBSan 236 例参数 fuzz、全量 79 测试、GLIBCXX 加固构建 236 例 fuzz + 23 测试；详见 `docs/security.md` 第 9/10 节。
 
 ## 八、压力测试（2026-12-31，v0.5.1）
 
@@ -261,6 +261,8 @@ benchmarks/hybrid_stress.py   压力测试（吞吐/CPU 饱和/大 DAG/超时风
 docs/hybrid_stress_results.json  最近一次压力测试结果（可复现）
 benchmarks/hybrid_security_probe.py 安全探针（输出洪泛内存 + 信任边界 PoC）
 benchmarks/hybrid_race_check.py     Go race detector 并发检查（140 作业）
+benchmarks/hybrid_cpp_fuzz.py       C++ 参数 fuzz（36 边界 + 200 随机；可配合 ASan/UBSan）
+hybrid/go_scheduler/main_test.go    Go 单测（5 个）+ Fuzz（2 个）
 docs/hybrid_security_results.json   最近一次安全探针结果
 docs/security.md              安全测试报告（威胁模型/测试矩阵/已修/残余风险）
 tests/test_hybrid.py          13 条混血用例

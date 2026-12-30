@@ -1,4 +1,4 @@
-# 安全测试报告（taskflow 混血版，v0.5.4）
+# 安全测试报告（taskflow 混血版，v0.5.5）
 
 > 日期：2026-12-31 · 范围：`feat/hybrid-go-cpp` 分支的 Python 编排 + Go 执行池 + C++ CPU worker（不包含 manju 等调用方业务）。测试仅在本机对本人仓库进行，未对任何外部系统做探测。
 
@@ -11,6 +11,7 @@
 | 已修复（v0.5.2） | ① Go 无上限缓冲 C++ stdout/stderr（64MiB 洪泛曾使 Go RSS 457.6MB）→ 加 **stdout 1MiB / stderr 64KiB** 上限并 fail-closed；② `job_to_wire` 现在对可变 `Step.job` **分发时重新规范化**（多余字段丢弃、非法值拒绝） |
 | 已修复（v0.5.3） | ③ 非法 UTF-8 的 journal/events/cache 行只跳过该行（原来一条坏字节会让整份 journal 当无状态、全部步骤重跑，或让 `events()`/`trim_events()`/`Cache()` 抛 `UnicodeDecodeError`）；④ 步骤名/task_id/context 含未配对代理项时初始化即 `ValueError`（原来 `run()` 中途抛 `UnicodeEncodeError`，状态可能停在 running） |
 | 已修复（v0.5.4） | ⑤ `GoScheduler(cpp_bin=相对路径)` 初始化解析为绝对路径（原来初始化通过、执行时被 Go 以“必须是绝对路径”拒绝）；⑥ Linux CI 自 v0.2.3 起一直失败的根因：`test_deep_nested_json_fails_gracefully` 硬假设 3000 层嵌套必然 `RecursionError`，CI 的 Python 能序列化 → 改为解释器自适应；同时 CI 增加 Go race、ASan/UBSan、GLIBCXX 加固构建与失败 annotations |
+| 补充验证（v0.5.5） | ⑦ C++ ASan/UBSan 从 8 例冒烟扩到 **236 例参数 fuzz**（36 固定边界 + 200 随机，固定 seed）；⑧ Go 新增 5 个单测 + 2 个 fuzz target（`go test -race` + fuzz 各 5s）；⑨ Go race 从固定 140 作业扩为 **3 轮×160 随机作业浸泡**（480 作业）；CI run `52803141640` 全部 success |
 | 未发现的问题 | 通过 `Step(job=...)` 的 job 字段注入、步骤名注入协议、shell 元字符路径注入、畸形 Go 协议打崩/挂起、非 JSON 结果被当成功等均未发现成功利用 |
 | 接受的残余风险 | workdir 状态/审批/缓存无完整性签名（可伪造 approval）；journal 追加跟随预先创建的硬链接/符号链接；`GoScheduler.submit()`/Go stdin 是受信低层执行原语；worker 无 OS 沙箱且继承环境变量；SHA-1 指纹不是 MAC |
 
@@ -134,6 +135,24 @@ Runner 层同样按失败处理（不会把截断输出当成功结果写 journa
 - 修复 `GoScheduler(cpp_bin=相对路径)`：初始化即 `Path(...).resolve()`，避免 `is_file` 通过但 Go 层报“必须是绝对路径”。
 - 仍未做/边界：ASan/UBSan 目前是冒烟用例，不是对全部 16 组 fuzz 在 sanitizer 下运行；Go race 检查是固定 140 作业的工作负载，不是持续 fuzz；POSIX 锁绕过已有测试确认是已知边界；workdir 状态/审批/缓存伪造仍是文档化的信任边界（不修）。
 
+### 10. 补充项：C++ sanitizer fuzz、Go 单测/fuzz、随机 race 浸泡（v0.5.5）
+
+CI run **`52803141640`**（commit `d86532c`）全部 success，新增/升级步骤：
+
+| 项 | 内容 | 结果 |
+|---|---|---|
+| C++ ASan/UBSan + 参数 fuzz | `benchmarks/hybrid_cpp_fuzz.py`：36 个固定边界 + 200 个随机 argv（seed `20261231`，共 236 例）；断言 `rc ∈ {0,2}`、stderr 无 `AddressSanitizer`/`UndefinedBehaviorSanitizer`/`LeakSanitizer`/`runtime error:`、`rc=0` 时 stdout 恰好一行合法 JSON（`mode ∈ {primes,hash}`）、`rc=2` 时 stderr 非空 | Linux CI 通过；本地加固版（`-O1 -D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG -fstack-protector-strong`）与 release 版同样 236 例 `bad=0`（42 成功 + 194 参数拒绝） |
+| Go 单测（`-race`） | 新增 `hybrid/go_scheduler/main_test.go`：已知哈希向量（1024×3 = `fc3a7d5677125325`）、`limitedBuffer` 上限/截断、`runJob` 校验（未知 kind、越界、负 sleep、相对 bin）、相对 bin 拒绝、8 goroutine 并发 `runJob` | 本地 `go test -race` 通过（2.9s）；Linux CI 通过 |
+| Go fuzz | `FuzzLimitedBuffer`（任意输入下 buffer 永不超限、内容/truncated 标记正确）、`FuzzGoHash`（把输入钳到 size≤1024、rounds≤8，验证输出合法 JSON 与 bytes/hash 长度） | 本地 3s：约 99.7 万 / 60.1 万次执行，0 失败；CI 各 5s 通过 |
+| Go race 随机浸泡 | `benchmarks/hybrid_race_check.py`：seed `20261231`，3 轮 × 160 作业随机混合（sleep / Go hash / C++ hash / C++ primes），`GORACE=halt_on_error=1`；每轮检查状态/步骤数/提交数/事件队列/DATA RACE | 本地与 CI 均 480 作业、**0 DATA RACE**、0 问题 |
+| C++ 加固构建 + fuzz + 测试 | `-D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG -fstack-protector-strong` 构建后跑 236 例 fuzz + 23 条混血/安全测试 | Linux CI 通过；本地 236 例 bad=0、23 passed |
+
+**Windows 上 ASan/UBSan 仍不可用（已确认）**：本机没有 clang/LLVM/MSVC（`clang`/`clang++`/`cl` 均不存在），MSYS2 ucrt64 gcc 16.2.0 未带 `libasan`/`libubsan`（链接报 `cannot find -lasan` / `-lubsan`）。本地替代验证：`_GLIBCXX_DEBUG`/`_GLIBCXX_ASSERTIONS` + stack protector 构建跑 236 例 fuzz（bad=0）、release 版 236 例 fuzz、`g++ -fanalyzer`（无告警）；真正的 ASan/UBSan 在 Linux CI 执行。
+
+**压测/fuzz 期间发现的一个编码观察（非安全缺陷）**：Windows 下 C++ 的 stderr 会把源码里的 UTF-8 中文（如“未知模式: ”）和 ANSI/GBK 编码的 argv 混在一起，直接按 UTF-8 严格解码会失败；Go 侧 JSON 编码会把非法 UTF-8 替换为 U+FFFD，Runner 日志正常；`hybrid_cpp_fuzz.py` 改用字节捕获 + `errors="replace"` 后 236 例通过。不影响协议/状态安全，但说明 **Windows 上不要把非 ASCII 的 argv 当作可靠的错误文本来源**。
+
+**仍属边界/未做**：fuzz 是 236 例确定性用例（不是无限/覆盖引导的 C++ fuzz）；Go fuzz 在 CI 各 5s（不是长时 fuzz）；race 浸泡是 3×160 随机负载（不是生产级 soak）；Windows 无 sanitizer 工具链；workdir/低层 API 信任边界不变。
+
 ## 四、建议（部署/使用时）
 
 1. **workdir 必须私有**：权限仅当前用户可写（Windows ACL / `chmod 700`），不要在多用户共享目录或攻击者可预先写文件的目录里跑任务；这是审批/状态/硬链接风险的根因，优先级最高。
@@ -148,6 +167,13 @@ Runner 层同样按失败处理（不会把截断输出当成功结果写 journa
 ```bash
 # 安全回归（11 条；Windows 上 POSIX 锁边界 1 条 skip；缺 g++/go 自动 skip）
 python -m pytest tests -q                 # Linux: 79 passed；Windows: 78 passed + 1 skipped
+
+# v0.5.5 补充：Go 单测/fuzz、race 浸泡、C++ 参数 fuzz
+(cd hybrid/go_scheduler && go test -race -count=1 ./...)
+(cd hybrid/go_scheduler && go test -run '^$' -fuzz=FuzzLimitedBuffer -fuzztime=5s)
+(cd hybrid/go_scheduler && go test -run '^$' -fuzz=FuzzGoHash -fuzztime=5s)
+python benchmarks/hybrid_cpp_fuzz.py --bin hybrid/bin/cpu_worker --iterations 200 --seed 20261231
+python benchmarks/hybrid_race_check.py --go-bin /tmp/go_scheduler_race --cpp-bin hybrid/bin/cpu_worker --rounds 3 --jobs-per-round 160 --seed 20261231
 python -m pytest tests/test_hybrid_security.py -q
 
 # 探针：输出洪泛内存 + 信任边界 PoC（结果写入 json）
@@ -164,6 +190,8 @@ g++ -O2 -std=c++17 -Wall -Wextra -Wpedantic -fsyntax-only hybrid/cpp/cpu_worker.
 tests/test_hybrid_security.py          11 条安全回归（注入/协议/输出上限/异常结果/坏编码/代理项/POSIX 锁边界）
 benchmarks/hybrid_security_probe.py    输出洪泛内存测量 + 信任边界 PoC
 benchmarks/hybrid_race_check.py        Go race detector 并发检查（140 作业）
+benchmarks/hybrid_cpp_fuzz.py          C++ 参数 fuzz（36 边界 + 200 随机；可配合 ASan/UBSan 二进制）
+hybrid/go_scheduler/main_test.go       Go 单测（5 个）+ Fuzz（2 个）
 docs/hybrid_security_results.json      最近一次探针结果
 docs/security.md                       本报告
 src/taskflow/hybrid.py                 job_to_wire 分发时重新 normalize_job（v0.5.2）；cpp_bin 相对路径 resolve（v0.5.4）
