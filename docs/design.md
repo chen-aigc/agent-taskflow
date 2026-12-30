@@ -82,7 +82,7 @@ r.run()                    # → done
 锁等待               Runner(..., lock_timeout=0.0)：默认立即失败；>0 每 50ms 重试，超时仍 RuntimeError
 events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N 条并原子重写
 并行 DAG            Runner(..., max_workers=N)：按 Step(needs) 依赖就绪即跑（fan-out/fan-in），needs=None 仍依赖全部前序；key 与顺序模式一致
-并行失败/等待       抛异常则停提交、等在跑步骤收尾并记录已完成，最终 failed；WAITING 等在跑步骤收尾后暂停，approve 后跳过已完成只补跑剩余
+并行失败/等待       有界在途（≤max_workers）；抛异常/WAITING 后停提交、只等在跑收尾并记录已完成，最终 failed/WAITING；approve 后跳过已完成只补跑剩余
 状态损坏/类型不对    当作没有状态；步骤 data 不可 JSON 化记 failed（不把状态留在 running）
 ```
 
@@ -107,7 +107,7 @@ events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N �
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 1,320 行） |
+| 学习/维护成本 | 高 | 中 | 低（约 1,330 行） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；
 团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
@@ -155,7 +155,7 @@ src/taskflow/runner.py     Step / Runner / StepResult / WAITING
 src/taskflow/state.py      TaskState / RunStore（state.json 原子写 + steps.jsonl 追加 journal）
 src/taskflow/cache.py      Cache（含旧格式兼容）
 src/taskflow/trace.py      Trace（JSONL 轨迹）
-tests/test_runtime.py                53 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存（含上限淘汰）/journal/compact/fsync/深嵌套/needs/并发锁（含 timeout）/events 裁剪/并行 DAG/旧格式兼容
+tests/test_runtime.py                55 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存（含上限淘汰）/journal/compact/fsync/深嵌套/needs/并发锁（含 timeout）/events 裁剪/并行 DAG（含有界在途）/旧格式兼容
 benchmarks/bench.py                  同一负载基准（基线 commit 6b26899 vs 当前）
 docs/performance.md                  优化前后对比、剩余上限、复现方法
 examples/demo.py                     4 步任务的完整演示

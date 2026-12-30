@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.4.0（上一行全部 + `Runner(max_workers=N)` 单机并行 DAG）
+> 优化：v0.4.1（上一行全部 + `Runner(max_workers=N)` 单机并行 DAG，有界在途 + O(N+E) 就绪队列）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -97,7 +97,7 @@
 
 > 这轮极限测试中修掉一个真问题：`lock_timeout>0` 的等待者原来在 `__init__` 就读了旧 state，等锁成功后会用旧状态重跑已完成步骤；现在 `Runner.run()` 拿到锁后重新 `load()`，等待者直接按 done/幂等跳过（3 进程实测只执行一遍）。
 
-## 五·六、单机并行 DAG 基准（v0.4.0，feat/parallel-dag）
+## 五·六、单机并行 DAG 基准（v0.4.1，feat/parallel-dag）
 
 | 场景 | 结果 |
 |---|---|
@@ -106,7 +106,8 @@
 | 1000 个独立小步骤（needs=[]，`max_workers=8`，fast 档 / 默认档） | fast 0.07s / 默认 2.88s（默认仍是每步 journal fsync 主导）；journal 1000 行完整 |
 | 混合 needs=None 步骤 | 仍严格串行（依赖全部前序），与 needs 步骤混用正常 |
 | 并行→顺序 / 顺序→并行 续跑 | key 完全一致，已完成步骤全部幂等跳过（测试覆盖） |
-| 并行失败恢复 / 并行 WAITING | 失败后停提交、等在跑收尾并记录已完成；恢复时只重跑失败与未执行步骤；WAITING 时等在跑收尾，approve 后已完成跳过（测试覆盖） |
+| 并行失败恢复 / 并行 WAITING | 有界在途：50 个独立步、workers=4、第 0 步失败时首次只执行 5 次调用（0 的 2 次尝试+1,2,3），未开始排队的步骤一个都没跑；恢复后只补跑剩余。WAITING 时首次只执行 4 步（在途上限），approve 后补跑剩余 47 步（测试覆盖） |
+| 并行极限 | 10000 独立步（workers=16，fast）0.67s，幂等复跑 0.25s；2000 步纯串行链（needs=prev）并行模式 0.24s vs 顺序模式 0.11s（纯串行链用 max_workers=1 更快）；5 层 ×10 步全连接 DAG 0.124s；64 workers × 100 步 × 0.05s → 0.12s |
 | 并行 trace/events 线程安全 | 3 worker 并发 retry/step_ok 写 trace/events，JSONL 全部可解析（测试覆盖） |
 | 并行缓存 | 并发 DAG + `cache=True` 跨 workdir 全部命中，tokens 记 0（测试覆盖） |
 

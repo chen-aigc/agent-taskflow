@@ -1100,3 +1100,69 @@ def test_parallel_cache_hits_across_workdirs(tmp_path):
     st2 = Runner(steps, tmp_path / "w2", cache_dir=cache, max_workers=3).run()
     assert st2.status == STATUS_DONE and calls == [], "并发 DAG 下同输入应全部命中缓存"
     assert st2.total_tokens() == 0
+
+
+def test_parallel_failure_stops_queued_steps(tmp_path):
+    """有界在途：一个步骤失败后，未开始排队的步骤不应被执行（最多 max_workers 个在途）。"""
+    import threading
+    import time
+
+    calls = []
+    lock = threading.Lock()
+    fail = {"on": True}
+
+    def mk(i):
+        def fn(payload):
+            with lock:
+                calls.append(i)
+            if i == 0 and fail["on"]:
+                raise RuntimeError("boom")
+            time.sleep(0.03)
+            return StepResult(data=i)
+        return fn
+
+    steps = [Step("s%02d" % i, mk(i), needs=[], retries=0) for i in range(50)]
+    d = tmp_path / "bounded"
+    st = Runner(steps, d, max_workers=4, fsync=False).run()
+    assert st.status == STATUS_FAILED and "boom" in st.error
+    assert len(calls) <= 4, "未开始的排队步骤不应执行：实际调用 %s" % sorted(calls)
+    first = set(calls)
+
+    calls.clear()
+    fail["on"] = False
+    st2 = Runner(steps, d, max_workers=4, fsync=False).run()
+    assert st2.status == STATUS_DONE and len(st2.steps) == 50
+    assert set(calls) == set(range(50)) - (first - {0}), "只补跑失败步骤与未开始步骤"
+
+
+def test_parallel_waiting_stops_queued_steps(tmp_path):
+    import threading
+    import time
+
+    calls = []
+    lock = threading.Lock()
+
+    def mk(i):
+        def fn(payload):
+            with lock:
+                calls.append(i)
+            if i == 0 and not payload.get("approved"):
+                return WAITING
+            time.sleep(0.02)
+            return StepResult(data=i)
+        return fn
+
+    steps = [Step("s%02d" % i, mk(i), needs=[]) for i in range(50)]
+    d = tmp_path / "waitq"
+    r = Runner(steps, d, max_workers=4, fsync=False)
+    st = r.run()
+    assert st.status == STATUS_WAITING and st.waiting_step == "s00"
+    assert len(calls) <= 4, "WAITING 后未开始排队的步骤不应执行"
+    first = set(calls)
+
+    calls.clear()
+    r2 = Runner(steps, d, max_workers=4, fsync=False)
+    r2.approve("ok")
+    st2 = r2.run()
+    assert st2.status == STATUS_DONE and len(st2.steps) == 50
+    assert set(calls) == set(range(50)) - (first - {0})

@@ -184,10 +184,14 @@ class Runner:
     def _run_parallel_locked(self):
         """单机并行 DAG：按 Step(needs) 依赖就绪即跑，ThreadPoolExecutor 控并发。
 
+        有界调度：最多 max_workers 个在途任务；依赖计数 + 就绪队列 O(N+E)；
+        失败/WAITING 后不再提交新步（只等在跑步骤收尾），不会把还没开始的排队的步骤跑完。
         语义与顺序模式一致：needs=None 的步骤依赖全部前序（仍串行）；needs=[...] 只依赖声明步骤；
         key 与顺序模式完全相同（顺序↔并行可以互相续跑）；journal/state 仍单写者（主线程处理结果），
         worker 只跑 step.fn 并写线程安全的 trace。
         """
+        from collections import deque
+
         st = self.state
         steps = self.steps
         n = len(steps)
@@ -208,14 +212,26 @@ class Runner:
         self.store.event("run_start", task=st.task_id, cursor=0, parallel=self.max_workers)
         ctx_fp = fingerprint({"context": self.context})
         deps = [self._deps_of(i) for i in range(n)]
+        dependents = [[] for _ in range(n)]
+        for i, ds in enumerate(deps):
+            for d in ds:
+                dependents[d].append(i)
+        indeg = [len(ds) for ds in deps]
+        ready = deque(i for i in range(n) if indeg[i] == 0)
         done_idx = set()
         pending = {}          # future -> (idx, key, payload)
-        pending_idx = set()
         prefix = [None] * (n + 1)
         prefix[0] = ctx_fp
         waiting = None        # (idx, payload)
         failed_error = None
         trace = self.trace
+
+        def mark_done(idx):
+            done_idx.add(idx)
+            for d in dependents[idx]:
+                indeg[d] -= 1
+                if indeg[d] == 0:
+                    ready.append(d)
 
         def chain_for(idx):
             j = 0
@@ -227,7 +243,7 @@ class Runner:
             return prefix[idx]
 
         def handle_done(idx, key, result, payload):
-            """处理一个已完成步骤；返回错误字符串（序列化失败）或 None；WAITING 记录到 waiting。"""
+            """处理一个已完成步骤；WAITING 记录到 waiting；返回错误字符串（序列化失败）或 None。"""
             nonlocal waiting
             step = steps[idx]
             if result is WAITING:
@@ -258,56 +274,51 @@ class Runner:
             trace.log("step_ok", step=step.name, tokens=sr.tokens, source=sr.source)
             return None
 
+        def inline_ready(idx, pool):
+            """就绪步骤先看能否直接跳过/命中缓存（命中则 mark_done 返回 True），否则提交线程池返回 False。"""
+            step = steps[idx]
+            payload = self._parallel_payload(st, idx)
+            if step.needs is None:
+                key = fingerprint({"step": step.name, "ctx": ctx_fp,
+                                   "prior": chain_for(idx)})
+            else:
+                key = self._parallel_key(st, idx, ctx_fp)
+            prev = st.steps.get(step.name) or {}
+            if prev.get("ok") and prev.get("key") == key:
+                self._clear_approval(st, step.name)
+                trace.log("skip_done", step=step.name, key=key)
+                mark_done(idx)
+                return True
+            if self.cache is not None and step.cache and self.cache.has(key):
+                cached = self.cache.get(key)
+                data_fp, data_text = _data_fp_and_text(cached)
+                entry = StepState(key=key, ok=True, data=cached, attempts=0,
+                                  tokens=0, cost_si=0, error="", ts=time.time(),
+                                  source="cache").__dict__
+                entry["data_fp"] = data_fp
+                self.store.append_step(step.name, entry, data_text=data_text)
+                st.steps[step.name] = entry
+                self._clear_approval(st, step.name)
+                self.store.event("step_ok", task=st.task_id, step=step.name,
+                                 tokens=0, cost_si=0, source="cache")
+                trace.log("cache_hit", step=step.name, key=key)
+                mark_done(idx)
+                return True
+            pending[pool.submit(self._execute, step, payload, key)] = (idx, key, payload)
+            return False
+
         with ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="taskflow") as pool:
             while True:
-                # 1) 把所有就绪步骤提交/内联跳过/命中缓存（只要没有失败或等待）
-                if failed_error is None and waiting is None:
-                    inline_changed = True
-                    while inline_changed:
-                        inline_changed = False
-                        for idx in range(n):
-                            if idx in done_idx or idx in pending_idx:
-                                continue
-                            if not all(d in done_idx for d in deps[idx]):
-                                continue
-                            step = steps[idx]
-                            payload = self._parallel_payload(st, idx)
-                            if step.needs is None:
-                                key = fingerprint({"step": step.name, "ctx": ctx_fp,
-                                                   "prior": chain_for(idx)})
-                            else:
-                                key = self._parallel_key(st, idx, ctx_fp)
-                            prev = st.steps.get(step.name) or {}
-                            if prev.get("ok") and prev.get("key") == key:
-                                done_idx.add(idx)
-                                self._clear_approval(st, step.name)
-                                trace.log("skip_done", step=step.name, key=key)
-                                inline_changed = True
-                                continue
-                            if self.cache is not None and step.cache and self.cache.has(key):
-                                cached = self.cache.get(key)
-                                data_fp, data_text = _data_fp_and_text(cached)
-                                entry = StepState(key=key, ok=True, data=cached, attempts=0,
-                                                  tokens=0, cost_si=0, error="", ts=time.time(),
-                                                  source="cache").__dict__
-                                entry["data_fp"] = data_fp
-                                self.store.append_step(step.name, entry, data_text=data_text)
-                                st.steps[step.name] = entry
-                                self._clear_approval(st, step.name)
-                                done_idx.add(idx)
-                                self.store.event("step_ok", task=st.task_id, step=step.name,
-                                                 tokens=0, cost_si=0, source="cache")
-                                trace.log("cache_hit", step=step.name, key=key)
-                                inline_changed = True
-                                continue
-                            pending[pool.submit(self._execute, step, payload, key)] = (idx, key, payload)
-                            pending_idx.add(idx)
-                # 2) 没有在跑的任务：决定完成/暂停/失败/死锁
+                # 1) 有界提交：就绪队列最多把空位填满；能跳过/缓存命中的直接内联处理（不占 worker）
+                while (failed_error is None and waiting is None and ready
+                       and len(pending) < self.max_workers):
+                    idx = ready.popleft()
+                    inline_ready(idx, pool)
+                # 2) 没有在跑任务：完成 / 暂停 / 失败 / 死锁
                 if not pending:
                     if failed_error is not None or waiting is not None or len(done_idx) == n:
                         break
-                    if any((i not in done_idx and all(d in done_idx for d in deps[i]))
-                           for i in range(n)):
+                    if ready:
                         continue
                     failed_error = "并行调度无可执行步骤（依赖未满足）"
                     break
@@ -315,7 +326,6 @@ class Runner:
                 finished, _ = wait(list(pending.keys()), return_when=FIRST_COMPLETED)
                 for fut in finished:
                     idx, key, payload = pending.pop(fut)
-                    pending_idx.discard(idx)
                     step = steps[idx]
                     try:
                         result = fut.result()
@@ -324,13 +334,16 @@ class Runner:
                             failed_error = "%s: %s" % (step.name, str(exc)[:300])
                             trace.log("step_fail", step=step.name, error=failed_error)
                         continue
+                    if result is WAITING:
+                        handle_done(idx, key, result, payload)   # 不 mark_done，等待人工后重跑该步
+                        continue
                     err = handle_done(idx, key, result, payload)
                     if err:
                         if failed_error is None:
                             failed_error = err
                         trace.log("step_fail", step=step.name, error=err)
                         continue
-                    done_idx.add(idx)
+                    mark_done(idx)
 
         # 4) 收尾
         if failed_error is None and waiting is None and len(done_idx) < n:

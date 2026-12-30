@@ -1,7 +1,7 @@
 # taskflow —— 通用 Agent 运行时（单机版）
 
 > 把「多步任务 + 崩溃恢复 + 重试 + 降级 + 人工确认 + 成本记账 + 轨迹」抽成 **零依赖的公共设施**。
-> 约 1,320 行纯 Python（标准库），一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
+> 约 1,330 行纯 Python（标准库），一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
 
 > 📦 独立包名：`agent-taskflow`，导入名：`taskflow`。
 > 源自 [manju-pipeline](https://github.com/chen-aigc/manju-pipeline) 的 `core/taskflow`（漫剧管线与狼人杀多 Agent 实验台共用）。
@@ -29,7 +29,7 @@
 
 ## 特性
 
-- **纯标准库**：`cache.py / state.py / trace.py / runner.py`，约 1,320 行，无第三方依赖
+- **纯标准库**：`cache.py / state.py / trace.py / runner.py`，约 1,330 行，无第三方依赖
 - **状态机极小**：`pending → running → done / waiting / failed`，没有玄学
 - **崩溃安全**：`state.json`（任务级小字段）原子写；每步结果追加进 `steps.jsonl` journal（一行 fsync，只追加不重写）；journal 尾部半行忽略，坏 `state.json` 当作没有状态不抛异常
 - **幂等**：同输入重跑已完成步骤直接跳过；输入变了自动重跑
@@ -83,7 +83,7 @@ r.run()                # → done
 
 完整可跑示例：`python examples/demo.py`（重试 → 暂停 → 人工确认 → 新 Runner 从磁盘恢复 → 再跑零调用）。
 
-## 行为保证（都有测试钉死，53 个用例）
+## 行为保证（都有测试钉死，55 个用例）
 
 | 场景 | 行为 |
 |---|---|
@@ -104,7 +104,7 @@ r.run()                # → done
 | `fsync` 参数 | 默认 `fsync=True`：step journal / state.json / compact 落盘（掉电安全）；`fsync=False`：不调 `os.fsync`，进程被杀仍可恢复，掉电可能丢尾部/重跑 |
 | `Step(needs=[...])` | 只把指定前序步骤结果放进 prior；校验必须是前面的已知步骤（禁止自引用/前向引用/重复/字符串单值）；`needs=None` 保持旧行为 |
 | 并行 DAG（`max_workers>1`） | 依赖全部就绪才执行；同时最多 `max_workers` 个步骤在跑；join 步骤等齐所有依赖；`needs=None` 步骤仍串行；键与顺序模式相同可互相续跑 |
-| 并行失败/等待 | 某步抛异常后不再提交新步骤，等在跑步骤收尾并记录已完成结果，最终 `failed`；WAITING 时等在跑步骤收尾后暂停，`approve()` 后已完成步骤跳过、只补跑等待/未跑步骤 |
+| 并行失败/等待 | 有界在途（最多 `max_workers` 个在跑，其余留在就绪队列）；某步抛异常/返回 WAITING 后不再提交新步骤，只等在跑步骤收尾并记录已完成；恢复/approve 后已完成跳过、只补跑失败/等待/未开始步骤 |
 | workdir 并发 | 跑的过程中持有 OS 独占锁；第二个 Runner `run()` 立即 `RuntimeError`；完成/WAITING/失败后释放，进程崩溃由 OS 释放 |
 | events 裁剪 | `RunStore.trim_events(keep_last=N)` 流式保留最近 N 条并原子重写（可选手动调用，不自动删） |
 | 新任务格式（`key_scheme=2`） | `state.json` 只存任务级字段；每步数据追加进 `steps.jsonl`（含 data/data_fp）；加载时重放 journal（尾部半行跳过），增量指纹链 |
@@ -112,12 +112,12 @@ r.run()                # → done
 | 旧任务格式（无 `key_scheme`） | 按 scheme=1 处理：旧 key 算法 + 内联 `state.json`，升级不强制重跑；新增步骤照常执行 |
 
 ```bash
-python -m pytest tests -q      # 53 passed
+python -m pytest tests -q      # 55 passed
 ```
 
 ## 性能（2026-12-30 优化前后实测）
 
-同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.4.0：
+同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.4.1：
 
 | 负载 | 优化前 | 默认（fsync=True） | 极致档（fsync=False） |
 |---|---:|---:|---:|
@@ -161,7 +161,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 1,320 行） |
+| 学习/维护成本 | 高 | 中 | 低（约 1,330 行） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 本包够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已隔离在 `Runner` 后面。
 
@@ -197,7 +197,7 @@ taskflow/
 │  ├─ state.py        TaskState / RunStore / 原子写 / 状态常量
 │  ├─ cache.py        指纹 / Cache
 │  └─ trace.py        Trace（JSONL）
-├─ tests/test_runtime.py   53 个用例
+├─ tests/test_runtime.py   55 个用例
 ├─ examples/demo.py        4 步演示（重试/人工/续跑/幂等）
 ├─ docs/design.md          设计说明（一页讲清）
 ├─ docs/performance.md     性能优化前后对比 / 上限与边界 / 复现方法
@@ -211,5 +211,5 @@ taskflow/
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
-- 状态格式（v0.4.0）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG。
+- 状态格式（v0.4.1）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列）。
 - 许可：MIT。
