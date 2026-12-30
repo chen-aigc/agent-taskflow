@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """任务状态与持久化：状态文件 + 事件日志。
 
 状态机（刻意保持极小）：
@@ -181,6 +181,39 @@ class RunStore:
         for entry in steps.values():
             entry["_journaled"] = True
         return steps
+
+    def compact(self, state=None):
+        """压缩 journal：每个步骤只保留最新一行（原子重写）。
+
+        - Runner 在任务 DONE 时自动调用，因此「改输入反复重跑」的磁盘增长会被收尾压回最小；
+        - 也可以手动调用：`RunStore(workdir).compact()`（不传 state 时按 journal 最后一行去重）。
+        - 只压缩 journal，不动 state.json / events.jsonl；单写者前提下使用。
+        - 若 journal 里每个步骤本来就只有一行（刚跑完一次/幂等复跑），直接跳过重写（compacted=False），
+          所以「大结果 + 反复幂等复跑」不会每次 DONE 都重写整份数据。
+        返回 {"steps": 保留步数, "before": 原字节数, "after": 压缩后字节数, "compacted": 是否重写}。
+        """
+        before = self.steps_log_path.stat().st_size if self.steps_log_path.exists() else 0
+        if state is not None and getattr(state, "key_scheme", 1) == 2:
+            entries = {}
+            for name, entry in (state.steps or {}).items():
+                if isinstance(entry, dict):
+                    entries[name] = {k: v for k, v in entry.items() if k != "_journaled"}
+        else:
+            entries = {name: {k: v for k, v in e.items() if k != "_journaled"}
+                       for name, e in self._replay_steps().items()}
+        lines_count = None
+        if self.steps_log_path.exists():
+            with self.steps_log_path.open("rb") as fh:
+                lines_count = sum(1 for _ in fh)
+        if lines_count == len(entries):
+            # 已经是一步一行（没有重复行），无需重写——省掉大结果的重复落盘
+            return {"steps": len(entries), "before": before, "after": before, "compacted": False}
+        lines = [json.dumps({"name": name, "state": entry}, ensure_ascii=False) + "\n"
+                 for name, entry in entries.items()]
+        text = "".join(lines)
+        _atomic_write_text(self.steps_log_path, text)
+        after = self.steps_log_path.stat().st_size if self.steps_log_path.exists() else 0
+        return {"steps": len(entries), "before": before, "after": after, "compacted": True}
 
     def load(self):
         if not self.state_path.exists():

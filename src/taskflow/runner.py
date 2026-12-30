@@ -239,6 +239,13 @@ class Runner:
         st.approved_step = ""
         st.waiting_input = {}
         self.store.save(st)
+        if scheme == 2:
+            try:
+                info = self.store.compact(st)
+                self.trace.log("compact", steps=info.get("steps"),
+                               before=info.get("before"), after=info.get("after"))
+            except Exception as exc:  # noqa: BLE001  压缩只是收尾优化，失败不影响任务结果
+                self.trace.log("compact_error", error=str(exc)[:200])
         self.store.event("done", task=st.task_id,
                          tokens=st.total_tokens(), cost_si=st.total_cost_si())
         self.trace.log("done", tokens=st.total_tokens(), cost_si=st.total_cost_si())

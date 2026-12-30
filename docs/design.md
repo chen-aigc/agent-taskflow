@@ -74,6 +74,7 @@ r.run()                    # → done
 缓存                 Step(cache=True)+cache_dir：同输入跨 workdir 命中，tokens 记 0、source=cache；默认关闭
 进程被杀            下次 new Runner(...).run() 从 state.json 恢复
 恢复（scheme=2）    从 0 重扫：journal 里已有且 key 一致的步骤跳过；journal 尾部半行忽略
+收尾压缩（DONE）    自动 compact：每步只留最后一行；无重复行则跳过重写（大结果不重复写）；可手动 RunStore.compact()
 性能                 1600 步×1KB：39s → 6.9s；800 步幂等复跑：17s → 0.1s（详见 performance.md）
 状态损坏/类型不对    当作没有状态；步骤 data 不可 JSON 化记 failed（不把状态留在 running）
 ```
@@ -112,7 +113,7 @@ r.run()                    # → done
 · 不做单步超时 —— 交给 LLM client / 外部任务自己处理
 · state.json 不是数据库 —— 单写者、单任务目录；多人并发要换存储
 · 新任务（key_scheme=2）用 steps.jsonl 追加 journal + 增量指纹链；旧任务保持旧格式兼容（旧格式仍 O(N²)）
-· journal 只追加不压缩：同一步重跑会追加新行，加载时最后一行生效
+· journal 只追加：同一步重跑追加新行、加载最后一行生效；DONE 自动 compact 压回每步一行，运行中途可手动 compact
 ```
 
 ## 八、已接过的业务（示例）
@@ -143,7 +144,7 @@ src/taskflow/runner.py     Step / Runner / StepResult / WAITING
 src/taskflow/state.py      TaskState / RunStore（state.json 原子写 + steps.jsonl 追加 journal）
 src/taskflow/cache.py      Cache（含旧格式兼容）
 src/taskflow/trace.py      Trace（JSONL 轨迹）
-tests/test_runtime.py                27 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存/journal/旧格式兼容
+tests/test_runtime.py                30 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存/journal/compact/旧格式兼容
 benchmarks/bench.py                  同一负载基准（基线 commit 6b26899 vs 当前）
 docs/performance.md                  优化前后对比、剩余上限、复现方法
 examples/demo.py                     4 步任务的完整演示

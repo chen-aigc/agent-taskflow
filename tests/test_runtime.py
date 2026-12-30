@@ -491,3 +491,70 @@ def test_journal_partial_tail_line_is_ignored(tmp_path):
     calls = []
     st2 = Runner([Step("a", a), Step("b", b), Step("c", lambda p: calls.append(1) or StepResult(data="C"))], tmp_path).run()
     assert st2.status == STATUS_DONE and calls == [1]
+
+
+def test_done_auto_compacts_journal(tmp_path):
+    """改输入重跑后：DONE 自动把 journal 压回每步一行，只留最新结果。"""
+    def mk(tag):
+        def fn(payload):
+            return StepResult(data={"tag": tag, "v": payload["context"]["v"], "pad": "x" * 200})
+        return fn
+
+    steps = [Step("a", mk("a")), Step("b", mk("b"))]
+    Runner(steps, tmp_path, context={"v": 1}).run()
+    assert len((tmp_path / "steps.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+    Runner(steps, tmp_path, context={"v": 2}).run()
+    lines = [json.loads(l) for l in (tmp_path / "steps.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(lines) == 2, "两次完整运行后 DONE 压缩为每步一行，而不是 4 行"
+    by_name = {r["name"]: r["state"] for r in lines}
+    assert by_name["a"]["data"]["v"] == 2 and by_name["b"]["data"]["v"] == 2
+    loaded = RunStore(tmp_path).load()
+    assert loaded.steps["a"]["data"]["v"] == 2 and loaded.steps["b"]["data"]["v"] == 2
+
+
+def test_compact_manual_dedupes_latest(tmp_path):
+    def a(payload):
+        return StepResult(data="A1")
+
+    def b(payload):
+        return StepResult(data="B1")
+
+    Runner([Step("a", a), Step("b", b)], tmp_path).run()
+    # 模拟 journal 里已有同一步骤的旧行（比如上次重跑追加但还没到 DONE 就压缩）
+    with (tmp_path / "steps.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"name": "a", "state": {"key": "old", "ok": True, "data": "A0"}}) + "\n")
+        fh.write(json.dumps({"name": "b", "state": {"key": "new", "ok": True, "data": "B2"}}) + "\n")
+    assert len((tmp_path / "steps.jsonl").read_text(encoding="utf-8").splitlines()) == 4
+    info = RunStore(tmp_path).compact()
+    assert info["steps"] == 2 and info["after"] < info["before"]
+    lines = [json.loads(l) for l in (tmp_path / "steps.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(lines) == 2
+    loaded = RunStore(tmp_path).load()
+    assert loaded.steps["a"]["data"] == "A0" and loaded.steps["b"]["data"] == "B2"
+
+
+def test_compact_on_empty_dir_and_waiting_state(tmp_path):
+    from taskflow import RunStore
+
+    info = RunStore(tmp_path / "empty").compact()
+    assert info["steps"] == 0 and info["before"] == 0 and info["after"] == 0
+    assert RunStore(tmp_path / "empty").load() is None
+
+    def a(payload):
+        return StepResult(data="A")
+
+    def gate(payload):
+        return WAITING if not payload.get("approved") else StepResult(data="G")
+
+    d = tmp_path / "wait"
+    r = Runner([Step("a", a), Step("gate", gate)], d)
+    st = r.run()
+    assert st.status == STATUS_WAITING
+    assert len((d / "steps.jsonl").read_text(encoding="utf-8").splitlines()) == 1   # 只有 a
+    # 等待期间手动压缩（不传 state）：已完成步骤仍在，任务仍可继续
+    RunStore(d).compact()
+    st2 = Runner([Step("a", a), Step("gate", gate)], d)
+    assert st2.approve("ok") is True
+    st3 = st2.run()
+    assert st3.status == STATUS_DONE and st3.steps["gate"]["data"] == "G"
+    assert len((d / "steps.jsonl").read_text(encoding="utf-8").splitlines()) == 2
