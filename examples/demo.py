@@ -58,7 +58,7 @@ def step_publish(payload):
 def steps():
     return [
         Step("plan", step_plan),
-        Step("draft", step_draft, retries=3),
+        Step("draft", step_draft, retries=3, cache=True),
         Step("review", step_review),
         Step("publish", step_publish),
     ]

@@ -75,12 +75,15 @@ class Cache:
         if key in self.data:
             return
         row = {"k": key, "v": value, "t": int(tokens or 0), "ts": int(time.time())}
-        self.data[key] = row
+        # 先序列化/落盘，成功后再更新内存：之前先写 self.data，
+        # 值不可 JSON 化时会抛异常但内存里已经留下“命中”，重启后却消失。
+        line = json.dumps(row, ensure_ascii=False) + "\n"
         if self._fh is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._fh = self.path.open("a", encoding="utf-8")
-        self._fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        self._fh.write(line)
         self._fh.flush()
+        self.data[key] = row
 
     def close(self):
         if self._fh is not None:

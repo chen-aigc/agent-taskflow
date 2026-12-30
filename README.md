@@ -36,7 +36,7 @@
 - **重试 / 降级**：`Step(name, fn, retries=3, fallback=...)`
 - **人工确认**：步骤返回 `WAITING`；`approve(note)` 后从该步继续
 - **成本内建**：`StepResult(tokens=..., cost_si=...)`；任务级 `total_tokens() / total_cost_si()`；金额用整数（1 元 = 100 万微元），避免浮点误差
-- **缓存**：`Cache` 按输入指纹缓存结果（兼容旧格式 `{"h": 指纹, "r": 结果}`）
+- **缓存**：`Step(..., cache=True)` 的步骤，`Runner(cache_dir=...)` 会按输入指纹自动命中缓存（跨 workdir / 状态丢失后也能复用；命中时 tokens 记 0、`source="cache"`；**默认不缓存**，有副作用或人工确认的步骤不要开；fallback 结果不缓存）
 - **轨迹**：`Trace` 写 JSONL；`RunStore.events()` 读事件流
 
 ## 安装
@@ -68,7 +68,7 @@ def review(payload):
 
 steps = [
     Step("plan", plan),
-    Step("draft", draft, retries=3),             # 失败重试 3 次
+    Step("draft", draft, retries=3, cache=True), # 失败重试 3 次；cache=True 才走缓存
     Step("review", review),                      # 人工确认
 ]
 r = Runner(steps, workdir="runs/task-1", cache_dir="runs/task-1/cache")
@@ -79,7 +79,7 @@ r.run()                # → done
 
 完整可跑示例：`python examples/demo.py`（重试 → 暂停 → 人工确认 → 新 Runner 从磁盘恢复 → 再跑零调用）。
 
-## 行为保证（都有测试钉死，10 个用例）
+## 行为保证（都有测试钉死，23 个用例）
 
 | 场景 | 行为 |
 |---|---|
@@ -87,12 +87,17 @@ r.run()                # → done
 | 输入变了 | 自动重跑（不复用过期结果） |
 | 步骤抛异常 | 按 `retries` 重试；仍失败走 `fallback`；没有 → `failed` |
 | 返回 `WAITING` | 状态落盘并退出；`approve()` 后从该步继续 |
+| 多个 `WAITING` 步骤 | 批准只对“当时等待的那一步”生效，后续步骤仍需各自确认（`approved/note` 不会往下传染） |
 | 进程被杀 | 下次 `new Runner(...).run()` 从 `state.json` 恢复 |
 | `state.json` 损坏 | 当作没有状态，不抛异常 |
 | 崩溃在写一半 | 原子写，旧文件/新文件二者其一 |
+| `state.json` 字段类型不对 | 当作没有状态（不会让 Runner 抛 TypeError/AttributeError）；未知字段忽略 |
+| 步骤结果/上下文不可 JSON 化 | `Runner` 初始化时明确报错；步骤结果不可序列化记 `failed`，状态不会停在 running |
+| 重名步骤 | `Runner` 初始化直接抛 `ValueError` |
+| 缓存（`Step(cache=True)` + `cache_dir`） | 同输入跨 workdir 命中；命中 `tokens=0, source="cache"`；fallback 不缓存；默认关闭 |
 
 ```bash
-python -m pytest tests -q      # 10 passed
+python -m pytest tests -q      # 23 passed
 ```
 
 ## 状态机
@@ -135,6 +140,10 @@ pending ──run()──> running ──全部步骤完成──> done
 - 不支持跨机器调度 —— 需要时换框架，不硬造；
 - 不做单步超时 —— 交给 LLM client / 外部任务自己处理；
 - `state.json` 不是数据库 —— 单写者、单任务目录；多人并发要换存储。
+- 缓存只按“输入指纹”命中，**不含代码版本**：改了步骤实现且输入没变时会命中旧缓存；升级步骤逻辑请换 `cache_dir` 或清掉缓存文件。
+- 缓存是选配：只有 `Step(..., cache=True)` 的纯/幂等步骤会被缓存；`fallback` 结果不缓存（否则以后永远不再试主路径）。
+- 成本 `total_tokens() / total_cost_si()` 是**当前各步骤结果之和**（缓存命中计 0），不是跨多次重跑的历史累计；历史花费看 `events.jsonl` 里各次 `step_ok`。
+- `StepResult(ok=False)` 只记录失败标记，不会中断流程；要重试/降级/终止请抛异常。
 
 ## 已被谁用过
 
@@ -151,7 +160,7 @@ taskflow/
 │  ├─ state.py        TaskState / RunStore / 原子写 / 状态常量
 │  ├─ cache.py        指纹 / Cache
 │  └─ trace.py        Trace（JSONL）
-├─ tests/test_runtime.py   10 个用例
+├─ tests/test_runtime.py   23 个用例
 ├─ examples/demo.py        4 步演示（重试/人工/续跑/幂等）
 ├─ docs/design.md          设计说明（一页讲清）
 ├─ pyproject.toml

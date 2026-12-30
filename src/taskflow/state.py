@@ -50,6 +50,7 @@ class TaskState:
     cursor: int = 0                       # 当前执行到第几步
     steps: dict = field(default_factory=dict)   # name -> StepState(as dict)
     waiting_step: str = ""                # 人工确认卡在哪一步
+    approved_step: str = ""               # 刚被人工批准、还在等它执行完的那一步（批准只对这一生效）
     waiting_input: dict = field(default_factory=dict)
     tokens: int = 0
     cost_si: int = 0
@@ -62,16 +63,44 @@ class TaskState:
 
     @classmethod
     def from_dict(cls, raw):
-        d = dict(raw or {})
-        d.setdefault("task_id", "")
-        d.setdefault("status", STATUS_PENDING)
-        d.setdefault("cursor", 0)
-        d.setdefault("steps", {})
-        d.setdefault("waiting_step", "")
-        d.setdefault("waiting_input", {})
-        d.setdefault("tokens", 0)
-        d.setdefault("cost_si", 0)
-        d.setdefault("error", "")
+        """从 JSON 对象恢复 TaskState；形状/类型不合法抛 ValueError（RunStore.load 会当作没有状态）。
+
+        2026-12-30：之前只挡 JSON 解析错误，合法 JSON 但 cursor 是字符串 / steps 是列表
+        会让 Runner.run() 抛 TypeError/AttributeError。现在做字段校验，未知字段忽略（向后兼容）。
+        """
+        if not isinstance(raw, dict):
+            raise ValueError("state 必须是 JSON 对象")
+        d = {
+            "task_id": raw.get("task_id", ""),
+            "status": raw.get("status", STATUS_PENDING),
+            "cursor": raw.get("cursor", 0),
+            "steps": raw.get("steps", {}),
+            "waiting_step": raw.get("waiting_step", ""),
+            "approved_step": raw.get("approved_step", ""),
+            "waiting_input": raw.get("waiting_input", {}),
+            "tokens": raw.get("tokens", 0),
+            "cost_si": raw.get("cost_si", 0),
+            "error": raw.get("error", ""),
+            "created": raw.get("created", time.time()),
+            "updated": raw.get("updated", time.time()),
+        }
+        if d["status"] not in (STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING, STATUS_DONE, STATUS_FAILED):
+            raise ValueError("未知任务状态：%r" % (d["status"],))
+        if isinstance(d["cursor"], bool) or not isinstance(d["cursor"], int) or d["cursor"] < 0:
+            raise ValueError("cursor 必须是非负整数")
+        if not isinstance(d["steps"], dict) or not all(isinstance(v, dict) for v in d["steps"].values()):
+            raise ValueError("steps 必须是 {步骤名: 步骤状态对象}")
+        for key in ("task_id", "waiting_step", "approved_step", "error"):
+            if not isinstance(d[key], str):
+                raise ValueError("%s 必须是字符串" % key)
+        if not isinstance(d["waiting_input"], dict):
+            raise ValueError("waiting_input 必须是对象")
+        for key in ("tokens", "cost_si"):
+            if isinstance(d[key], bool) or not isinstance(d[key], int):
+                raise ValueError("%s 必须是整数" % key)
+        for key in ("created", "updated"):
+            if isinstance(d[key], bool) or not isinstance(d[key], (int, float)):
+                raise ValueError("%s 必须是数字" % key)
         return cls(**d)
 
     def total_tokens(self) -> int:

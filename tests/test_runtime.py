@@ -6,8 +6,11 @@
     或者跳过逻辑有 bug，表现是「重复执行/漏执行」—— 这类问题在生产里
     就是重复扣费或数据错乱，必须用测试钉死。
 """
+import json
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -174,3 +177,204 @@ def test_cache_and_trace(tmp_path):
     s = t.summary()
     assert s["steps"] == 1 and s["retries"] == 1 and s["cache_hits"] == 1
     t.close()
+
+
+# --------------------------------------------------------------------------
+# 2026-12-30 边界/缺陷回归：审批隔离、state 校验、缓存接通、输入契约
+# --------------------------------------------------------------------------
+def test_approval_does_not_leak_to_next_gate(tmp_path):
+    """两个都要人工确认的步骤：批准 gate1 不能把 gate2 一起放行。"""
+    calls = []
+
+    def gate(name):
+        def fn(payload):
+            calls.append((name, payload.get("approved"), payload.get("note")))
+            if not payload.get("approved"):
+                return WAITING
+            return StepResult(data=name + "-ok")
+        return fn
+
+    steps = [Step("gate1", gate("gate1")), Step("gate2", gate("gate2"))]
+    r = Runner(steps, tmp_path)
+    assert r.run().status == STATUS_WAITING
+    assert r.approve("第一次确认") is True
+    st = r.run()
+    assert st.status == STATUS_WAITING
+    assert st.waiting_step == "gate2"
+    assert calls[-1] == ("gate2", False, ""), "gate2 不应收到 gate1 的 approved/note"
+
+    r2 = Runner(steps, tmp_path)
+    assert r2.approve("第二次确认") is True
+    st = r2.run()
+    assert st.status == STATUS_DONE
+    gate2_calls = [c for c in calls if c[0] == "gate2"]
+    assert gate2_calls[-1] == ("gate2", True, "第二次确认")
+
+
+def test_approve_event_records_step_name(tmp_path):
+    r = Runner([Step("confirm", lambda p: WAITING)], tmp_path)
+    assert r.run().status == STATUS_WAITING
+    assert r.approve("同意") is True
+    ev = [e for e in RunStore(tmp_path).events() if e.get("event") == "approve"]
+    assert ev and ev[0]["step"] == "confirm" and ev[0]["note"] == "同意"
+    tr = [row for row in r.trace.rows if row.get("event") == "approve"]
+    assert tr and tr[0]["step"] == "confirm"
+
+
+def test_approval_clears_after_done_and_new_step_not_approved(tmp_path):
+    def gate(payload):
+        return WAITING if not payload.get("approved") else StepResult(data="ok")
+
+    def after(payload):
+        return StepResult(data={"approved": payload.get("approved"), "note": payload.get("note")})
+
+    r = Runner([Step("gate", gate)], tmp_path)
+    r.run()
+    r.approve("ok")
+    assert r.run().status == STATUS_DONE
+    st = Runner([Step("gate", gate), Step("after", after)], tmp_path).run()
+    assert st.status == STATUS_DONE
+    assert st.steps["after"]["data"] == {"approved": False, "note": ""}
+
+
+def test_approval_clears_after_failure(tmp_path):
+    """批准后该步失败 → 审批消息不残留；重试该步时必须重新等人工确认。"""
+    fail = {"on": True}
+
+    def gate1(payload):
+        return WAITING if not payload.get("approved") else StepResult(data="g1")
+
+    def gate2(payload):
+        if fail["on"]:
+            raise RuntimeError("下游失败")
+        return WAITING if not payload.get("approved") else StepResult(data="g2")
+
+    steps = [Step("gate1", gate1), Step("gate2", gate2, retries=0)]
+    r = Runner(steps, tmp_path)
+    assert r.run().status == STATUS_WAITING
+    r.approve("g1-ok")
+    assert r.run().status == STATUS_FAILED
+    fail["on"] = False
+    st = Runner(steps, tmp_path).run()
+    assert st.status == STATUS_WAITING
+    assert st.waiting_step == "gate2"
+
+
+def test_state_wrong_types_do_not_crash_runner(tmp_path):
+    store = RunStore(tmp_path)
+    for raw in ({"cursor": "abc"}, {"steps": []}, {"status": "weird"}, {"waiting_input": []}):
+        store.state_path.write_text(json.dumps(raw), encoding="utf-8")
+        assert store.load() is None, raw
+        calls = []
+        st = Runner([Step("a", lambda p: calls.append(1) or StepResult(data=1))], tmp_path).run()
+        assert st.status == STATUS_DONE and calls == [1]
+
+
+def test_state_unknown_field_is_ignored_not_reset(tmp_path):
+    store = RunStore(tmp_path)
+    store.state_path.write_text(json.dumps(
+        {"task_id": "t9", "status": "running", "cursor": 0, "steps": {}, "future_field": 123}),
+        encoding="utf-8")
+    st = store.load()
+    assert st is not None and st.task_id == "t9"
+    assert not hasattr(st, "future_field")
+
+
+def test_duplicate_step_names_rejected(tmp_path):
+    with pytest.raises(ValueError):
+        Runner([Step("a", lambda p: StepResult(data=1)), Step("a", lambda p: StepResult(data=2))], tmp_path)
+    with pytest.raises(ValueError):
+        Runner([Step("", lambda p: StepResult(data=1))], tmp_path)
+
+
+def test_nonserializable_context_rejected_at_init(tmp_path):
+    with pytest.raises(ValueError):
+        Runner([Step("a", lambda p: StepResult(data=1))], tmp_path, context={"bad": {1, 2}})
+
+
+def test_nonserializable_step_data_marks_failed_not_crash(tmp_path):
+    called = []
+
+    def bad(payload):
+        return StepResult(data={1, 2}, error="集合不是 JSON")
+
+    def after(payload):
+        called.append("after")
+        return StepResult(data=1)
+
+    st = Runner([Step("bad", bad), Step("after", after)], tmp_path).run()
+    assert st.status == STATUS_FAILED
+    assert "JSON" in st.error
+    assert called == []
+    disk = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert disk["status"] == "failed"
+    assert disk["cursor"] == 0
+
+
+def test_runner_cache_hit_across_workdirs(tmp_path):
+    calls = []
+
+    def expensive(payload):
+        calls.append(payload["context"]["v"])
+        return StepResult(data={"v": payload["context"]["v"]}, tokens=100, source="llm")
+
+    steps = [Step("expensive", expensive, cache=True)]
+    cache = str(tmp_path / "cache.jsonl")
+    st1 = Runner(steps, tmp_path / "w1", context={"v": 1}, cache_dir=cache).run()
+    r2 = Runner(steps, tmp_path / "w2", context={"v": 1}, cache_dir=cache,
+                trace_path=str(tmp_path / "trace2.jsonl"))
+    st2 = r2.run()
+    assert calls == [1], "第二个 workdir 同输入应命中缓存，不再调用"
+    assert st2.status == STATUS_DONE
+    assert st2.steps["expensive"]["source"] == "cache"
+    assert st2.steps["expensive"]["data"] == {"v": 1}
+    assert st2.total_tokens() == 0, "缓存命中本次没有真实花费"
+    assert r2.trace.summary()["cache_hits"] == 1
+    assert st1.total_tokens() == 100
+
+    st3 = Runner(steps, tmp_path / "w3", context={"v": 2}, cache_dir=cache).run()
+    assert calls == [1, 2]
+    assert st3.steps["expensive"]["source"] == "llm"
+    assert st3.total_tokens() == 100
+
+
+def test_cache_must_be_opted_in_per_step(tmp_path):
+    calls = []
+
+    def fn(payload):
+        calls.append(1)
+        return StepResult(data=1, tokens=10)
+
+    cache = str(tmp_path / "c.jsonl")
+    Runner([Step("x", fn)], tmp_path / "w1", cache_dir=cache).run()
+    Runner([Step("x", fn)], tmp_path / "w2", cache_dir=cache).run()
+    assert calls == [1, 1], "默认不缓存（避免有副作用/人工步骤被跳过）"
+    assert not Path(cache).exists()
+
+
+def test_fallback_result_is_not_cached(tmp_path):
+    calls = {"main": 0, "fallback": 0}
+
+    def main(payload):
+        calls["main"] += 1
+        raise RuntimeError("no")
+
+    def fb(payload):
+        calls["fallback"] += 1
+        return StepResult(data="fallback")
+
+    steps = [Step("x", main, retries=0, fallback=fb, cache=True)]
+    cache = str(tmp_path / "c.jsonl")
+    st1 = Runner(steps, tmp_path / "w1", cache_dir=cache).run()
+    st2 = Runner(steps, tmp_path / "w2", cache_dir=cache).run()
+    assert st1.status == STATUS_DONE and st2.status == STATUS_DONE
+    assert calls == {"main": 2, "fallback": 2}, "降级结果不应被缓存（不然以后永远不再试主路径）"
+    assert st2.steps["x"]["source"] == "fallback"
+
+
+def test_cache_put_failure_does_not_dirty_memory(tmp_path):
+    c = Cache(tmp_path / "c.jsonl")
+    with pytest.raises(TypeError):
+        c.put("k", {1, 2})
+    assert not c.has("k") and c.get("k") is None
+    c.close()

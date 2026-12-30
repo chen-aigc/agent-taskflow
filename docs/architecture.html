@@ -47,7 +47,7 @@
 <div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 400 行 · 一个目录就是数据库 · 重试 / 降级 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
 <div class="meta">
   <div><b>github.com/chen-aigc/agent-taskflow</b> · Python ≥ 3.9 · MIT</div>
-  <div><b>0 第三方依赖</b> · 4 个模块 · 10 个测试（pytest）· 状态机 5 态</div>
+  <div><b>0 第三方依赖</b> · 4 个模块 · 23 个测试（pytest）· 状态机 5 态</div>
 </div>
 
 <!-- ① 调用方 -->
@@ -165,14 +165,14 @@
   <div class="card sm" style="left:24px;top:224px;width:520px;height:150px;--ac:var(--ac-mod);">
     <h3>cache.py <small>80 行 · 幂等缓存</small></h3>
     <div class="l">· <span class="k">fingerprint(value)</span>：输入指纹（稳定、与顺序无关）</div>
-    <div class="l">· Cache：按输入指纹缓存贵调用；<span class="k">get / has / put / stats / close</span></div>
+    <div class="l">· Cache：按输入指纹缓存贵调用；<span class="k">Step(cache=True)</span> 时 Runner 自动 get/put</div>
     <div class="l">· 兼容旧格式 <span class="k">{"h": 指纹, "r": 结果}</span>；<span class="k">cache_dir=None</span> 时不启用</div>
-    <div class="l">· 每个任务自己的 cache 目录</div>
+    <div class="l">· 默认关闭；fallback 不缓存；命中记 tokens=0 / source=cache</div>
   </div>
   <div class="card sm" style="left:564px;top:224px;width:508px;height:150px;--ac:var(--ac-mod);">
     <h3>trace.py <small>49 行 · 轨迹</small></h3>
     <div class="l">· Trace：JSONL 轨迹；<span class="k">log(event, **fields)</span> / <span class="k">summary()</span></div>
-    <div class="l">· 记录：skip_done / retry / fallback / wait / approve / step_ok / done</div>
+    <div class="l">· 记录：skip_done / retry / fallback / wait / approve / step_ok / cache_hit / done</div>
     <div class="l">· 与 events.jsonl 的区别：events 是给业务/审计的事件流，trace 是调试细节</div>
   </div>
 </div>

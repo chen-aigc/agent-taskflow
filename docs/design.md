@@ -54,7 +54,7 @@ def review(payload):
 
 steps = [
     Step("plan", lambda p: StepResult(data={"shots": 4})),
-    Step("draft", draft, retries=3),              # 失败重试 3 次
+    Step("draft", draft, retries=3, cache=True),  # 失败重试 3 次；cache=True 才走缓存
     Step("review", review),                       # 人工确认
 ]
 
@@ -70,8 +70,10 @@ r.run()                    # → done
 同输入重跑          已完成的步骤直接跳过（幂等），不重复扣费
 输入变了            自动重跑（不会复用过期结果）
 步骤抛异常          按 retries 重试；仍失败则走 fallback；没有 fallback → failed
-返回 WAITING        状态落盘并退出；approve() 后从该步继续
+返回 WAITING        状态落盘并退出；approve() 后从该步继续（批准只对这一步生效，不传染后续步骤）
+缓存                 Step(cache=True)+cache_dir：同输入跨 workdir 命中，tokens 记 0、source=cache；默认关闭
 进程被杀            下次 new Runner(...).run() 从 state.json 恢复
+状态损坏/类型不对    当作没有状态；步骤 data 不可 JSON 化记 failed（不把状态留在 running）
 ```
 
 ## 五、演示脚本的输出（真实跑出来的）
@@ -137,6 +139,6 @@ src/taskflow/runner.py     Step / Runner / StepResult / WAITING
 src/taskflow/state.py      TaskState / RunStore（原子写）
 src/taskflow/cache.py      Cache（含旧格式兼容）
 src/taskflow/trace.py      Trace（JSONL 轨迹）
-tests/test_runtime.py                11 个用例：幂等/重试/降级/确认/续跑/输入变更
+tests/test_runtime.py                23 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存
 tools/ops/运行时演示.py              4 步任务的完整演示
 ```

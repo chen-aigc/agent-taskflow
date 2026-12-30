@@ -14,6 +14,7 @@
     · 不支持跨机器调度 —— 需要时换 Temporal/Prefect，接口已隔离在 Runner 后面
     · 不做超时控制 —— 单步超时交给 LLM client / 外部任务自己处理
 """
+import json
 import time
 
 from .cache import Cache, fingerprint
@@ -31,6 +32,7 @@ class StepResult:
     """步骤的标准返回值：业务数据 + 成本信息。
 
     data 必须是可 JSON 化的（会写进 state.json）；要放二进制就存路径。
+    ok=False 只是一个“失败标记”记录到状态里，不会中断流程；要重试/降级/终止请抛异常。
     """
 
     def __init__(self, data=None, tokens: int = 0, cost_si: int = 0, ok: bool = True,
@@ -54,12 +56,15 @@ class Step:
         · 返回 WAITING 表示需要人工确认
     """
 
-    def __init__(self, name, fn, retries=1, fallback=None, description=""):
+    def __init__(self, name, fn, retries=1, fallback=None, description="", cache=False):
         self.name = name
         self.fn = fn
         self.retries = max(0, int(retries))
         self.fallback = fallback
         self.description = description
+        # cache=True 才允许 Runner 按输入 key 复用缓存结果（适合纯/幂等、贵的调用；
+        # 有副作用或需要人工确认的步骤不要开，否则换新 workdir 会跳过真实执行）
+        self.cache = bool(cache)
 
     def __repr__(self):
         return "Step(%r)" % self.name
@@ -71,11 +76,24 @@ class Runner:
     def __init__(self, steps, workdir, task_id="task", cache_dir=None, trace_path=None,
                  context=None):
         self.steps = list(steps)
+        seen = set()
+        for s in self.steps:
+            name = getattr(s, "name", None)
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("Step.name 必须是非空字符串：%r" % (name,))
+            if name in seen:
+                # 状态按步骤名存；重名会互相覆盖 prior 和结果，必须在入口拒绝
+                raise ValueError("步骤名称重复：%s" % name)
+            seen.add(name)
         self.store = RunStore(workdir)
         self.task_id = task_id
         self.cache = Cache(cache_dir) if cache_dir else None
         self.trace = Trace(trace_path)
         self.context = dict(context or {})
+        try:
+            json.dumps(self.context, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("context 必须可 JSON 序列化：%s" % exc) from exc
         self.state = self.store.load() or TaskState(task_id=task_id)
 
     # ---------------- 主流程 ----------------
@@ -86,6 +104,9 @@ class Runner:
             # 已完成的任务允许「再跑一遍」：步骤表可能变长了（新增步骤），
             # 从 0 重新扫描，已完成的步骤靠输入指纹幂等跳过，新步骤正常执行。
             st.cursor = 0
+            # 清掉旧版本/异常中断可能残留的审批状态，避免新步骤被旧批准污染
+            st.approved_step = ""
+            st.waiting_input = {}
         if st.status == STATUS_WAITING:
             self.trace.log("still_waiting", task=st.task_id, step=st.waiting_step)
             return st
@@ -108,8 +129,25 @@ class Runner:
             # 幂等：同输入已成功过 → 跳过，直接复用结果
             if prev.get("ok") and prev.get("key") == key:
                 st.cursor += 1
+                self._clear_approval(st, step.name)
                 self.store.save(st)
                 self.trace.log("skip_done", step=step.name, key=key)
+                continue
+
+            # 动作缓存（仅 Step(..., cache=True)）：跨任务/状态丢失后，同输入仍能复用结果。
+            # 本次没有真正调用，因此 tokens/cost 记 0；source="cache" 标明来源。
+            if self.cache is not None and step.cache and self.cache.has(key):
+                cached = self.cache.get(key)
+                st.steps[step.name] = StepState(
+                    key=key, ok=True, data=cached, attempts=0,
+                    tokens=0, cost_si=0, error="", ts=time.time(),
+                    source="cache").__dict__
+                st.cursor += 1
+                self._clear_approval(st, step.name)
+                self.store.save(st)
+                self.store.event("step_ok", task=st.task_id, step=step.name,
+                                 tokens=0, cost_si=0, source="cache")
+                self.trace.log("cache_hit", step=step.name, key=key)
                 continue
 
             try:
@@ -117,6 +155,7 @@ class Runner:
             except Exception as exc:  # noqa: BLE001  fallback 也没有时的最终失败
                 st.status = STATUS_FAILED
                 st.error = "%s: %s" % (step.name, str(exc)[:300])
+                self._clear_approval(st, step.name)
                 self.store.save(st)
                 self.store.event("failed", task=st.task_id, step=step.name, error=st.error)
                 self.trace.log("step_fail", step=step.name, error=st.error)
@@ -126,7 +165,8 @@ class Runner:
             if result is WAITING:
                 st.status = STATUS_WAITING
                 st.waiting_step = step.name
-                st.waiting_input = payload
+                st.approved_step = ""
+                st.waiting_input = {**payload, "approved": False, "note": ""}
                 self.store.save(st)
                 self.store.event("wait", task=st.task_id, step=step.name)
                 self.trace.log("wait", step=step.name)
@@ -134,18 +174,41 @@ class Runner:
                 return st
 
             sr = result if isinstance(result, StepResult) else StepResult(data=result)
+            # 数据契约：data 必须可 JSON 序列化（state.json 要落盘）。
+            # 之前这里直接抛 TypeError 出 run()、磁盘状态停在 running；现在按步骤失败处理。
+            try:
+                json.dumps(sr.data, ensure_ascii=False)
+            except (TypeError, ValueError) as exc:
+                st.status = STATUS_FAILED
+                st.error = "%s: 结果不可 JSON 序列化（%s）" % (step.name, str(exc)[:200])
+                self._clear_approval(st, step.name)
+                self.store.save(st)
+                self.store.event("failed", task=st.task_id, step=step.name, error=st.error)
+                self.trace.log("step_fail", step=step.name, error=st.error)
+                self._close()
+                return st
             st.steps[step.name] = StepState(
                 key=key, ok=sr.ok, data=sr.data, attempts=sr.attempts,
                 tokens=sr.tokens, cost_si=sr.cost_si, error=sr.error,
                 ts=time.time(), source=sr.source).__dict__
             st.cursor += 1
+            self._clear_approval(st, step.name)
             self.store.save(st)
+            if self.cache is not None and step.cache and sr.ok and sr.source != "fallback":
+                try:
+                    self.cache.put(key, sr.data, tokens=sr.tokens)
+                except Exception as exc:  # noqa: BLE001  缓存只是优化，写失败不影响任务
+                    self.trace.log("cache_error", step=step.name, error=str(exc)[:200])
             self.store.event("step_ok", task=st.task_id, step=step.name,
                              tokens=sr.tokens, cost_si=sr.cost_si, source=sr.source)
             self.trace.log("step_ok", step=step.name, tokens=sr.tokens,
                            source=sr.source)
 
         st.status = STATUS_DONE
+        st.cursor = len(self.steps)
+        st.waiting_step = ""
+        st.approved_step = ""
+        st.waiting_input = {}
         self.store.save(st)
         self.store.event("done", task=st.task_id,
                          tokens=st.total_tokens(), cost_si=st.total_cost_si())
@@ -159,15 +222,24 @@ class Runner:
         st = self.state
         if st.status != STATUS_WAITING:
             return False
+        step_name = st.waiting_step       # 先记住：下面清空后事件/轨迹还要写它
         st.status = STATUS_RUNNING
         st.waiting_step = ""
+        st.approved_step = step_name
         st.waiting_input = {**st.waiting_input, "approved": True, "note": note}
         self.store.save(st)
-        self.store.event("approve", task=st.task_id, step=st.waiting_step, note=note)
-        self.trace.log("approve", step=st.waiting_step, note=note)
+        self.store.event("approve", task=st.task_id, step=step_name, note=note)
+        self.trace.log("approve", step=step_name, note=note)
         return True
 
     # ---------------- 内部 ----------------
+    @staticmethod
+    def _clear_approval(st, step_name):
+        """批准只对一步生效：该步执行完/失败/重新 WAITING 后立即清掉。"""
+        if st.approved_step == step_name:
+            st.approved_step = ""
+            st.waiting_input = {}
+
     def _step_input(self, st, step):
         """步骤的输入：前面所有步骤的结果 + 外部 context + 人工确认标记。
 
@@ -182,9 +254,11 @@ class Runner:
                 break
             if s.name in st.steps:
                 prior[s.name] = (st.steps[s.name] or {}).get("data")
+        # approved/note 只给「刚被批准的那一步」，不会传染给后面的步骤/后续新步骤
+        approved = bool(st.waiting_input.get("approved")) and st.approved_step == step.name
+        note = (st.waiting_input.get("note") or "") if approved else ""
         return {"context": self.context, "prior": prior,
-                "approved": bool(st.waiting_input.get("approved")),
-                "note": st.waiting_input.get("note") or ""}
+                "approved": approved, "note": note}
 
     def _execute(self, step, payload, key):
         """执行一次步骤：重试 → 降级；返回 StepResult / WAITING。"""
@@ -207,6 +281,8 @@ class Runner:
                     self.trace.log("fallback", step=step.name, error=str(exc)[:200])
                     fb = step.fallback(payload)
                     sr = fb if isinstance(fb, StepResult) else StepResult(data=fb)
+                    if not sr.source:
+                        sr.source = "fallback"
                     sr.attempts = attempts
                     return sr
                 raise
