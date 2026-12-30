@@ -1,0 +1,253 @@
+{
+  "env": {
+    "os": "nt",
+    "cpu_count": 16,
+    "python": "3.12.10"
+  },
+  "scenarios": {
+    "throughput_2000": [
+      {
+        "workers": 4,
+        "sec": 0.308,
+        "jobs_per_sec": 6504.0,
+        "journal": 2000,
+        "qsize": 0,
+        "pumps": 0,
+        "go_rss_mb": [
+          6.3,
+          8.4
+        ],
+        "submitted": 2000
+      },
+      {
+        "workers": 8,
+        "sec": 0.312,
+        "jobs_per_sec": 6418.0,
+        "journal": 2000,
+        "qsize": 0,
+        "pumps": 0,
+        "go_rss_mb": [
+          6.3,
+          8.4
+        ],
+        "submitted": 2000
+      },
+      {
+        "workers": 16,
+        "sec": 0.291,
+        "jobs_per_sec": 6865.0,
+        "journal": 2000,
+        "qsize": 0,
+        "pumps": 0,
+        "go_rss_mb": [
+          6.4,
+          8.6
+        ],
+        "submitted": 2000
+      },
+      {
+        "workers": 32,
+        "sec": 0.324,
+        "jobs_per_sec": 6181.0,
+        "journal": 2000,
+        "qsize": 0,
+        "pumps": 0,
+        "go_rss_mb": [
+          6.6,
+          8.8
+        ],
+        "submitted": 2000
+      },
+      {
+        "workers": 64,
+        "sec": 0.306,
+        "jobs_per_sec": 6531.0,
+        "journal": 2000,
+        "qsize": 0,
+        "pumps": 0,
+        "go_rss_mb": [
+          7.0,
+          9.2
+        ],
+        "submitted": 2000
+      }
+    ],
+    "throughput_10000": {
+      "workers": 64,
+      "sec": 1.263,
+      "jobs_per_sec": 7916.0,
+      "journal": 10000,
+      "qsize": 0,
+      "pumps": 0,
+      "go_rss_mb": [
+        6.9,
+        12.7
+      ],
+      "submitted": 10000
+    },
+    "cpu_saturation": [
+      {
+        "workers": 8,
+        "sec": 1.2881,
+        "jobs_per_sec": 155.3,
+        "bytes_mb_per_sec": 3881.7,
+        "submitted": 200,
+        "journal": 200,
+        "go_rss_mb": [
+          6.4,
+          15.5
+        ]
+      },
+      {
+        "workers": 16,
+        "sec": 1.1429,
+        "jobs_per_sec": 175.0,
+        "bytes_mb_per_sec": 4374.8,
+        "submitted": 200,
+        "journal": 200,
+        "go_rss_mb": [
+          6.4,
+          14.7
+        ]
+      },
+      {
+        "workers": 32,
+        "sec": 1.0159,
+        "jobs_per_sec": 196.9,
+        "bytes_mb_per_sec": 4921.7,
+        "submitted": 200,
+        "journal": 200,
+        "go_rss_mb": [
+          6.6,
+          17.0
+        ]
+      }
+    ],
+    "fanout_join": {
+      "fanout": 500,
+      "steps": 502,
+      "first_sec": 0.171,
+      "second_sec": 0.0812,
+      "submitted_first": 500,
+      "submitted_after_change": 1,
+      "join_calls": 2,
+      "journal": 502,
+      "qsize": 0,
+      "pumps": 0
+    },
+    "timeout_storm": {
+      "first_sec": 0.152,
+      "first_submitted": 8,
+      "first_error": "p00: cpp 超时（40ms）",
+      "lingering_after_0_4s": 0,
+      "recover_sec": 4.325,
+      "recover_submitted": 24,
+      "final_steps": 24,
+      "journal": 24
+    },
+    "long_jobs": {
+      "jobs": 16,
+      "workers": 8,
+      "sec": 1.0983,
+      "submitted": 16,
+      "go_rss_mb": [
+        6.3,
+        11.7
+      ],
+      "hash": "71ec72cd48b2b325"
+    },
+    "mixed_dag": {
+      "steps": 407,
+      "python_steps": 6,
+      "go_sleep": 300,
+      "cpp_hash": 100,
+      "workers": 32,
+      "sec": 0.418,
+      "submitted": 400,
+      "join": {
+        "prior": 406,
+        "hashes": 100,
+        "all_hash_ok": true
+      },
+      "journal": 407
+    },
+    "reuse_leak": {
+      "rounds": 100,
+      "jobs_per_round": 100,
+      "submitted": 10000,
+      "median_ms": 90.86,
+      "first_ms": 85.38,
+      "last_ms": 79.71,
+      "go_rss_points_mb": [
+        [
+          0,
+          7.0
+        ],
+        [
+          10,
+          8.0
+        ],
+        [
+          20,
+          8.9
+        ],
+        [
+          30,
+          9.7
+        ],
+        [
+          40,
+          11.0
+        ],
+        [
+          50,
+          11.3
+        ],
+        [
+          60,
+          11.7
+        ],
+        [
+          70,
+          12.0
+        ],
+        [
+          80,
+          12.1
+        ],
+        [
+          90,
+          12.0
+        ],
+        [
+          99,
+          12.1
+        ]
+      ],
+      "threads_base": 1,
+      "threads_alive": 3,
+      "go_threads_alive": 2,
+      "threads_after_close": 1,
+      "go_threads_after_close": 0
+    },
+    "kill_go": {
+      "sec": 0.278,
+      "status": "failed",
+      "error": "Go 调度器意外退出：进程已退出",
+      "orphan_early": 16,
+      "orphan_after_1_5s": 0,
+      "note": "强杀 Go 时在跑 C++ 子进程会跑完自然结束（孤儿），不会自动回收"
+    },
+    "backpressure": {
+      "go_workers": 4,
+      "runner_max_workers": 1500,
+      "jobs": 1300,
+      "sec": 0.834,
+      "submitted": 1300,
+      "journal": 1300,
+      "qsize": 0,
+      "pumps": 0
+    }
+  },
+  "failures": []
+}

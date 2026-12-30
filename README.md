@@ -113,7 +113,9 @@ with GoScheduler("hybrid/bin/go_scheduler.exe",
 
 job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`cpp primes <N>`、`cpp hash <size> <rounds>`、`go hash`、`sleep`；C++/Go 输出确定性 JSON，耗时只留在协议信封里（不进 `data`，不破坏幂等 key）。混合 DAG 的并发上限是 **Python 步骤 + Go 作业合计 ≤ `max_workers`**，Go 池大小由 `GoScheduler(workers=...)` 决定；失败/WAITING 后停止提交并等在跑任务收尾，语义与并行模式一致。
 
-## 行为保证（都有测试钉死，67 个用例）
+压力测试：`python benchmarks/hybrid_stress.py --out docs\hybrid_stress_results.json`（10000 作业 1.263s / 7,916 jobs/s；200 个 C++ hash 1.016–1.288s；500 fan-out→join 0.171s；同一 Go 池复用 100 轮 RSS 稳定约 12MB、线程/事件队列归零；超时风暴后无残留子进程）。压力测试发现并修复了一个真实问题：Go 作业队列（容量 1024）满时旧实现报“提交队列已满”导致失败，现改为**阻塞提交（背压）**；`Runner.max_workers=1500` + Go 4 workers + 1300 作业实测 0.834s 全部完成（旧实现约第 1056 个作业失败）。详见 `docs/hybrid.md` 第八节。
+
+## 行为保证（都有测试钉死，68 个用例）
 
 | 场景 | 行为 |
 |---|---|
@@ -138,6 +140,7 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 | 混血 job 步骤 | `Step(name, None, job={...})` 必须带 `scheduler=GoScheduler(...)`；提交给 Go 池并发执行；job 规格变化会改变 key 并重跑；成功 `source="hybrid:cpp|go|sleep"`，`data` 为 C++/Go 输出的 JSON |
 | 混血失败/重试/降级 | C++ 非零退出/超时/坏输出 → 按 `retries` 重新提交 → `fallback(payload)` → 否则 `failed`；有界在途下失败后未提交的排队作业不会执行；恢复只补跑失败/未开始步骤 |
 | 混血并发/审批/缓存 | Go 池并发受 `workers` 限制（sleep 8×0.12s：4 workers 0.3s 档 vs 1 worker ~1s 档）；Python 步骤 WAITING 前不提交依赖作业；`cache=True` 的 job 步骤跨 workdir 命中且 `tokens=0`；`max_workers=1` 与 `>1` key 一致可互相续跑 |
+| 混血背压 | Go `jobs` 队列满时阻塞提交而非报错；Go 池 1 worker、`Runner.max_workers=1500`、1200 个作业也能全部完成（旧实现会报“提交队列已满”）；失败/超时仍按重试→降级→failed 处理 |
 | workdir 并发 | 跑的过程中持有 OS 独占锁；第二个 Runner `run()` 立即 `RuntimeError`；完成/WAITING/失败后释放，进程崩溃由 OS 释放 |
 | events 裁剪 | `RunStore.trim_events(keep_last=N)` 流式保留最近 N 条并原子重写（可选手动调用，不自动删） |
 | 新任务格式（`key_scheme=2`） | `state.json` 只存任务级字段；每步数据追加进 `steps.jsonl`（含 data/data_fp）；加载时重放 journal（尾部半行跳过），增量指纹链 |
@@ -145,12 +148,12 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 | 旧任务格式（无 `key_scheme`） | 按 scheme=1 处理：旧 key 算法 + 内联 `state.json`，升级不强制重跑；新增步骤照常执行 |
 
 ```bash
-python -m pytest tests -q      # 67 passed（缺 g++/go 时混血 12 条 skip）
+python -m pytest tests -q      # 68 passed（缺 g++/go 时混血 13 条 skip）
 ```
 
 ## 性能（2026-12-30 优化前后实测）
 
-同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.5.0：
+同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.5.1：
 
 | 负载 | 优化前 | 默认（fsync=True） | 极致档（fsync=False） |
 |---|---:|---:|---:|
@@ -165,6 +168,8 @@ python -m pytest tests -q      # 67 passed（缺 g++/go 时混血 12 条 skip）
 默认档每步成本接近线性（约 3ms/步，主要是 journal 一次 fsync）；`fsync=False` 快速档去掉逐步 fsync（进程被杀仍可恢复，掉电可能丢尾部、重跑补齐）。DONE 自动 compact 把反复重跑的 journal 压回每步一行（无重复行时跳过重写，50MB 大结果不会每次重写）。细节、剩余边界与复现方式见 `docs/performance.md`。
 
 **混血基准（2026-12-31，`benchmarks/hybrid_bench.py`，16 核）**：C++ hash 10M×10 ×8：顺序 0.852s → Python 线程池 0.124s → 混血 Go 8 workers **0.203s**（vs 顺序 4.2×）；C++ primes 40M ×4：0.647s → 0.334s → **0.423s**（vs 顺序 1.5×）；Go 原生 hash ×8：1/2/4/8 workers = 0.817/0.447/0.258/**0.167s**；混合 DAG（4 C++ + 4 Go → join）0.196s；幂等复跑 8 步 0.072s、Go 提交 0 次。**诚实说明**：纯“Python 调 C++ 子进程”场景，Go 多一跳（启动+协议）反而比 Python 线程池稍慢（0.203 vs 0.124s）；混血的价值是统一并发池 + Go 原生计算 + C++ CPU + Python 状态/幂等/审批。完整分析与边界见 `docs/hybrid.md`。
+
+**混血压力测试（2026-12-31，`benchmarks/hybrid_stress.py`，16 核）**：2000 × sleep(0) 在 workers 4/8/16/32/64 下 0.29–0.32s（6.2k–6.9k jobs/s）；10000 作业 1.263s（7,916 jobs/s）；200 × C++ hash(5M×5) 在 8/16/32 workers 下 1.288/1.143/1.016s，hash 全部对拍一致；16 × C++ hash(50M×10) 1.098s；500 fan-out→join 0.171s，改 1 个作业后仅重提 1 个；混合 DAG（6 Python + 300 Go + 100 C++）0.418s；超时风暴（24 × primes 80M，40ms 超时）首次只提交 8 个、无残留子进程，恢复后 24 步全部完成；同一 Go 池复用 100 轮（1 万作业）Go RSS 7.0→12.1MB 后稳定、线程/事件队列归零；kill Go 0.28s 返回 failed（在跑 C++ 子进程自然跑完，1.5s 后无残留）。细节与 A/B 对比见 `docs/hybrid.md` 第八节、`docs/performance.md` 五·八。
 
 ## 状态机
 
@@ -235,7 +240,7 @@ taskflow/
 │  ├─ cache.py        指纹 / Cache
 │  └─ trace.py        Trace（JSONL）
 ├─ tests/test_runtime.py   55 个用例
-├─ tests/test_hybrid.py    12 个混血用例（缺 g++/go 时 skip）
+├─ tests/test_hybrid.py    13 个混血用例（缺 g++/go 时 skip）
 ├─ examples/demo.py        4 步演示（重试/人工/续跑/幂等）
 ├─ examples/hybrid_demo.py 混血演示（Python 编排 → Go → C++）
 ├─ docs/design.md          设计说明（一页讲清）
@@ -243,6 +248,8 @@ taskflow/
 ├─ docs/hybrid.md          混血架构：分层、协议、job 规格、安全、基准、边界
 ├─ benchmarks/bench.py     同一份基准脚本（基线 vs 优化）
 ├─ benchmarks/hybrid_bench.py 混血对比基准
+├─ benchmarks/hybrid_stress.py 混血压力测试（吞吐/CPU 饱和/大 DAG/超时/复用/kill/背压）
+├─ docs/hybrid_stress_results.json 最近一次压力测试结果
 ├─ hybrid/                 Go 并发执行池 + C++ CPU worker + 构建脚本（产物 hybrid/bin/ 不入库）
 ├─ pyproject.toml
 ├─ LICENSE (MIT)
@@ -253,5 +260,5 @@ taskflow/
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
-- 状态格式（v0.5.0）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs` 与 `job`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列），`Runner(scheduler=GoScheduler(...))` 支持 Python 编排 + Go 并发 + C++ CPU 的混血执行。
+- 状态格式（v0.5.1）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs` 与 `job`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列），`Runner(scheduler=GoScheduler(...))` 支持 Python 编排 + Go 并发 + C++ CPU 的混血执行（含阻塞背压）。
 - 许可：MIT。

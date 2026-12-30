@@ -124,12 +124,9 @@ func main() {
 					Error: "submit 缺少 id", ExitCode: -1})
 				continue
 			}
-			select {
-			case jobs <- job{ID: req.ID, Kind: req.Kind, Spec: req.Spec}:
-			default:
-				write(result{Op: "result", ID: req.ID, Kind: req.Kind, OK: false,
-					Error: "提交队列已满", ExitCode: -1})
-			}
+			// 阻塞提交（背压）：Python 的在途上限通常 ≤ 池大小；即使 max_workers 远大于池，
+			// 这里也不丢作业/不报“队列满”，而是等 worker 腾出位置后继续收下一个请求。
+			jobs <- job{ID: req.ID, Kind: req.Kind, Spec: req.Spec}
 		case "shutdown":
 			close(jobs)
 			wg.Wait()

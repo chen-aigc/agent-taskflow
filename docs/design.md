@@ -160,9 +160,11 @@ src/taskflow/state.py      TaskState / RunStore（state.json 原子写 + steps.j
 src/taskflow/cache.py      Cache（含旧格式兼容）
 src/taskflow/trace.py      Trace（JSONL 轨迹）
 tests/test_runtime.py                55 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存（含上限淘汰）/journal/compact/fsync/深嵌套/needs/并发锁（含 timeout）/events 裁剪/并行 DAG（含有界在途）/旧格式兼容
-tests/test_hybrid.py                 12 个用例：端到端 DAG/哈希对拍/Go 池与 C++ 并发/重试降级/有界失败/规格变更重跑/WAITING/顺序并行 key/缓存/校验/协议失败
+tests/test_hybrid.py                 13 个用例：端到端 DAG/哈希对拍/Go 池与 C++ 并发/重试降级/有界失败/规格变更重跑/WAITING/顺序并行 key/缓存/超额提交背压/校验/协议失败
 benchmarks/bench.py                  同一负载基准（基线 commit 6b26899 vs 当前）
 benchmarks/hybrid_bench.py           混血基准（顺序 vs Python 线程池 vs Go 池；Go 原生扩展；幂等复跑；编排开销）
+benchmarks/hybrid_stress.py          混血压力测试（吞吐/CPU 饱和/大 DAG/超时风暴/长作业/复用泄漏/kill Go/背压）
+docs/hybrid_stress_results.json      最近一次压力测试结果（可复现）
 docs/performance.md                  优化前后对比、剩余上限、复现方法
 docs/hybrid.md                       混血架构/协议/安全/基准/边界
 examples/demo.py                     4 步任务的完整演示

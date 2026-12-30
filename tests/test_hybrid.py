@@ -337,6 +337,22 @@ def test_hybrid_cache_cross_workdir(tmp_path, built):
         assert st2.total_tokens() == 0
 
 
+def test_hybrid_backpressure_when_max_workers_exceeds_pool(tmp_path, built):
+    """Go 池 1 worker、Runner max_workers=1500：1200 个作业 > jobs 队列容量 1024 也不应报“队列已满”。
+
+    旧实现：Go 在 jobs channel 满时返回 ok=false（提交队列已满），超额提交会失败；
+    现在 Go 阻塞提交（背压），worker 腾出位置后继续，Runner 的全部作业都能完成。
+    """
+    steps = [Step("b%04d" % i, None, needs=[], job={"kind": "sleep", "ms": 1})
+             for i in range(1200)]
+    with GoScheduler(built["go"], cpp_bin=built["cpp"], workers=1) as sched:
+        r = Runner(steps, tmp_path / "bp", scheduler=sched, max_workers=1500, fsync=False)
+        st = r.run()
+        assert st.status == STATUS_DONE and len(st.steps) == 1200
+        assert sched.submitted == 1200
+        assert all(entry["data"] == {"op": "sleep", "ms": 1} for entry in st.steps.values())
+
+
 # --------------------------------------------------------------------------
 # 校验与协议故障
 # --------------------------------------------------------------------------

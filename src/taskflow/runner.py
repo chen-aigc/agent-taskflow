@@ -510,7 +510,8 @@ class Runner:
                 if op == "result":
                     events.put(("go", msg))
                 elif op == "eof":
-                    events.put(("go_eof", "进程已退出（returncode=%s）" % msg.get("returncode")))
+                    rc = msg.get("returncode")
+                    events.put(("go_eof", ("进程已退出（returncode=%s）" % rc) if rc is not None else "进程已退出"))
                     return
                 elif op == "protocol_error":
                     events.put(("go_protocol", str(msg.get("line", ""))[:300]))

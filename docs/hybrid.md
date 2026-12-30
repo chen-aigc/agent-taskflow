@@ -1,6 +1,6 @@
 # 混血架构：Python 编排 + Go 并发执行池 + C++ CPU worker
 
-> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，目标版本 v0.5.0）
+> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.5.1）
 
 ![taskflow 混血架构](hybrid_architecture.png)
 
@@ -45,7 +45,7 @@ taskflow/
 ├─ src/taskflow/hybrid.py    GoScheduler 客户端 + job 规格校验/翻译
 ├─ examples/hybrid_demo.py   端到端演示
 ├─ benchmarks/hybrid_bench.py 三种跑法对比/Go 扩展/幂等复跑/编排开销
-└─ tests/test_hybrid.py      12 条混血用例（缺工具链自动 skip）
+└─ tests/test_hybrid.py      13 条混血用例（缺工具链自动 skip）
 ```
 
 构建（需要 `g++` 与 `go` 在 PATH，本机实测 g++ 16.2.0 / Go 1.23.4）：
@@ -114,6 +114,7 @@ C++ / Go 输出都是**确定性 JSON**（不含耗时/随机数）；耗时只�
 | 并发上限 | Python 步骤 + Go 作业合计 ≤ `max_workers`；Go 池自身容量为 `GoScheduler(workers=N)`（默认 CPU 核数） |
 | 依赖 | 复用 `Step(needs)`：就绪才提交；`needs=[]` 无依赖、`needs=None` 依赖全部前序（仍串行）；依赖计数 + 就绪队列 O(N+E) |
 | 有界在途 | 最多 `max_workers` 个在跑；失败/WAITING 后停止提交新步骤，只等在跑任务收尾并记录已完成 |
+| 背压 | Go `jobs` channel（容量 1024）满时**阻塞提交**等 worker 腾位，不返回“队列已满”错误；`Runner.max_workers` 可以远大于 Go 池（压力测试：1300 作业 × Go 4 workers / `max_workers=1500` 全部完成） |
 | key | 与并行模式相同公式；job 步骤额外把规范化 `job` 规格放进 key——改 N/size/rounds 会重跑；同规格幂等复跑直接跳过（Go/C++ 零调用；实测 8 步复跑 0 次提交） |
 | 顺序 ↔ 并行 | 同为混血调度时 `max_workers=1` 与 `>1` 的 key 一致，可互相续跑（测试覆盖） |
 | 重试 / 降级 | Go 返回 `ok=false`（C++ 非零退出、超时、参数错误等）按 `retries` 重新提交；仍失败走 `fallback(payload)`；没有则 `failed`。`attempts` 记录总尝试次数；fallback 的 `source="fallback"` |
@@ -149,6 +150,7 @@ Go → Python（stdout，只有这些 JSON 行）：
 
 - 启动后 Python 先 `ping` 等 `pong`（默认 10s 超时，失败时返回 stderr 尾部）。
 - 每个 `submit` 恰好对应一个 `result`（即使失败）；Go worker 完成即写，不保证顺序。
+- `submit` 在 Go 侧是阻塞背压：`jobs` 队列（容量 1024）满时，读 stdin 的 goroutine 等 worker 腾出位置再继续；不会丢作业、不会报“队列已满”。Python 侧由 pump 线程持续读 stdout，因此不会死锁。
 - Go 自己的日志只写 stderr；Python 侧保留最近 200 行用于报错（`stderr_tail()`）。
 - 结果里的 `output` 是 C++/Go worker 打印的一行 JSON 字符串；Python 解析后作为 `StepResult.data`；不是合法 JSON 会按失败处理并走重试/降级。
 
@@ -194,10 +196,35 @@ Go → Python（stdout，只有这些 JSON 行）：
 powershell -ExecutionPolicy Bypass -File hybrid\build.ps1
 python examples\hybrid_demo.py
 python benchmarks\hybrid_bench.py --repeat 3
-python -m pytest tests -q          # 67 passed（缺 g++/go 时混血 12 条 skip）
+python benchmarks\hybrid_stress.py --out docs\hybrid_stress_results.json
+python -m pytest tests -q          # 68 passed（缺 g++/go 时混血 13 条 skip）
 ```
 
-## 八、边界（明确没做 / 仍限制）
+## 八、压力测试（2026-12-31，v0.5.1）
+
+命令：`python benchmarks/hybrid_stress.py --out docs/hybrid_stress_results.json`（结果 JSON 已入库；每轮场景自建临时 workdir 并清理，Windows 16 核，已构建 `hybrid/bin/`）。每项都断言：状态、步骤数、提交数、journal 行数、哈希正确、pump 线程/事件队列归零、无残留子进程。
+
+| 场景 | 结果 |
+|---|---|
+| 吞吐：2000 × Go sleep(0)，workers 4/8/16/32/64 | 0.308 / 0.312 / 0.291 / 0.324 / 0.306s（6.2k–6.9k jobs/s）；journal 均 2000 行，q=0、pump=0，Go RSS 6.3→8.4~9.2MB |
+| 吞吐：10000 × Go sleep(0)，workers=64 | **1.263s（7,916 jobs/s）**；journal 10000 行；Go RSS 6.9→12.7MB |
+| CPU 饱和：200 × C++ hash(5M×5)，workers 8/16/32 | 1.288 / 1.143 / 1.016s（155 / 175 / 197 jobs/s；3.9 / 4.4 / 4.9 GB FNV/s）；200 个 hash 全部 = `746ea2f6011bf625`；Go RSS ≤17MB。短作业受子进程启动开销限制（每个仅约 25M 字节运算） |
+| 长作业：16 × C++ hash(50M×10)，workers=8 | **1.098s**；16 个 hash 全部 = `71ec72cd48b2b325`；Go RSS 6.3→11.7MB（同样 8 worker，长作业更接近线性） |
+| 大 DAG：plan → 500 × Go sleep(2ms) → join，workers=32 | 首次 **0.171s**，提交 500；只改 1 个作业规格后重跑 **0.081s**，仅重新提交 **1** 个、join 重算第 2 次；journal 502 行 |
+| 混合 DAG：6 Python(50ms) + 300 Go sleep(2ms) + 100 C++ hash(0.5M×5) → join，workers=32 | **0.418s**；407 步、提交 400；join 的 prior 406 项、100 个 hash 全对且等于 `746ea2f6011bf625`；journal 407 行 |
+| 超时风暴：24 × C++ primes(80M)，`job_timeout_ms=40`，workers=8，retries=0 | 首次 0.152s 返回 `failed`，只提交 8 个（有界），error=`p00: cpp 超时（40ms）`；0.4s 后残留 cpu_worker = **0**。换正常超时恢复：4.325s、`done`、重新提交 24 个、24 步齐全、journal 24 行 |
+| 调度器复用：同一 GoScheduler 跑 100 轮 × 100 个 sleep(0)，workers=16 | 提交 10000；每轮中位 90.86ms（首 85.38 / 末 79.71）；Go RSS 7.0→12.1MB（约 1 万作业后稳定在 12MB 左右；另测 200 轮/2 万作业 11.9–12.4MB，无泄漏）；线程：基线 1 → 运行中 3（2 个 Go 读线程）→ close 后 1；每轮 q=0、pump=0 |
+| kill Go 中途：16 workers + 64 个 C++ hash(50M×10) 长作业 | Runner 0.28s 内返回 `failed`（`Go 调度器意外退出：进程已退出`），不挂起；强杀时在跑的 **16** 个 C++ 子进程成为孤儿但自然跑完，1.5s 后残留 0。已知边界：强杀 Go 不会自动回收在跑的 C++ 子进程 |
+| 超额提交 / 背压：Go workers=4，Runner `max_workers=1500`，1300 × sleep(2ms) | **0.834s**、`done`、1300 步全在、提交 1300、journal 1300；q=0、pump=0 |
+
+**压力测试发现并修掉的问题（v0.5.1）**：
+
+- 旧实现：Go 的 `jobs` channel（容量 1024）满时，`submit` 立刻返回 `ok=false, error="提交队列已满"`，TaskFlow 会把它当成作业失败。当 `Runner.max_workers` 远大于 Go 池时（例如 `max_workers=1500`、Go `workers=4`、连续 1300 个作业），会稳定触发。
+- A/B 实测（同一台机器、同一批作业）：旧 Go 二进制 `1300 × sleep(1ms) / workers=1 / max_workers=1500` 在约 `b1035` 处 `failed`（`提交队列已满`），`1300 × sleep(2ms) / workers=4 / max_workers=1500` 在约 `b1056` 处 `failed`；新实现（阻塞背压）两场景分别在 1.85s / 0.83s 全部 `done`。
+- 新增回归测试 `test_hybrid_backpressure_when_max_workers_exceeds_pool`（1200 作业、Go 1 worker、`max_workers=1500`），测试总数 67 → **68**。
+- 其余压力场景未发现新缺陷；仍保留的边界是“强杀 Go 时在跑 C++ 子进程会自然跑完（孤儿，不会自动回收）”。
+
+## 九、边界（明确没做 / 仍限制）
 
 - **单机**：不做多机/分布式，不监听端口；Go 池与 Python Runner 在同一台机器。
 - **生命周期**：`GoScheduler` 是你创建/关闭的（常驻到 `close()`）；Runner 不会帮你启动 Go 或管理它；一个 scheduler 同时只服务一个 Runner；任务之间的 Go 进程复用目前靠调用方自己保持 `with` 块。
@@ -210,7 +237,7 @@ python -m pytest tests -q          # 67 passed（缺 g++/go 时混血 12 条 ski
 - **协议稳定性**：JSON Lines 是内部协议，没有版本协商；Python 与 Go 二进制应一起更新。
 - **依赖**：Python 侧仍纯标准库；但使用混血功能需要本机有 Go 与 C++ 工具链来构建组件（只在构建时需要，运行只需要二进制）。
 
-## 九、文件清单
+## 十、文件清单
 
 ```
 hybrid/go_scheduler/main.go   Go 并发执行池（-workers；ping/submit/shutdown；cpp/go/sleep）
@@ -218,8 +245,10 @@ hybrid/go_scheduler/go.mod
 hybrid/cpp/cpu_worker.cpp     C++ CPU worker（primes / hash；stdout 一行确定性 JSON）
 hybrid/build.ps1 / build.sh   构建脚本（产物 hybrid/bin/，gitignore）
 src/taskflow/hybrid.py        GoScheduler / normalize_job / job_to_wire（约 324 行）
-src/taskflow/runner.py        Step(job=...) + Runner(scheduler=...)：_run_hybrid_locked 调度（约 1,033 行）
+src/taskflow/runner.py        Step(job=...) + Runner(scheduler=...)：_run_hybrid_locked 调度（约 1,034 行）
 examples/hybrid_demo.py       端到端演示
 benchmarks/hybrid_bench.py    对比基准
-tests/test_hybrid.py          12 条混血用例
+benchmarks/hybrid_stress.py   压力测试（吞吐/CPU 饱和/大 DAG/超时风暴/长作业/复用泄漏/kill Go/背压）
+docs/hybrid_stress_results.json  最近一次压力测试结果（可复现）
+tests/test_hybrid.py          13 条混血用例
 ```

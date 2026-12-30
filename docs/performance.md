@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.5.0（上一行全部 + 混血执行：Python 编排 + Go 并发池 + C++ CPU worker，见 `docs/hybrid.md`）
+> 优化：v0.5.1（上一行全部 + 混血执行：Python 编排 + Go 并发池 + C++ CPU worker + 压力测试/阻塞背压修复，见 `docs/hybrid.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -136,6 +136,27 @@
 - 协议/安全：JSON Lines，stdout 只写协议、stderr 只留日志；job 白名单 primes/hash/sleep，C++ 二进制绝对路径，Go 直接 exec 不经 shell、不传任意 argv。
 - 仍未做：多机/分布式、Go 池跨 Runner 共享/自动重启、Python 步骤单步超时、二进制入库、C++ 二进制版本进 key。
 
+## 五·八、混血压力测试（v0.5.1，feat/hybrid-go-cpp，2026-12-31）
+
+命令：`python benchmarks/hybrid_stress.py --out docs/hybrid_stress_results.json`（Windows 16 核，已构建 `hybrid/bin/`；每项断言状态/计数/哈希/无残留/线程与事件队列归零，结果 JSON 入库）。
+
+| 场景 | 结果 |
+|---|---|
+| 吞吐 2000 × Go sleep(0)，workers 4/8/16/32/64 | 0.308 / 0.312 / 0.291 / 0.324 / 0.306s（6.2k–6.9k jobs/s）；journal 2000 行；q=0、pump=0 |
+| 吞吐 10000 × Go sleep(0)，workers=64 | **1.263s（7,916 jobs/s）**；journal 10000 行；Go RSS 6.9→12.7MB |
+| CPU 饱和 200 × C++ hash(5M×5)，workers 8/16/32 | 1.288 / 1.143 / 1.016s（155 / 175 / 197 jobs/s；3.9 / 4.4 / 4.9 GB FNV/s）；hash 全部 `746ea2f6011bf625`；Go RSS ≤17MB |
+| 长作业 16 × C++ hash(50M×10)，workers=8 | **1.098s**；hash 全部 `71ec72cd48b2b325`；Go RSS 6.3→11.7MB |
+| 大 DAG plan → 500 × Go sleep(2ms) → join，workers=32 | 首次 0.171s 提交 500；改 1 个作业规格后重跑 0.081s，仅重提 1 个、join 重算第 2 次；journal 502 行 |
+| 混合 DAG 6 Python(50ms) + 300 Go sleep(2ms) + 100 C++ hash(0.5M×5) → join，workers=32 | **0.418s**；407 步、提交 400；join prior 406 项、100 个 hash 全对；journal 407 行 |
+| 超时风暴 24 × C++ primes(80M)，`job_timeout_ms=40`，workers=8 | 首次 0.152s `failed`，只提交 8 个，error=`p00: cpp 超时（40ms）`，0.4s 后残留 0；正常超时恢复 4.325s `done`、提交 24、24 步齐全 |
+| 调度器复用 100 轮 × 100 sleep(0)（同一 GoScheduler，workers=16） | 提交 10000；每轮中位 90.86ms；Go RSS 7.0→12.1MB，约 1 万作业后稳定在 ~12MB（另测 200 轮/2 万作业 11.9–12.4MB，无泄漏）；线程：基线 1 → 运行中 3（2 个 Go 读线程）→ close 后 1；每轮 q=0、pump=0 |
+| kill Go 中途（16 workers，64 × C++ hash 50M×10 长作业） | Runner 0.28s 返回 `failed`（`Go 调度器意外退出：进程已退出`）；强杀时在跑的 16 个 C++ 子进程成孤儿但自然跑完，1.5s 后残留 0 |
+| 超额提交背压：Go workers=4，Runner `max_workers=1500`，1300 × sleep(2ms) | **0.834s**、`done`、1300 步/提交/journal 齐全 |
+
+**压力测试发现并修复的问题（v0.5.1）**：旧实现中 Go `jobs` channel（容量 1024）满时直接返回 `ok=false, error="提交队列已满"`，当 `Runner.max_workers` 远大于 Go 池时会误判作业失败。A/B 实测：旧二进制 `1300 × sleep(1ms), workers=1, max_workers=1500` 在约 `b1035` 处 `failed`，`1300 × sleep(2ms), workers=4, max_workers=1500` 在约 `b1056` 处 `failed`；改成**阻塞提交（背压）**后两场景分别在 1.85s / 0.83s 全部 `done`。新增回归测试 `test_hybrid_backpressure_when_max_workers_exceeds_pool`（1200 作业、1 worker、`max_workers=1500`），测试 67 → **68**。
+
+**仍是边界**：强杀 Go 时在跑 C++ 子进程不会自动回收（会跑完自然结束）；Go 侧阻塞提交依赖 Python 的 pump 线程持续读 stdout（Runner 路径满足；低层手写协议需自行读取结果）。
+
 ## 六、复现
 
 ```bash
@@ -149,4 +170,5 @@ python benchmarks/bench.py src fast /tmp/fast.json fast   # fsync=False 极致�
 powershell -ExecutionPolicy Bypass -File hybrid\build.ps1   # 或 sh hybrid/build.sh
 python benchmarks/hybrid_bench.py --repeat 3
 python examples/hybrid_demo.py
+python benchmarks/hybrid_stress.py --out docs/hybrid_stress_results.json
 ```
