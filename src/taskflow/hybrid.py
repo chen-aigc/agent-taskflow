@@ -92,9 +92,10 @@ def job_to_wire(job, cpp_bin=None, timeout_ms=600_000):
             args = ["hash", str(job["size"]), str(job["rounds"])]
         return "cpp", {"bin": str(cpp_bin), "args": args, "timeout_ms": int(timeout_ms)}
     if kind == "go":
-        return "go", {"op": job["op"], "size": job["size"], "rounds": job["rounds"]}
+        return "go", {"op": job["op"], "size": job["size"], "rounds": job["rounds"],
+                      "timeout_ms": int(timeout_ms)}
     if kind == "sleep":
-        return "sleep", {"ms": job["ms"]}
+        return "sleep", {"ms": job["ms"], "timeout_ms": int(timeout_ms)}
     raise ValueError("不支持的 job kind：%r" % (kind,))
 
 
@@ -242,9 +243,13 @@ class GoScheduler:
             self._write({"op": "submit", "id": job_id, "kind": kind, "spec": spec})
             self.submitted += 1
 
-    def submit_job(self, job_id, job):
-        """提交一个已规范化的 job（由 Runner 调用）。"""
-        kind, spec = job_to_wire(job, cpp_bin=self.cpp_bin, timeout_ms=self.job_timeout_ms)
+    def submit_job(self, job_id, job, timeout_ms=None):
+        """提交一个已规范化的 job（由 Runner 调用）；timeout_ms 可覆盖调度器默认单作业超时。"""
+        if timeout_ms is None:
+            timeout_ms = self.job_timeout_ms
+        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0:
+            raise ValueError("timeout_ms 必须是正整数")
+        kind, spec = job_to_wire(job, cpp_bin=self.cpp_bin, timeout_ms=timeout_ms)
         self.submit(job_id, kind, spec)
 
     def get_event(self, timeout=None):

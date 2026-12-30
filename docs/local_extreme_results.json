@@ -1,0 +1,117 @@
+{
+  "env": {
+    "os": "nt",
+    "cpu_count": 16,
+    "python": "3.12.10"
+  },
+  "rows": [
+    {
+      "label": "10万步",
+      "title": "100,000 独立步骤（max_workers=1）",
+      "steps": 100000,
+      "workers": 1,
+      "sec": 4.685,
+      "steps_per_sec": 21347.0,
+      "journal_lines": 100000,
+      "py_rss_mb": [
+        75.0,
+        161.6
+      ],
+      "ok": true,
+      "detail": null
+    },
+    {
+      "label": "2万步并行",
+      "title": "20,000 独立步骤（max_workers=32）",
+      "steps": 20000,
+      "workers": 32,
+      "sec": 1.364,
+      "steps_per_sec": 14666.0,
+      "journal_lines": 20000,
+      "py_rss_mb": [
+        159.2,
+        161.0
+      ],
+      "ok": true,
+      "detail": null
+    },
+    {
+      "label": "5千链",
+      "title": "5,000 步串行依赖链（needs=[prev]）",
+      "steps": 5000,
+      "workers": 1,
+      "sec": 0.232,
+      "steps_per_sec": 21509.0,
+      "journal_lines": 5000,
+      "py_rss_mb": [
+        117.7,
+        116.8
+      ],
+      "ok": true,
+      "detail": null
+    },
+    {
+      "label": "20x50 DAG",
+      "title": "20 层×50 全连接 DAG + join（1001 步，max_workers=32）",
+      "steps": 1001,
+      "workers": 32,
+      "sec": 0.118,
+      "steps_per_sec": 8507.0,
+      "journal_lines": 1001,
+      "py_rss_mb": [
+        59.1,
+        59.1
+      ],
+      "ok": true,
+      "detail": {
+        "ok": true,
+        "join": {
+          "n": 50
+        }
+      }
+    },
+    {
+      "label": "100x1MB",
+      "title": "100 步 × 1MB 结果（约 100MB journal，max_workers=1）",
+      "steps": 100,
+      "workers": 1,
+      "sec": 0.807,
+      "steps_per_sec": 124.0,
+      "journal_lines": 100,
+      "py_rss_mb": [
+        54.1,
+        54.1
+      ],
+      "ok": true,
+      "detail": null
+    },
+    {
+      "label": "Go 2万作业",
+      "title": "20,000 个 Go sleep(0) 作业（workers=64）",
+      "sec": 2.452,
+      "jobs_per_sec": 8156.0,
+      "journal_lines": 20000,
+      "go_rss_mb": [
+        6.9,
+        12.4
+      ],
+      "submitted": 20000,
+      "ok": true
+    },
+    {
+      "label": "C++ 1000作业",
+      "title": "1,000 个 C++ hash(200k×2) 作业（workers=32）",
+      "sec": 2.828,
+      "jobs_per_sec": 353.6,
+      "journal_lines": 1000,
+      "go_rss_mb": [
+        6.6,
+        22.3
+      ],
+      "submitted": 1000,
+      "hash_ok": true,
+      "ok": true
+    }
+  ],
+  "failures": []
+}

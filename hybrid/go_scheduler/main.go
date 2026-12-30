@@ -62,13 +62,23 @@ type cppSpec struct {
 }
 
 type goSpec struct {
-	Op     string `json:"op"`
-	Size   int64  `json:"size"`
-	Rounds int64  `json:"rounds"`
+	Op        string `json:"op"`
+	Size      int64  `json:"size"`
+	Rounds    int64  `json:"rounds"`
+	TimeoutMs int64  `json:"timeout_ms"`
 }
 
 type sleepSpec struct {
-	Ms int64 `json:"ms"`
+	Ms        int64 `json:"ms"`
+	TimeoutMs int64 `json:"timeout_ms"`
+}
+
+// 单作业超时：<=0 用默认 10 分钟；Python 的 Step.timeout 会作为 spec.timeout_ms 传入。
+func timeoutMillis(ms int64) int64 {
+	if ms <= 0 {
+		return 600000
+	}
+	return ms
 }
 
 // C++ worker 的 stdout/stderr 上限：防止异常/恶意 worker 用大量输出耗尽内存
@@ -202,7 +212,19 @@ func runJob(j job) result {
 			err = fmt.Errorf("go hash 参数越界: size=%d rounds=%d", spec.Size, spec.Rounds)
 			break
 		}
-		output = goHash(spec.Size, spec.Rounds)
+		tms := timeoutMillis(spec.TimeoutMs)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tms)*time.Millisecond)
+		out, herr := goHashCtx(ctx, spec.Size, spec.Rounds)
+		cancel()
+		if herr != nil {
+			if errors.Is(herr, context.DeadlineExceeded) {
+				err = fmt.Errorf("go 计算超时（%dms）", tms)
+			} else {
+				err = herr
+			}
+			break
+		}
+		output = out
 	case "sleep":
 		var spec sleepSpec
 		if e := json.Unmarshal(j.Spec, &spec); e != nil {
@@ -213,7 +235,15 @@ func runJob(j job) result {
 			err = fmt.Errorf("sleep ms 越界: %d", spec.Ms)
 			break
 		}
-		time.Sleep(time.Duration(spec.Ms) * time.Millisecond)
+		tms := timeoutMillis(spec.TimeoutMs)
+		wait := time.Duration(spec.Ms) * time.Millisecond
+		timeout := time.Duration(tms) * time.Millisecond
+		if wait > timeout {
+			time.Sleep(timeout)
+			err = fmt.Errorf("sleep 超时（%dms）", tms)
+			break
+		}
+		time.Sleep(wait)
 		output = fmt.Sprintf(`{"op":"sleep","ms":%d}`, spec.Ms)
 	default:
 		err = fmt.Errorf("不支持的 job kind: %q", j.Kind)
@@ -286,15 +316,27 @@ func runCpp(spec cppSpec) (string, int, error) {
 
 // goHash：与 cpu_worker hash 完全相同的确定性 FNV-1a 64 计算（字节模式 (i*31+7)&0xff）。
 func goHash(size, rounds int64) string {
+	out, _ := goHashCtx(context.Background(), size, rounds)
+	return out
+}
+
+func goHashCtx(ctx context.Context, size, rounds int64) (string, error) {
 	const offset uint64 = 14695981039346656037
 	const prime uint64 = 1099511628211
 	h := offset
 	for r := int64(0); r < rounds; r++ {
 		for i := int64(0); i < size; i++ {
+			if i&0xFFFF == 0 {
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				default:
+				}
+			}
 			h ^= uint64((i*31 + 7) & 0xff)
 			h *= prime
 		}
 	}
 	return fmt.Sprintf(`{"op":"hash","size":%d,"rounds":%d,"hash":"%016x","bytes":%d}`,
-		size, rounds, h, size*rounds)
+		size, rounds, h, size*rounds), nil
 }

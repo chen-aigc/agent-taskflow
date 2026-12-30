@@ -79,6 +79,17 @@ func TestRunCppRelativeBinRejected(t *testing.T) {
 	}
 }
 
+func TestRunJobTimeouts(t *testing.T) {
+	r := runJob(job{ID: "s", Kind: "sleep", Spec: json.RawMessage(`{"ms":500,"timeout_ms":30}`)})
+	if r.OK || !strings.Contains(r.Error, "sleep 超时（30ms）") {
+		t.Fatalf("sleep timeout: ok=%v err=%q", r.OK, r.Error)
+	}
+	r = runJob(job{ID: "g", Kind: "go", Spec: json.RawMessage(`{"op":"hash","size":50000000,"rounds":100000,"timeout_ms":20}`)})
+	if r.OK || !strings.Contains(r.Error, "go 计算超时（20ms）") {
+		t.Fatalf("go timeout: ok=%v err=%q", r.OK, r.Error)
+	}
+}
+
 // 在 -race 下并发调用 runJob，覆盖潜在共享状态（输出格式/校验/哈希无共享数据）。
 func TestRunJobConcurrent(t *testing.T) {
 	var wg sync.WaitGroup

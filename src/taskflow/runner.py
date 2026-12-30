@@ -16,6 +16,8 @@
 """
 import hashlib
 import json
+import random
+import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -38,6 +40,54 @@ def _check_utf8_text(value, label):
         value.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError("%s 必须是合法 Unicode 字符串（不能含未配对代理项）" % label) from exc
+
+
+def _add_step_version(base, step):
+    """Step.version 非 None 时放进 key：改实现/逻辑时主动让幂等与缓存失效。"""
+    v = getattr(step, "version", None)
+    if v is not None:
+        base["version"] = v
+    return base
+
+
+def _retry_delay_for(step, failed_attempt):
+    """第 failed_attempt 次失败后的退避秒数：retry_delay * backoff^(n-1)，封顶 + 可选抖动。"""
+    delay = float(getattr(step, "retry_delay", 0.0) or 0.0)
+    if delay <= 0:
+        return 0.0
+    backoff = float(getattr(step, "retry_backoff", 2.0) or 2.0)
+    cap = float(getattr(step, "retry_max_delay", 30.0) or 30.0)
+    delay = min(cap, delay * (backoff ** max(0, failed_attempt - 1)))
+    jitter = float(getattr(step, "retry_jitter", 0.0) or 0.0)
+    if jitter > 0:
+        delay = max(0.0, delay * (1.0 + random.uniform(-jitter, jitter)))
+    return delay
+
+
+def _call_with_timeout(fn, payload, timeout):
+    """执行 fn(payload)；timeout（秒）为 None 时直接调用。
+
+    Python 无法强杀线程：超时后抛 TimeoutError，但工作线程（daemon）可能继续跑到自然结束，
+    所以这是“软超时”；需要硬超时的重活请用 Go/C++ job 步骤（由 Go 端超时并完成收尾）。
+    """
+    if timeout is None:
+        return fn(payload)
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn(payload)
+        except BaseException as exc:  # noqa: BLE001  保留原异常类型，交给调用方
+            box["error"] = exc
+
+    t = threading.Thread(target=run, name="taskflow-step", daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        raise TimeoutError("步骤超时（%gs）" % timeout)
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
 
 
 def _data_fp_and_text(data):
@@ -84,7 +134,8 @@ class Step:
     """
 
     def __init__(self, name, fn=None, retries=1, fallback=None, description="", cache=False,
-                 needs=None, job=None):
+                 needs=None, job=None, timeout=None, retry_delay=0.0, retry_backoff=2.0,
+                 retry_max_delay=30.0, retry_jitter=0.0, version=None):
         self.name = name
         self.fn = fn
         # 混血步骤：fn=None + job={kind: cpp|go|sleep, ...}，由 Runner 提交给 Go 并发池执行；
@@ -110,6 +161,27 @@ class Step:
                 raise ValueError("Step.needs 必须是步骤名列表（不能是单个字符串）")
             needs = tuple(needs)
         self.needs = needs
+        # timeout（秒）：Python 步骤是软超时（线程无法强杀）；job 步骤由 Go 端按此值硬超时。
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+                raise ValueError("Step.timeout 必须是正数（秒）或 None：%r" % (timeout,))
+            timeout = float(timeout)
+        self.timeout = timeout
+        for label, value in (("retry_delay", retry_delay), ("retry_max_delay", retry_max_delay)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ValueError("Step.%s 必须是非负数：%r" % (label, value))
+        if isinstance(retry_backoff, bool) or not isinstance(retry_backoff, (int, float)) or retry_backoff < 1.0:
+            raise ValueError("Step.retry_backoff 必须 ≥ 1：%r" % (retry_backoff,))
+        if isinstance(retry_jitter, bool) or not isinstance(retry_jitter, (int, float)) or not (0.0 <= retry_jitter <= 1.0):
+            raise ValueError("Step.retry_jitter 必须在 [0, 1]：%r" % (retry_jitter,))
+        self.retry_delay = float(retry_delay)
+        self.retry_backoff = float(retry_backoff)
+        self.retry_max_delay = float(retry_max_delay)
+        self.retry_jitter = float(retry_jitter)
+        # version：代码/逻辑版本；非 None 时进 key，改版本号即可让幂等跳过与 cache 失效
+        if version is not None and (isinstance(version, bool) or not isinstance(version, (str, int, float))):
+            raise ValueError("Step.version 必须是字符串/数字或 None：%r" % (version,))
+        self.version = version
 
     def __repr__(self):
         return "Step(%r)" % self.name
@@ -223,7 +295,7 @@ class Runner:
         for n in step.needs:
             entry_n = st.steps.get(n)
             needed.append((n, self._entry_data_fp(entry_n) if entry_n is not None else None))
-        return fingerprint({"step": step.name, "ctx": ctx_fp, "needs": needed})
+        return fingerprint(_add_step_version({"step": step.name, "ctx": ctx_fp, "needs": needed}, step))
 
     def _run_parallel_locked(self):
         """单机并行 DAG：按 Step(needs) 依赖就绪即跑，ThreadPoolExecutor 控并发。
@@ -323,8 +395,8 @@ class Runner:
             step = steps[idx]
             payload = self._parallel_payload(st, idx)
             if step.needs is None:
-                key = fingerprint({"step": step.name, "ctx": ctx_fp,
-                                   "prior": chain_for(idx)})
+                key = fingerprint(_add_step_version({"step": step.name, "ctx": ctx_fp,
+                                                     "prior": chain_for(idx)}, step))
             else:
                 key = self._parallel_key(st, idx, ctx_fp)
             prev = st.steps.get(step.name) or {}
@@ -471,6 +543,7 @@ class Runner:
         done_idx = set()
         pending_py = {}       # idx -> None（Python 步骤在跑）
         pending_go = {}       # job_id -> (idx, key, payload, attempt)（Go 作业在跑）
+        delayed_go = {}       # job_id -> (idx, key, payload, attempt)（退避等待中，仍占在途名额）
         prefix = [None] * (n + 1)
         prefix[0] = ctx_fp
         waiting = None        # (idx, payload)
@@ -507,6 +580,7 @@ class Runner:
                 base = {"step": step.name, "ctx": ctx_fp, "needs": needed}
             if step.job is not None:
                 base["job"] = step.job
+            _add_step_version(base, step)
             return fingerprint(base)
 
         def pump():
@@ -577,20 +651,37 @@ class Runner:
             job_id = step.name          # 步骤名唯一；失败重试会等上次结果回来后再提交
             pending_go[job_id] = (idx, key, payload, attempt)
             try:
-                scheduler.submit_job(job_id, step.job)
+                if getattr(step, "timeout", None) is not None:
+                    scheduler.submit_job(job_id, step.job,
+                                         timeout_ms=max(1, int(round(step.timeout * 1000))))
+                else:
+                    scheduler.submit_job(job_id, step.job)
             except Exception as exc:  # noqa: BLE001
                 events.put(("go_submit_error", job_id, str(exc)[:300]))
 
         def finish_job_failure(step, idx, key, payload, attempt, error):
             nonlocal failed_error
             if attempt <= step.retries:
-                trace.log("retry", step=step.name, attempt=attempt, error=error[:200])
-                submit_job(idx, key, payload, attempt + 1)
+                delay = _retry_delay_for(step, attempt)
+                trace.log("retry", step=step.name, attempt=attempt, error=error[:200],
+                          delay=round(delay, 3))
+                if delay <= 0:
+                    submit_job(idx, key, payload, attempt + 1)
+                else:
+                    job_id = step.name
+                    delayed_go[job_id] = (idx, key, payload, attempt + 1)
+
+                    def retry_later(job_id=job_id, delay=delay):
+                        time.sleep(delay)
+                        events.put(("go_retry_ready", job_id))
+
+                    threading.Thread(target=retry_later, name="taskflow-retry-timer",
+                                     daemon=True).start()
                 return
             if step.fallback is not None:
                 trace.log("fallback", step=step.name, error=error[:200])
                 try:
-                    fb = step.fallback(payload)
+                    fb = _call_with_timeout(step.fallback, payload, getattr(step, "timeout", None))
                     sr = fb if isinstance(fb, StepResult) else StepResult(data=fb)
                     if not sr.source:
                         sr.source = "fallback"
@@ -652,16 +743,18 @@ class Runner:
                 while True:
                     # 1) 有界提交：Python 步骤 + Go 作业合计最多 max_workers 个在途
                     while (failed_error is None and waiting is None and ready
-                           and (len(pending_py) + len(pending_go)) < self.max_workers):
+                           and (len(pending_py) + len(pending_go) + len(delayed_go)) < self.max_workers):
                         schedule_ready(ready.popleft(), pool)
                     # 2) 没有在跑任务：完成 / 暂停 / 失败 / 死锁
                     if not pending_py and not pending_go:
                         if failed_error is not None or waiting is not None or len(done_idx) == n:
                             break
-                        if ready:
+                        if ready and not delayed_go:
                             continue
-                        failed_error = "混血调度无可执行步骤（依赖未满足）"
-                        break
+                        if not delayed_go:
+                            failed_error = "混血调度无可执行步骤（依赖未满足）"
+                            break
+                        # 只剩退避等待中的重试：不提交新步骤，等 go_retry_ready 事件
                     # 3) 等下一个事件（Python 步骤完成 / Go 作业结果 / 故障）
                     ev = events.get()
                     etype = ev[0]
@@ -713,16 +806,27 @@ class Runner:
                             continue
                         idx, key, payload, attempt = ent
                         finish_job_failure(steps[idx], idx, key, payload, attempt, error)
+                    elif etype == "go_retry_ready":
+                        job_id = ev[1]
+                        ent = delayed_go.pop(job_id, None)
+                        if ent is None:
+                            continue
+                        if failed_error is not None or waiting is not None:
+                            continue       # 任务已在别处失败/等待，不再提交退避中的重试
+                        idx, key, payload, attempt = ent
+                        submit_job(idx, key, payload, attempt)
                     elif etype == "go_eof":
                         # Go 进程意外退出：所有在途作业按失败处理（已完成的已入库），
                         # 不再提交新步骤；等在跑的 Python 步骤收尾后落 failed。
                         if failed_error is None:
                             failed_error = "Go 调度器意外退出：%s" % ev[1]
                         pending_go.clear()
+                        delayed_go.clear()
                     elif etype == "go_protocol":
                         if failed_error is None:
                             failed_error = "Go 协议错误（stdout 混入非 JSON 行）：%s" % ev[1]
                         pending_go.clear()
+                        delayed_go.clear()
             finally:
                 stop_pump.set()
                 pump_thread.join(timeout=1.0)
@@ -803,19 +907,21 @@ class Runner:
                 # 跳过/缓存命中路径因此省掉构造 prior dict 的开销（长链/多 gate 恢复更明显）。
                 needs = getattr(step, "needs", None)
                 if needs is None:
-                    key = fingerprint({"step": step.name, "ctx": ctx_fp, "prior": chain})
+                    key = fingerprint(_add_step_version({"step": step.name, "ctx": ctx_fp,
+                                                         "prior": chain}, step))
                 else:
                     # 只依赖显式声明的 needs（+ context），无关前序步骤变化不触发本步重跑
                     needed = []
                     for n in needs:
                         entry_n = st.steps.get(n)
                         needed.append((n, self._entry_data_fp(entry_n) if entry_n is not None else None))
-                    key = fingerprint({"step": step.name, "ctx": ctx_fp, "needs": needed})
+                    key = fingerprint(_add_step_version({"step": step.name, "ctx": ctx_fp,
+                                                         "needs": needed}, step))
             else:
                 payload = self._step_input(st, step)
-                key = fingerprint({"step": step.name,
-                                   "context": payload.get("context"),
-                                   "prior": payload.get("prior")})
+                key = fingerprint(_add_step_version({"step": step.name,
+                                                     "context": payload.get("context"),
+                                                     "prior": payload.get("prior")}, step))
 
             # 幂等：同输入已成功过 → 跳过，直接复用结果
             if prev.get("ok") and prev.get("key") == key:
@@ -1010,7 +1116,7 @@ class Runner:
         while attempts <= step.retries:
             attempts += 1
             try:
-                out = step.fn(payload)
+                out = _call_with_timeout(step.fn, payload, getattr(step, "timeout", None))
                 if out is WAITING:
                     return WAITING
                 sr = out if isinstance(out, StepResult) else StepResult(data=out)
@@ -1018,12 +1124,15 @@ class Runner:
                 return sr
             except Exception as exc:  # noqa: BLE001
                 if attempts <= step.retries:
+                    delay = _retry_delay_for(step, attempts)
                     self.trace.log("retry", step=step.name, attempt=attempts,
-                                   error=str(exc)[:200])
+                                   error=str(exc)[:200], delay=round(delay, 3))
+                    if delay > 0:
+                        time.sleep(delay)
                     continue
                 if step.fallback is not None:
                     self.trace.log("fallback", step=step.name, error=str(exc)[:200])
-                    fb = step.fallback(payload)
+                    fb = _call_with_timeout(step.fallback, payload, getattr(step, "timeout", None))
                     sr = fb if isinstance(fb, StepResult) else StepResult(data=fb)
                     if not sr.source:
                         sr.source = "fallback"
