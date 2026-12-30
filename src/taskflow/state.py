@@ -116,15 +116,20 @@ class TaskState:
         return sum(int((s or {}).get("cost_si") or 0) for s in self.steps.values())
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """原子写：同目录临时文件 + os.replace，避免写一半被中断。"""
+def _atomic_write_text(path: Path, text: str, fsync: bool = True) -> None:
+    """原子写：同目录临时文件 + os.replace，避免写一半被中断。
+
+    fsync=True（默认）额外落盘，防掉电/OS 崩溃；fsync=False 只用原子替换，
+    防进程被杀（页缓存仍在），更快但掉电可能丢最后若干步（下次重跑，不会写坏）。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
             fh.flush()
-            os.fsync(fh.fileno())
+            if fsync:
+                os.fsync(fh.fileno())
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -137,11 +142,43 @@ def _atomic_write_text(path: Path, text: str) -> None:
 class RunStore:
     """任务状态的持久化：state.json（原子写）+ events.jsonl（追加）。"""
 
-    def __init__(self, root):
+    def __init__(self, root, fsync=True):
         self.root = Path(root)
         self.state_path = self.root / "state.json"
         self.events_path = self.root / "events.jsonl"
         self.steps_log_path = self.root / "steps.jsonl"
+        self.fsync = bool(fsync)
+        self._steps_fh = None
+        self._events_fh = None
+
+    # ---- 文件句柄复用（每个 Runner 生命周期内只 open 一次，减少每步 open/close 开销）----
+    def _ensure_steps_fh(self):
+        if self._steps_fh is None:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self._steps_fh = self.steps_log_path.open("a", encoding="utf-8")
+        return self._steps_fh
+
+    def _ensure_events_fh(self):
+        if self._events_fh is None:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self._events_fh = self.events_path.open("a", encoding="utf-8")
+        return self._events_fh
+
+    def _close_steps_fh(self):
+        if self._steps_fh is not None:
+            try:
+                self._steps_fh.close()
+            finally:
+                self._steps_fh = None
+
+    def close(self):
+        """关闭事件/journal 文件句柄（Runner 结束时调用；可重复调用）。"""
+        self._close_steps_fh()
+        if self._events_fh is not None:
+            try:
+                self._events_fh.close()
+            finally:
+                self._events_fh = None
 
     # ---- 优化格式（key_scheme=2）----
     # 追加式 journal：每完成一步往 steps.jsonl 追加一行 {"name":步骤, "state":{...data...}}；
@@ -149,17 +186,27 @@ class RunStore:
     # 只在 run 开始 / WAIT / failed / approve / done 等状态切换时写，不再每步重写全量状态。
     # 崩溃恢复：state.json 原子写；journal 尾部半行在重放时跳过；Runner 从 0 重扫，
     # 已落 journal 且 key 一致的步骤幂等跳过。
-    def append_step(self, name, entry):
-        """追加一步结果并 fsync；同一 name 多次追加以最后一行为准（重跑覆盖语义）。"""
-        self.root.mkdir(parents=True, exist_ok=True)
-        row = {"name": name, "state": {k: v for k, v in entry.items() if k != "_journaled"}}
-        line = json.dumps(row, ensure_ascii=False) + "\n"
-        with self.steps_log_path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
+    def append_step(self, name, entry, data_text=None):
+        """追加一步结果；同一 name 多次追加以最后一行为准（重跑覆盖语义）。
+
+        data_text：调用方已用 json.dumps(entry["data"], sort_keys) 序列化好的文本，
+        直接拼进 journal 行，避免把大结果再 dumps 一遍（格式仍是 {"name","state":{...,"data":...}}）。
+        """
+        meta = {k: v for k, v in entry.items() if k not in ("data", "_journaled")}
+        if data_text is None:
+            row = {"name": name, "state": {**meta, "data": entry.get("data")}}
+            line = json.dumps(row, ensure_ascii=False) + "\n"
+        else:
+            meta_json = json.dumps(meta, ensure_ascii=False)
+            body = meta_json[:-1] + (', "data": ' if len(meta_json) > 2 else '"data": ') + data_text + "}"
+            line = '{"name": %s, "state": %s}\n' % (json.dumps(name, ensure_ascii=False), body)
+        fh = self._ensure_steps_fh()
+        fh.write(line)
+        fh.flush()
+        if self.fsync:
             os.fsync(fh.fileno())
         entry["_journaled"] = True
-        return row
+        return None
 
     def _replay_steps(self):
         """重放 journal 得到 {步骤名: 最新状态}；损坏/半行跳过。"""
@@ -192,6 +239,7 @@ class RunStore:
           所以「大结果 + 反复幂等复跑」不会每次 DONE 都重写整份数据。
         返回 {"steps": 保留步数, "before": 原字节数, "after": 压缩后字节数, "compacted": 是否重写}。
         """
+        self._close_steps_fh()      # 重写前先关句柄，避免旧句柄指向被替换的旧文件
         before = self.steps_log_path.stat().st_size if self.steps_log_path.exists() else 0
         if state is not None and getattr(state, "key_scheme", 1) == 2:
             entries = {}
@@ -211,7 +259,7 @@ class RunStore:
         lines = [json.dumps({"name": name, "state": entry}, ensure_ascii=False) + "\n"
                  for name, entry in entries.items()]
         text = "".join(lines)
-        _atomic_write_text(self.steps_log_path, text)
+        _atomic_write_text(self.steps_log_path, text, fsync=self.fsync)
         after = self.steps_log_path.stat().st_size if self.steps_log_path.exists() else 0
         return {"steps": len(entries), "before": before, "after": after, "compacted": True}
 
@@ -231,7 +279,8 @@ class RunStore:
         if getattr(state, "key_scheme", 1) != 2:
             # 旧任务（key_scheme=1）保持原格式：内联数据、旧 key 算法，升级不强制重跑
             _atomic_write_text(self.state_path,
-                               json.dumps(state.to_dict(), ensure_ascii=False, indent=2))
+                               json.dumps(state.to_dict(), ensure_ascii=False, indent=2),
+                               fsync=self.fsync)
             return
         # 新格式（scheme=2）：手动构造的、还没进 journal 的步骤先补写（Runner 路径已自行 append_step）
         for name, entry in list((state.steps or {}).items()):
@@ -246,13 +295,14 @@ class RunStore:
             "created": state.created, "updated": state.updated, "key_scheme": 2,
         }
         _atomic_write_text(self.state_path,
-                           json.dumps(payload, ensure_ascii=False, indent=2))
+                           json.dumps(payload, ensure_ascii=False, indent=2),
+                           fsync=self.fsync)
 
     def event(self, kind: str, **fields):
-        self.root.mkdir(parents=True, exist_ok=True)
         row = {"ts": round(time.time(), 3), "event": kind, **fields}
-        with self.events_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        fh = self._ensure_events_fh()
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        fh.flush()
         return row
 
     def events(self):

@@ -14,6 +14,7 @@
     · 不支持跨机器调度 —— 需要时换 Temporal/Prefect，接口已隔离在 Runner 后面
     · 不做超时控制 —— 单步超时交给 LLM client / 外部任务自己处理
 """
+import hashlib
 import json
 import time
 
@@ -26,6 +27,21 @@ from .trace import Trace
 
 # 步骤要求人工确认时返回这个哨兵值
 WAITING = object()
+
+
+def _data_fp_and_text(data):
+    """一次序列化同时得到 (data_fp, json_text)。
+
+    dict/list：与 fingerprint(data) 的公式完全一致（sort_keys 的 JSON 的 sha1 前 20 位），
+    复用同一份 text 写 journal，避免同一份数据被 json.dumps 三遍（校验/指纹/写盘）。
+    其它类型：保持 fingerprint() 原语义（str(value)），并校验可 JSON 化。
+    """
+    if isinstance(data, (dict, list)):
+        text = json.dumps(data, ensure_ascii=False, sort_keys=True)
+        fp = hashlib.sha1(text.encode("utf-8")).hexdigest()[:20]
+        return fp, text
+    json.dumps(data, ensure_ascii=False)      # 校验可 JSON 序列化（不可序列化抛 TypeError）
+    return fingerprint(data), json.dumps(data, ensure_ascii=False)
 
 
 class StepResult:
@@ -74,7 +90,7 @@ class Runner:
     """顺序执行一组 Step，负责持久化与容错。"""
 
     def __init__(self, steps, workdir, task_id="task", cache_dir=None, trace_path=None,
-                 context=None):
+                 context=None, fsync=True):
         self.steps = list(steps)
         seen = set()
         for s in self.steps:
@@ -85,7 +101,7 @@ class Runner:
                 # 状态按步骤名存；重名会互相覆盖 prior 和结果，必须在入口拒绝
                 raise ValueError("步骤名称重复：%s" % name)
             seen.add(name)
-        self.store = RunStore(workdir)
+        self.store = RunStore(workdir, fsync=fsync)
         self.task_id = task_id
         self.cache = Cache(cache_dir) if cache_dir else None
         self.trace = Trace(trace_path)
@@ -128,12 +144,14 @@ class Runner:
         while st.cursor < len(self.steps):
             step = self.steps[st.cursor]
             prev = st.steps.get(step.name) or {}
-            payload = self._step_input(st, step)
             # key 只取「内容相关」的部分：人工确认标记不进 key ——
             # 否则 approve 之后前面所有步骤的 key 都会变，导致整条任务重跑。
             if scheme == 2:
+                # scheme=2 的 key 只依赖 (step, ctx_fp, chain)，不需要先构造 prior payload；
+                # 跳过/缓存命中路径因此省掉构造 prior dict 的开销（长链/多 gate 恢复更明显）。
                 key = fingerprint({"step": step.name, "ctx": ctx_fp, "prior": chain})
             else:
+                payload = self._step_input(st, step)
                 key = fingerprint({"step": step.name,
                                    "context": payload.get("context"),
                                    "prior": payload.get("prior")})
@@ -158,10 +176,10 @@ class Runner:
                     tokens=0, cost_si=0, error="", ts=time.time(),
                     source="cache").__dict__
                 if scheme == 2:
-                    data_fp = fingerprint(cached)
+                    data_fp, data_text = _data_fp_and_text(cached)
                     entry["data_fp"] = data_fp
                     chain = chain_fingerprint(chain, step.name, data_fp)
-                    self.store.append_step(step.name, entry)
+                    self.store.append_step(step.name, entry, data_text=data_text)
                 st.steps[step.name] = entry
                 st.cursor += 1
                 self._clear_approval(st, step.name)
@@ -172,6 +190,8 @@ class Runner:
                 self.trace.log("cache_hit", step=step.name, key=key)
                 continue
 
+            if scheme == 2:
+                payload = self._step_input(st, step)   # 真正要执行/等人工时才构造 prior payload
             try:
                 result = self._execute(step, payload, key)
             except Exception as exc:  # noqa: BLE001  fallback 也没有时的最终失败
@@ -198,8 +218,12 @@ class Runner:
             sr = result if isinstance(result, StepResult) else StepResult(data=result)
             # 数据契约：data 必须可 JSON 序列化（state.json 要落盘）。
             # 之前这里直接抛 TypeError 出 run()、磁盘状态停在 running；现在按步骤失败处理。
+            data_fp = data_text = None
             try:
-                json.dumps(sr.data, ensure_ascii=False)
+                if scheme == 2:
+                    data_fp, data_text = _data_fp_and_text(sr.data)
+                else:
+                    json.dumps(sr.data, ensure_ascii=False)
             except (TypeError, ValueError) as exc:
                 st.status = STATUS_FAILED
                 st.error = "%s: 结果不可 JSON 序列化（%s）" % (step.name, str(exc)[:200])
@@ -214,10 +238,9 @@ class Runner:
                 tokens=sr.tokens, cost_si=sr.cost_si, error=sr.error,
                 ts=time.time(), source=sr.source).__dict__
             if scheme == 2:
-                data_fp = fingerprint(sr.data)
                 entry["data_fp"] = data_fp
                 chain = chain_fingerprint(chain, step.name, data_fp)
-                self.store.append_step(step.name, entry)
+                self.store.append_step(step.name, entry, data_text=data_text)
             st.steps[step.name] = entry
             st.cursor += 1
             self._clear_approval(st, step.name)
@@ -344,6 +367,7 @@ class Runner:
         if self.cache is not None:
             self.cache.close()
         self.trace.close()
+        self.store.close()
 
     # ---------------- 查询 ----------------
     def result_of(self, name):

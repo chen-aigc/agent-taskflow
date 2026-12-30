@@ -114,6 +114,8 @@ r.run()                    # → done
 · state.json 不是数据库 —— 单写者、单任务目录；多人并发要换存储
 · 新任务（key_scheme=2）用 steps.jsonl 追加 journal + 增量指纹链；旧任务保持旧格式兼容（旧格式仍 O(N²)）
 · journal 只追加：同一步重跑追加新行、加载最后一行生效；DONE 自动 compact 压回每步一行，运行中途可手动 compact
+· fsync 可选：Runner(..., fsync=True) 默认掉电安全；fsync=False 去掉 os.fsync（进程被杀可恢复，掉电可能丢尾部/重跑）
+· scheme=2 跳过已完成步骤时只算 key/链，不构造 prior payload；step 结果只序列化一次（同一份 JSON 文本算 data_fp + 写 journal）
 ```
 
 ## 八、已接过的业务（示例）
@@ -144,7 +146,7 @@ src/taskflow/runner.py     Step / Runner / StepResult / WAITING
 src/taskflow/state.py      TaskState / RunStore（state.json 原子写 + steps.jsonl 追加 journal）
 src/taskflow/cache.py      Cache（含旧格式兼容）
 src/taskflow/trace.py      Trace（JSONL 轨迹）
-tests/test_runtime.py                30 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存/journal/compact/旧格式兼容
+tests/test_runtime.py                33 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存/journal/compact/fsync/旧格式兼容
 benchmarks/bench.py                  同一负载基准（基线 commit 6b26899 vs 当前）
 docs/performance.md                  优化前后对比、剩余上限、复现方法
 examples/demo.py                     4 步任务的完整演示

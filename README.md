@@ -38,7 +38,7 @@
 - **成本内建**：`StepResult(tokens=..., cost_si=...)`；任务级 `total_tokens() / total_cost_si()`；金额用整数（1 元 = 100 万微元），避免浮点误差
 - **缓存**：`Step(..., cache=True)` 的步骤，`Runner(cache_dir=...)` 会按输入指纹自动命中缓存（跨 workdir / 状态丢失后也能复用；命中时 tokens 记 0、`source="cache"`；**默认不缓存**，有副作用或人工确认的步骤不要开；fallback 结果不缓存）
 - **轨迹**：`Trace` 写 JSONL；`RunStore.events()` 读事件流
-- **长链路线性写入（2026-12-30）**：增量指纹链 + 追加式 journal + 可选缓存 + DONE 收尾压缩（compact）；1600 步 ×1KB 约 7s（旧版 39s），800 步幂等复跑约 0.1s（旧版 17s）；旧任务（无 `key_scheme`）保持旧格式兼容
+- **长链路线性写入（2026-12-30）**：增量指纹链 + 追加式 journal + 可选缓存 + DONE 收尾压缩（compact）+ 句柄复用 + 单次序列化；1600 步 ×1KB 默认约 5s / `fsync=False` 快速档约 0.3s（旧版 39s），800 步幂等复跑约 0.04s；旧任务（无 `key_scheme`）保持旧格式兼容
 
 ## 安装
 
@@ -80,7 +80,7 @@ r.run()                # → done
 
 完整可跑示例：`python examples/demo.py`（重试 → 暂停 → 人工确认 → 新 Runner 从磁盘恢复 → 再跑零调用）。
 
-## 行为保证（都有测试钉死，30 个用例）
+## 行为保证（都有测试钉死，33 个用例）
 
 | 场景 | 行为 |
 |---|---|
@@ -96,29 +96,30 @@ r.run()                # → done
 | 步骤结果/上下文不可 JSON 化 | `Runner` 初始化时明确报错；步骤结果不可序列化记 `failed`，状态不会停在 running |
 | 重名步骤 | `Runner` 初始化直接抛 `ValueError` |
 | 缓存（`Step(cache=True)` + `cache_dir`） | 同输入跨 workdir 命中；命中 `tokens=0, source="cache"`；fallback 不缓存；默认关闭 |
+| `fsync` 参数 | 默认 `fsync=True`：step journal / state.json / compact 落盘（掉电安全）；`fsync=False`：不调 `os.fsync`，进程被杀仍可恢复，掉电可能丢尾部/重跑 |
 | 新任务格式（`key_scheme=2`） | `state.json` 只存任务级字段；每步数据追加进 `steps.jsonl`（含 data/data_fp）；加载时重放 journal（尾部半行跳过），增量指纹链 |
 | journal 收尾压缩 | 任务 `DONE` 时自动 `compact`（每步只留最后一行；若本来无重复行则跳过重写）；也可手动 `RunStore(workdir).compact()`；运行中断/WAITING 时仍保留完整 journal |
 | 旧任务格式（无 `key_scheme`） | 按 scheme=1 处理：旧 key 算法 + 内联 `state.json`，升级不强制重跑；新增步骤照常执行 |
 
 ```bash
-python -m pytest tests -q      # 30 passed
+python -m pytest tests -q      # 33 passed
 ```
 
 ## 性能（2026-12-30 优化前后实测）
 
-同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.2.0：
+同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.2.2：
 
-| 负载 | 优化前 | 优化后 | 提速 |
+| 负载 | 优化前 | 默认（fsync=True） | 极致档（fsync=False） |
 |---|---:|---:|---:|
-| 200 步 × 1KB | 1.28s | 0.81s | 1.6× |
-| 800 步 × 1KB | 11.26s | 3.27s | 3.4× |
-| 1600 步 × 1KB | 39.00s | 6.87s | 5.7× |
-| 200 步 × 100KB | 18.55s | 1.11s | 16.7× |
-| 800 步幂等复跑 | 17.17s | 0.10s | 170× |
-| 单步 50MB 结果（run / 复跑） | 0.60s / 0.76s | 0.72s / 0.30s | ~1× / 2.5× |
-| 200 个串行 WAITING gate | 5.70s | 4.58s | 1.2× |
+| 200 步 × 1KB | 1.28s | 0.60s | **0.027s** |
+| 800 步 × 1KB | 11.26s | 2.40s | **0.10s** |
+| 1600 步 × 1KB | 39.00s | 4.96s | **0.29s** |
+| 200 步 × 100KB | 18.55s | 0.76s | **0.14s** |
+| 800 步幂等复跑 | 17.17s | 0.038s | **0.029s** |
+| 单步 50MB 结果（run / 复跑） | 0.60s / 0.76s | 0.44s / 0.31s | 0.42s / **0.29s** |
+| 200 个串行 WAITING gate | 5.70s | 4.07s | **1.33s** |
 
-优化后每步成本接近线性（约 4ms/步，主要是 journal 一次 fsync）；DONE 自动 compact 把反复重跑的 journal 压回每步一行（无重复行时跳过重写，50MB 大结果不会每次重写）。细节、剩余边界与复现方式见 `docs/performance.md`。
+默认档每步成本接近线性（约 3ms/步，主要是 journal 一次 fsync）；`fsync=False` 快速档去掉逐步 fsync（进程被杀仍可恢复，掉电可能丢尾部、重跑补齐）。DONE 自动 compact 把反复重跑的 journal 压回每步一行（无重复行时跳过重写，50MB 大结果不会每次重写）。细节、剩余边界与复现方式见 `docs/performance.md`。
 
 ## 状态机
 
@@ -138,7 +139,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | `RunStore` | `state.json`（原子写）+ `events.jsonl` | 崩溃后能接着跑的关键 |
 | `Cache` / `Trace` | 动作缓存 + 轨迹 | 贵的调用只花一次；每步都有记录 |
 
-`Runner(steps, workdir, task_id="task", cache_dir=None, trace_path=None)`；`r.run()`；`r.approve(note="")`；`r.result_of(name)`；`r.cost_summary()`。
+`Runner(steps, workdir, task_id="task", cache_dir=None, trace_path=None, context=None, fsync=True)`；`r.run()`；`r.approve(note="")`；`r.result_of(name)`；`r.cost_summary()`。
 
 ## 为什么不直接用 Temporal / LangGraph
 
@@ -167,6 +168,7 @@ pending ──run()──> running ──全部步骤完成──> done
 - `steps.jsonl` 是追加式 journal：同一步重跑会追加新行（加载时最后一行生效）；**任务 DONE 自动 compact** 压回每步一行，运行中途可手动 `RunStore(workdir).compact()`；`events.jsonl` 仍随每次运行追加（每步一条，很小）。
 - scheme=2 的任务恢复时从第 0 步重扫（journal + key 幂等跳过），所以 `state.json` 的 `cursor` 在运行中可能滞后；外部读状态请用 `RunStore.load()`，不要直接解析 `state.json` 的步骤数据。
 - 并发写同一 workdir 仍不支持（单写者）：两个进程同时跑都会报 done，但 journal 会交错/丢行（实测 40 次调用只剩 34 条）；需要并发请换存储/调度。
+- `fsync=False` 快速档：进程被 kill 仍安全（实测恢复 30/30、最多重跑在途 1 步）；掉电/OS 崩溃可能丢尾部或 state.json 损坏 → 当无状态从 0 重跑，不会写坏数据。要掉电零重复请保持默认 `fsync=True`。
 
 ## 已被谁用过
 
@@ -183,7 +185,7 @@ taskflow/
 │  ├─ state.py        TaskState / RunStore / 原子写 / 状态常量
 │  ├─ cache.py        指纹 / Cache
 │  └─ trace.py        Trace（JSONL）
-├─ tests/test_runtime.py   30 个用例
+├─ tests/test_runtime.py   33 个用例
 ├─ examples/demo.py        4 步演示（重试/人工/续跑/幂等）
 ├─ docs/design.md          设计说明（一页讲清）
 ├─ docs/performance.md     性能优化前后对比 / 上限与边界 / 复现方法
@@ -197,5 +199,5 @@ taskflow/
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
-- 状态格式（v0.2.1）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容。
+- 状态格式（v0.2.2）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容。
 - 许可：MIT。

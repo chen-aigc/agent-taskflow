@@ -558,3 +558,53 @@ def test_compact_on_empty_dir_and_waiting_state(tmp_path):
     st3 = st2.run()
     assert st3.status == STATUS_DONE and st3.steps["gate"]["data"] == "G"
     assert len((d / "steps.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+
+
+# --------------------------------------------------------------------------
+# 2026-12-30 极致优化：fsync 可选 / 句柄复用 / scheme2 跳过不构造 payload
+# --------------------------------------------------------------------------
+def test_fsync_flag_controls_os_fsync(tmp_path, monkeypatch):
+    import taskflow.state as sm
+
+    calls = []
+    monkeypatch.setattr(sm.os, "fsync", lambda fd: calls.append(fd))
+
+    st = Runner([Step("a", lambda p: StepResult(data=1))], tmp_path / "safe").run()
+    assert st.status == STATUS_DONE
+    assert len(calls) >= 1, "默认 fsync=True 应调用 os.fsync（掉电安全）"
+
+    calls.clear()
+    d = tmp_path / "fast"
+    st2 = Runner([Step("a", lambda p: StepResult(data=1))], d, fsync=False).run()
+    assert st2.status == STATUS_DONE and calls == [], "fsync=False 不调用 os.fsync"
+    assert RunStore(d).load().steps["a"]["data"] == 1, "fsync=False 仍能正常读回"
+    # 幂等复跑也不调用 fsync
+    Runner([Step("a", lambda p: StepResult(data=1))], d, fsync=False).run()
+    assert calls == []
+
+
+def test_store_handles_closed_after_run(tmp_path):
+    r = Runner([Step("a", lambda p: StepResult(data=1)), Step("b", lambda p: StepResult(data=2))], tmp_path)
+    r.run()
+    assert r.store._steps_fh is None and r.store._events_fh is None, "run 结束应关闭文件句柄"
+    assert len(RunStore(tmp_path).events()) >= 3
+
+
+def test_scheme2_skip_does_not_build_payload(tmp_path, monkeypatch):
+    """已完成的步骤在 scheme2 重扫时只算 key/链，不构造 prior payload。"""
+    steps = [Step("a", lambda p: StepResult(data="A")),
+             Step("b", lambda p: StepResult(data="B")),
+             Step("c", lambda p: StepResult(data="C"))]
+    Runner(steps, tmp_path).run()
+    r2 = Runner(steps, tmp_path)
+    calls = []
+    orig = r2._step_input
+
+    def spy(st, step):
+        calls.append(step.name)
+        return orig(st, step)
+
+    monkeypatch.setattr(r2, "_step_input", spy)
+    st = r2.run()
+    assert st.status == STATUS_DONE
+    assert calls == [], "全部跳过时不应构造任何 payload"
