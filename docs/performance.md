@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.5.5（上一行全部 + 混血执行：Python 编排 + Go 并发池 + C++ CPU worker + 压力测试/阻塞背压 + 安全/健壮性加固（worker 输出上限、job 分发再校验、坏编码行跳过、孤立代理项校验、cpp_bin 绝对路径）+ Linux CI 验证（Go 单测/fuzz/race 浸泡、C++ ASan+UBSan 236 例参数 fuzz、GLIBCXX 加固构建），见 `docs/hybrid.md`、`docs/security.md`）
+> 优化：v0.5.6（上一行全部 + 混血执行：Python 编排 + Go 并发池 + C++ CPU worker + 压力测试/阻塞背压 + 安全/健壮性加固 + Linux CI 验证 + 20 分钟持续 soak，见 `docs/hybrid.md`、`docs/security.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -165,6 +165,17 @@
 
 **v0.5.5 补充验证（不计入吞吐）**：C++ ASan/UBSan 下 236 例参数 fuzz（36 固定边界 + 200 随机）、Go 5 个单测 + 2 个 fuzz target（`go test -race` + 各 5s fuzz）、随机 race 浸泡 3 轮×160=480 作业（0 DATA RACE）、加固构建 236 例 fuzz + 23 测试；CI run `52803141640` 全部 success；Windows 无 sanitizer 工具链，本地用 GLIBCXX debug/assertions 跑 236 例 fuzz（bad=0）。详见 `docs/security.md` 第 10 节。
 
+## 五·九、混血持续浸泡（v0.5.6，2026-12-31，本机 16 核）
+
+`benchmarks/hybrid_soak.py`：每周期 fresh workdir + 共享 cache，混合 Python 步骤（重试、缓存、join）、16 个 Go/C++ 作业（sleep/Go hash/C++ hash/C++ primes）、周期 WAITING+approve、周期 fsync=True、周期 kill Go + 恢复；每 5 秒采样 Go/Python RSS 与线程数。
+
+| 浸泡 | 规模 | 结果 |
+|---|---|---|
+| 20 分钟主浸泡（workers=8；每 7 周期 gate、每 20 周期 fsync、每 2500 周期 kill Go） | 10,502 周期 / 211,508 步 / 168,048 作业 | **0 失败**；1,500 个 WAITING/approve 周期、10,497 次缓存命中、4/4 次 kill Go 恢复；周期 p50 94.4ms / p95 186.7ms / max 858ms / avg 112.4ms；176.25 steps/s；Go RSS 6.3→峰值 19.8→末 18.1MB；Python RSS 24.1→25.6MB（峰值 25.8）；线程 4–7 |
+| 3 分钟高频 chaos 专项（每 40 周期 kill Go，seed 99） | 1,310 周期 / 26,173 步 / 21,088 作业 | **0 失败**；**32/32 次 kill Go 恢复**；p50 98.4ms / p95 251.2ms / max 870.8ms；Go RSS 6.3→峰值 14.3MB；Python RSS 24.1→25.2MB |
+
+说明：CI 保留短 race 浸泡（480 作业）做每次提交的快速回归；20 分钟 soak 适合本地/夜间长跑，不放进每次 push 的 CI。限制：单机、Windows、workers=8、fsync 仅 1/20 周期，未覆盖磁盘满/断电/权限错误/Python 被杀/24h 长稳；详见 `docs/security.md` 第 11 节。结果 JSON：`docs/hybrid_soak_results.json`、`docs/hybrid_soak_chaos_results.json`。
+
 ## 六、复现
 
 ```bash
@@ -180,4 +191,8 @@ python benchmarks/hybrid_bench.py --repeat 3
 python examples/hybrid_demo.py
 python benchmarks/hybrid_stress.py --out docs/hybrid_stress_results.json
 python benchmarks/hybrid_security_probe.py --out docs/hybrid_security_results.json
+
+# 持续浸泡（本地/夜间；20 分钟主浸泡 + 3 分钟 chaos 专项）
+python benchmarks/hybrid_soak.py --minutes 20 --workers 8 --seed 20261231 --gate-every 7 --chaos-every 2500 --fsync-every 20 --out docs/hybrid_soak_results.json
+python benchmarks/hybrid_soak.py --minutes 3 --workers 8 --seed 99 --gate-every 5 --chaos-every 40 --fsync-every 10 --out docs/hybrid_soak_chaos_results.json
 ```

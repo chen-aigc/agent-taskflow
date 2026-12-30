@@ -119,7 +119,7 @@ events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N �
 ```
 · 并行是单机线程池 DAG（max_workers）：needs 只能指向写在前面的步骤（无环）；needs=None 仍串行；不做多机/单步超时/抢占；CPU 密集重活交给子进程/外部服务
 · 混血是单机常驻 Go 池 + 每作业一个 C++ 子进程：需要本机 g++/go 构建 hybrid/bin/（产物不入库）；GoScheduler 由调用方管理、同时只服务一个 Runner；job 只支持白名单 primes/hash/sleep（不接受任意 argv/shell）；C++ 超时由 Go 侧 job_timeout_ms 控制；Python 步骤仍受 GIL；协议为内部 JSON Lines，无版本协商
-· 安全边界（v0.5.5）：workdir/状态/审批/缓存按受信本地文件处理（无签名/MAC，有写权限者可伪造 approval、伪造 journal/cache 或预置硬链接写穿 journal）；GoScheduler.submit()/Go stdin 是低层执行原语（任意 bin+args），仅 Step(job=...) 走白名单；worker stdout 1MiB / stderr 64KiB 上限、job 分发时重新校验；坏的 UTF-8 行只跳过该行，孤立代理项初始化即拒绝；POSIX 删除 .lock 可绕过单写者（Linux CI 实测），锁不是安全边界；C++/Go 参数 fuzz 与 race 浸泡见 docs/security.md 第 10 节
+· 安全边界（v0.5.6）：workdir/状态/审批/缓存按受信本地文件处理（无签名/MAC，有写权限者可伪造 approval、伪造 journal/cache 或预置硬链接写穿 journal）；GoScheduler.submit()/Go stdin 是低层执行原语（任意 bin+args），仅 Step(job=...) 走白名单；worker stdout 1MiB / stderr 64KiB 上限、job 分发时重新校验；坏的 UTF-8 行只跳过该行，孤立代理项初始化即拒绝；POSIX 删除 .lock 可绕过单写者（Linux CI 实测），锁不是安全边界；C++/Go 参数 fuzz、race 浸泡与 20 分钟 soak 见 docs/security.md 第 10/11 节
 · 不支持跨机器调度 —— 需要时换框架，不硬造
 · 不做单步超时 —— 交给 LLM client / 外部任务自己处理
 · state.json 不是数据库 —— 单写者、单任务目录；多人并发要换存储
@@ -171,6 +171,9 @@ benchmarks/hybrid_security_probe.py  安全探针（输出洪泛内存 + 信任�
 benchmarks/hybrid_race_check.py      Go race detector 并发检查（140 作业）
 benchmarks/hybrid_cpp_fuzz.py        C++ 参数 fuzz（36 边界 + 200 随机；可配合 ASan/UBSan）
 hybrid/go_scheduler/main_test.go     Go 单测（5 个）+ Fuzz（2 个）
+benchmarks/hybrid_soak.py            持续浸泡（混合 DAG/重试/审批/缓存/chaos/资源采样）
+docs/hybrid_soak_results.json        20 分钟主浸泡结果
+docs/hybrid_soak_chaos_results.json  3 分钟高频 chaos 专项结果
 docs/hybrid_security_results.json    最近一次安全探针结果
 docs/security.md                     安全测试报告（威胁模型/测试矩阵/已修/残余风险）
 docs/performance.md                  优化前后对比、剩余上限、复现方法

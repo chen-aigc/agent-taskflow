@@ -1,4 +1,4 @@
-# 安全测试报告（taskflow 混血版，v0.5.5）
+# 安全测试报告（taskflow 混血版，v0.5.6）
 
 > 日期：2026-12-31 · 范围：`feat/hybrid-go-cpp` 分支的 Python 编排 + Go 执行池 + C++ CPU worker（不包含 manju 等调用方业务）。测试仅在本机对本人仓库进行，未对任何外部系统做探测。
 
@@ -12,6 +12,7 @@
 | 已修复（v0.5.3） | ③ 非法 UTF-8 的 journal/events/cache 行只跳过该行（原来一条坏字节会让整份 journal 当无状态、全部步骤重跑，或让 `events()`/`trim_events()`/`Cache()` 抛 `UnicodeDecodeError`）；④ 步骤名/task_id/context 含未配对代理项时初始化即 `ValueError`（原来 `run()` 中途抛 `UnicodeEncodeError`，状态可能停在 running） |
 | 已修复（v0.5.4） | ⑤ `GoScheduler(cpp_bin=相对路径)` 初始化解析为绝对路径（原来初始化通过、执行时被 Go 以“必须是绝对路径”拒绝）；⑥ Linux CI 自 v0.2.3 起一直失败的根因：`test_deep_nested_json_fails_gracefully` 硬假设 3000 层嵌套必然 `RecursionError`，CI 的 Python 能序列化 → 改为解释器自适应；同时 CI 增加 Go race、ASan/UBSan、GLIBCXX 加固构建与失败 annotations |
 | 补充验证（v0.5.5） | ⑦ C++ ASan/UBSan 从 8 例冒烟扩到 **236 例参数 fuzz**（36 固定边界 + 200 随机，固定 seed）；⑧ Go 新增 5 个单测 + 2 个 fuzz target（`go test -race` + fuzz 各 5s）；⑨ Go race 从固定 140 作业扩为 **3 轮×160 随机作业浸泡**（480 作业）；CI run `52803141640` 全部 success |
+| 持续浸泡（v0.5.6） | 20 分钟主浸泡：**10,502 周期 / 211,508 步 / 168,048 作业 / 0 失败**（1,500 个 WAITING+approve、10,497 次缓存命中、4/4 次 kill Go 恢复；Go RSS 6.3→18.1MB 峰值 19.8MB、Py 24.1→25.6MB、线程 4–7）；3 分钟 chaos 专项：**32/32 次 kill Go 恢复**、0 失败 |
 | 未发现的问题 | 通过 `Step(job=...)` 的 job 字段注入、步骤名注入协议、shell 元字符路径注入、畸形 Go 协议打崩/挂起、非 JSON 结果被当成功等均未发现成功利用 |
 | 接受的残余风险 | workdir 状态/审批/缓存无完整性签名（可伪造 approval）；journal 追加跟随预先创建的硬链接/符号链接；`GoScheduler.submit()`/Go stdin 是受信低层执行原语；worker 无 OS 沙箱且继承环境变量；SHA-1 指纹不是 MAC |
 
@@ -151,7 +152,53 @@ CI run **`52803141640`**（commit `d86532c`）全部 success（其后文档提�
 
 **压测/fuzz 期间发现的一个编码观察（非安全缺陷）**：Windows 下 C++ 的 stderr 会把源码里的 UTF-8 中文（如“未知模式: ”）和 ANSI/GBK 编码的 argv 混在一起，直接按 UTF-8 严格解码会失败；Go 侧 JSON 编码会把非法 UTF-8 替换为 U+FFFD，Runner 日志正常；`hybrid_cpp_fuzz.py` 改用字节捕获 + `errors="replace"` 后 236 例通过。不影响协议/状态安全，但说明 **Windows 上不要把非 ASCII 的 argv 当作可靠的错误文本来源**。
 
-**仍属边界/未做**：fuzz 是 236 例确定性用例（不是无限/覆盖引导的 C++ fuzz）；Go fuzz 在 CI 各 5s（不是长时 fuzz）；race 浸泡是 3×160 随机负载（不是生产级 soak）；Windows 无 sanitizer 工具链；workdir/低层 API 信任边界不变。
+**仍属边界/未做**：fuzz 是 236 例确定性用例（不是无限/覆盖引导的 C++ fuzz）；Go fuzz 在 CI 各 5s（不是长时 fuzz）；CI 里的 race 浸泡是 3×160 随机负载（用于快速回归）；更长的 soak 见第 11 节（20 分钟，本地/夜间运行，不放进每次 CI）；Windows 无 sanitizer 工具链；workdir/低层 API 信任边界不变。
+
+### 11. 生产形态持续浸泡（soak，v0.5.6）
+
+**为什么 CI 里只放“3 轮×160 作业”的短浸泡**：每次 push 的 CI 需要 1–3 分钟级反馈，20 分钟 soak 放进每次提交会让 CI 变慢、在共享 runner 上还引入负载抖动；长稳结论应由独立的 soak（本地手动或夜间/手动触发的 workflow）给出。因此 v0.5.6 新增独立脚本 `benchmarks/hybrid_soak.py`，在本机 16 核跑了 20 分钟主浸泡 + 3 分钟高频 chaos 专项；没有把它接进每次 push 的 CI。
+
+**主浸泡负载模型**（每个普通周期，fresh workdir + 共享 cache）：
+
+- Python 步骤：`py_a`、`py_flaky`（retries=2，每次首调用失败、第二次成功，断言 attempts=2）、`cached`（`cache=True`，跨周期命中）、`join`（校验 10 个 sleep、3 个 Go hash、2 个 C++ hash 的哈希/字节、1 个 C++ primes 的计数、py_a 的周期号、py_flaky 的 attempts、cached、gate）。
+- 外部作业 16 个：10×Go sleep(0–2ms) + 3×Go hash(200k×2) + 2×C++ hash(500k×2) + 1×C++ primes(1M)；`workers=8`，`max_workers=8`。
+- 每 7 个周期插入 `gate`：首次 `Runner.run()` 必须返回 `waiting/gate`，`approve("soak")` 后新 Runner 恢复完成；同时验证 gate 前不提交任何依赖作业。
+- 每 20 个周期 `fsync=True`（durable 路径），其余 `fsync=False`。
+- 每 2500 个周期注入 chaos：12 个 sleep(200ms) 作业跑到一半 `kill` Go → Runner 必须 `failed`（`Go 调度器意外退出`）；关闭旧调度器、启动新调度器，用同一 workdir 重跑 → 必须 `done` 且 12 步齐全。
+- 每周期断言：状态 done、步骤数（20 或 21）、join 数据、py_flaky attempts=2、cached source（首周期 `""`，之后 `cache`）、Go 提交数增量=16、journal 行数=步骤数、事件队列 qsize=0、pump 线程 0、gate 数据正确。
+- 采样：每 5 秒记录 Go RSS、Python RSS、线程数、pump 线程数（共 240 个样本）。
+
+**20 分钟主浸泡结果**（本机 16 核，Windows，seed `20261231`）：
+
+| 指标 | 结果 |
+|---|---|
+| 时长 / 周期 | 1200.0s；**10,502 周期**（普通 10,498，其中带 gate 的 WAITING 周期 1,500；chaos 4） |
+| 步骤 / 外部作业 | **211,508 步**；**168,048 个 Go/C++ 作业提交** |
+| 失败 | **0**（所有周期不变量通过） |
+| WAITING/审批 | 1,500 个带 gate 的周期全部 waiting→approve→done |
+| 缓存 | 10,497 次 `cached` 命中（除首周期和 4 个 chaos 周期） |
+| 重试 | 每个普通周期 py_flaky attempts=2（10,498 次重试路径） |
+| kill Go / 恢复 | 4 次 kill（周期 2500/5000/7500/10000），**4/4 恢复 done**，每次约 0.85s |
+| 周期耗时 | p50 94.4ms / p95 186.7ms / max 858.0ms / avg 112.4ms；176.25 steps/s |
+| Go RSS | 启动 6.3MB → 峰值 19.8MB → 结束 18.1MB（4 次重启后重新爬升并稳定在约 18–19MB） |
+| Python RSS | 24.1MB → 25.6MB（峰值 25.8MB） |
+| 线程 | 全程 4–7（主线程+sampler+2 个 Go 读线程=4；运行中 pump/恢复瞬时增加），结束后回落 4 |
+| 结果文件 | `docs/hybrid_soak_results.json`（含 240 个资源采样点与 4 条 chaos 记录） |
+
+**3 分钟高频 chaos 专项**（seed `99`，每 40 周期 kill Go，其他同上、fsync 每 10 周期）：
+
+| 指标 | 结果 |
+|---|---|
+| 时长 / 周期 / 步 | 180.1s；**1,310 周期**（normal 1,278、waiting 229、chaos 32）；**26,173 步** / 21,088 作业 |
+| 失败 / 恢复 | **0 失败**；**32/32 次 kill Go 全部恢复 done** |
+| 周期耗时 | p50 98.4ms / p95 251.2ms / max 870.8ms / avg 135.0ms；145.34 steps/s |
+| RSS / 线程 | Go 6.3→峰值 14.3MB（末 14.0）；Python 24.1→25.2MB；线程 2–7 |
+| 结果文件 | `docs/hybrid_soak_chaos_results.json` |
+
+**结论与限制**：
+- 20 分钟持续混合负载下：无步骤失败、无状态/哈希校验错误、无事件队列积压/线程泄漏迹象；Go RSS 在约 20MB 内稳定、Python RSS 在约 26MB 内稳定；kill Go 后恢复 36/36 次成功（主 4 + 专项 32）。
+- 这不是 24h/多机长稳：单机、Windows、workers=8、作业规模偏小（C++ primes 1M / hash 500k×2）、fsync 只覆盖 1/20 周期；未覆盖磁盘满、断电、权限拒绝、磁盘 IO 错误、Python 进程被杀、多进程并发写同一 workdir、Go 被 SIGKILL 时 C++ 子进程清理（已知孤儿边界）。生产上线前应按真实作业规模/时长（建议 ≥ 24h 或按业务峰值模型）在目标 OS 上重跑本脚本，并加磁盘/断电/权限故障注入与外部监控。
+- 夜间/长跑方式：直接 `python benchmarks/hybrid_soak.py --minutes 60 --workers 8 --chaos-every 2500 --out ...`，或按需加一个手动触发的 GitHub Actions workflow（本轮未加，避免默认消耗 Actions 分钟数）。
 
 ## 四、建议（部署/使用时）
 
@@ -174,6 +221,10 @@ python -m pytest tests -q                 # Linux: 79 passed；Windows: 78 passe
 (cd hybrid/go_scheduler && go test -run '^$' -fuzz=FuzzGoHash -fuzztime=5s)
 python benchmarks/hybrid_cpp_fuzz.py --bin hybrid/bin/cpu_worker --iterations 200 --seed 20261231
 python benchmarks/hybrid_race_check.py --go-bin /tmp/go_scheduler_race --cpp-bin hybrid/bin/cpu_worker --rounds 3 --jobs-per-round 160 --seed 20261231
+
+# v0.5.6 持续浸泡（20 分钟主浸泡 / 3 分钟 chaos 专项；本地或夜间跑）
+python benchmarks/hybrid_soak.py --minutes 20 --workers 8 --seed 20261231 --gate-every 7 --chaos-every 2500 --fsync-every 20 --out docs/hybrid_soak_results.json
+python benchmarks/hybrid_soak.py --minutes 3 --workers 8 --seed 99 --gate-every 5 --chaos-every 40 --fsync-every 10 --out docs/hybrid_soak_chaos_results.json
 python -m pytest tests/test_hybrid_security.py -q
 
 # 探针：输出洪泛内存 + 信任边界 PoC（结果写入 json）
@@ -192,6 +243,9 @@ benchmarks/hybrid_security_probe.py    输出洪泛内存测量 + 信任边界 P
 benchmarks/hybrid_race_check.py        Go race detector 并发检查（140 作业）
 benchmarks/hybrid_cpp_fuzz.py          C++ 参数 fuzz（36 边界 + 200 随机；可配合 ASan/UBSan 二进制）
 hybrid/go_scheduler/main_test.go       Go 单测（5 个）+ Fuzz（2 个）
+benchmarks/hybrid_soak.py              持续浸泡（混合 DAG/重试/审批/缓存/chaos/资源采样）
+docs/hybrid_soak_results.json          20 分钟主浸泡结果
+docs/hybrid_soak_chaos_results.json    3 分钟高频 chaos 专项结果
 docs/hybrid_security_results.json      最近一次探针结果
 docs/security.md                       本报告
 src/taskflow/hybrid.py                 job_to_wire 分发时重新 normalize_job（v0.5.2）；cpp_bin 相对路径 resolve（v0.5.4）

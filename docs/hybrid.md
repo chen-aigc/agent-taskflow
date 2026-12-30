@@ -1,6 +1,6 @@
 # 混血架构：Python 编排 + Go 并发执行池 + C++ CPU worker
 
-> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.5.5）
+> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.5.6）
 
 ![taskflow 混血架构](hybrid_architecture.png)
 
@@ -209,6 +209,8 @@ python -m pytest tests -q          # Linux 79 passed；Windows 78 passed + 1 ski
 
 Linux CI（`ubuntu-latest`）已验证（run `52803141640`，commit `d86532c`）：Go 单测（`-race`）+ 两个 fuzz target（各 5s）、随机 race 浸泡（480 作业，0 DATA RACE）、C++ ASan/UBSan 236 例参数 fuzz、全量 79 测试、GLIBCXX 加固构建 236 例 fuzz + 23 测试；详见 `docs/security.md` 第 9/10 节。
 
+持续浸泡（v0.5.6，本地 16 核，`benchmarks/hybrid_soak.py`）：20 分钟主浸泡 **10,502 周期 / 211,508 步 / 168,048 外部作业 / 0 失败**（1,500 个 WAITING+approve、10,497 次缓存命中、4/4 次 kill Go 恢复；Go RSS 6.3→峰值 19.8→末 18.1MB、Py 24.1→25.6MB、线程 4–7）；3 分钟 chaos 专项 **32/32 次 kill Go 恢复**、0 失败。详见 `docs/security.md` 第 11 节、`docs/hybrid_soak_results.json`、`docs/hybrid_soak_chaos_results.json`。20 分钟长跑不放进每次 push 的 CI（CI 保留短 race 浸泡做快速回归）。
+
 ## 八、压力测试（2026-12-31，v0.5.1）
 
 命令：`python benchmarks/hybrid_stress.py --out docs/hybrid_stress_results.json`（结果 JSON 已入库；每轮场景自建临时 workdir 并清理，Windows 16 核，已构建 `hybrid/bin/`）。每项都断言：状态、步骤数、提交数、journal 行数、哈希正确、pump 线程/事件队列归零、无残留子进程。
@@ -263,6 +265,9 @@ benchmarks/hybrid_security_probe.py 安全探针（输出洪泛内存 + 信任�
 benchmarks/hybrid_race_check.py     Go race detector 并发检查（140 作业）
 benchmarks/hybrid_cpp_fuzz.py       C++ 参数 fuzz（36 边界 + 200 随机；可配合 ASan/UBSan）
 hybrid/go_scheduler/main_test.go    Go 单测（5 个）+ Fuzz（2 个）
+benchmarks/hybrid_soak.py           持续浸泡（混合 DAG/重试/审批/缓存/chaos/资源采样）
+docs/hybrid_soak_results.json       20 分钟主浸泡结果
+docs/hybrid_soak_chaos_results.json 3 分钟高频 chaos 专项结果
 docs/hybrid_security_results.json   最近一次安全探针结果
 docs/security.md              安全测试报告（威胁模型/测试矩阵/已修/残余风险）
 tests/test_hybrid.py          13 条混血用例

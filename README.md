@@ -115,10 +115,19 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 
 压力测试：`python benchmarks/hybrid_stress.py --out docs\hybrid_stress_results.json`（10000 作业 1.263s / 7,916 jobs/s；200 个 C++ hash 1.016–1.288s；500 fan-out→join 0.171s；同一 Go 池复用 100 轮 RSS 稳定约 12MB、线程/事件队列归零；超时风暴后无残留子进程）。压力测试发现并修复了一个真实问题：Go 作业队列（容量 1024）满时旧实现报“提交队列已满”导致失败，现改为**阻塞提交（背压）**；`Runner.max_workers=1500` + Go 4 workers + 1300 作业实测 0.834s 全部完成（旧实现约第 1056 个作业失败）。详见 `docs/hybrid.md` 第八节。
 
-安全测试（v0.5.5）：`benchmarks/hybrid_security_probe.py` + `tests/test_hybrid_security.py`（11 条，其中 POSIX 锁边界 1 条在 Windows skip）+ `benchmarks/hybrid_cpp_fuzz.py`（236 例参数 fuzz）+ Go 单测/fuzz + 随机 race 浸泡。job 字段注入、步骤名注入协议、shell 元字符路径均未成功；修复：① worker 输出洪泛——旧 Go 在 64MiB stdout 下峰值 RSS **457.6MB**，加 **stdout 1MiB / stderr 64KiB** 上限后 0.16s 失败、峰值 **11.3MB**；② `Step.job` 分发时重新校验；③ 非法 UTF-8 的 journal/events/cache 行只跳过该行；④ 含孤立 Unicode 代理项的步骤名/task_id/context 初始化即拒绝；⑤ `cpp_bin` 相对路径在 `GoScheduler` 初始化时解析为绝对路径（不再出现“初始化通过、执行时被 Go 拒绝”）。**明确边界**：workdir 里的 `state.json`/journal/缓存可被有写权限者伪造（可绕过 approval、改写 journal/cache 结果、硬链接写穿 journal）；POSIX 删除 `.lock` 可绕过单写者锁（Linux CI 有测试验证）；`GoScheduler.submit()`/Go stdin 可执行任意绝对路径二进制——不要把 workdir 放在共享目录，不要把低层 API/Go stdin 暴露给不可信输入。完整报告见 `docs/security.md`。
+安全测试（v0.5.6）：`benchmarks/hybrid_security_probe.py` + `tests/test_hybrid_security.py`（11 条，其中 POSIX 锁边界 1 条在 Windows skip）+ `benchmarks/hybrid_cpp_fuzz.py`（236 例参数 fuzz）+ Go 单测/fuzz + 随机 race 浸泡 + 持续 soak。job 字段注入、步骤名注入协议、shell 元字符路径均未成功；修复：① worker 输出洪泛——旧 Go 在 64MiB stdout 下峰值 RSS **457.6MB**，加 **stdout 1MiB / stderr 64KiB** 上限后 0.16s 失败、峰值 **11.3MB**；② `Step.job` 分发时重新校验；③ 非法 UTF-8 的 journal/events/cache 行只跳过该行；④ 含孤立 Unicode 代理项的步骤名/task_id/context 初始化即拒绝；⑤ `cpp_bin` 相对路径在 `GoScheduler` 初始化时解析为绝对路径（不再出现“初始化通过、执行时被 Go 拒绝”）。**明确边界**：workdir 里的 `state.json`/journal/缓存可被有写权限者伪造（可绕过 approval、改写 journal/cache 结果、硬链接写穿 journal）；POSIX 删除 `.lock` 可绕过单写者锁（Linux CI 有测试验证）；`GoScheduler.submit()`/Go stdin 可执行任意绝对路径二进制——不要把 workdir 放在共享目录，不要把低层 API/Go stdin 暴露给不可信输入。完整报告见 `docs/security.md`。
 
 **Linux CI 已验证（2026-12-31，GitHub Actions `ubuntu-latest`，run `52803141640`（代码提交 `d86532c`）全部 success；其后文档提交 `764f0e2` 的 run `52803566446` 同样全绿）**：`go vet`、Go 单测（`-race`）、Go fuzz（两个 target 各 5s）、Go race 随机浸泡（3 轮×160 = 480 个混合并发作业，0 DATA RACE）、C++ ASan/UBSan 下 **236 例参数 fuzz**、全量 pytest（**79 passed**，含 POSIX 锁边界与混血/安全用例）、C++ `-D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG` 加固构建 fuzz + 23 测试均通过；`actions/checkout`、`setup-python`、`setup-go` 已固定到 commit SHA，workflow `permissions: contents: read`。此前自 v0.2.3 起 CI 在 Linux 一直失败（`test_deep_nested_json_fails_gracefully` 假设 3000 层嵌套必然 `RecursionError`，而 CI 的 Python 能序列化 → 任务正常 `done`），已改为解释器自适应测试。
 > 未安装 clang/LLVM/MSVC 且 MSYS2 gcc 缺 `libasan`/`libubsan`，所以 Windows 本地用 `_GLIBCXX_DEBUG`/`_GLIBCXX_ASSERTIONS` + release 各跑 236 例 fuzz（bad=0）与 `g++ -fanalyzer`；真正 ASan/UBSan 在 Linux CI 执行。
+
+**持续浸泡（2026-12-31，本机 16 核，`benchmarks/hybrid_soak.py`；不放进每次 CI，作为本地/夜间长跑）**：
+
+| 浸泡 | 规模 | 结果 |
+|---|---|---|
+| 20 分钟主浸泡（workers=8；每 7 周期一次 WAITING/approve、每 20 周期 fsync=True、每 2500 周期 kill Go + 恢复） | **10,502 周期 / 211,508 步 / 168,048 个外部作业** | **0 失败**；1,500 个 WAITING/审批周期、10,497 次缓存命中、4/4 次 kill Go 恢复；周期 p50 94.4ms / p95 186.7ms / max 858ms（avg 112.4ms），176.25 steps/s；Go RSS 6.3→峰值 19.8→末 18.1MB，Python RSS 24.1→25.6MB（峰值 25.8），线程 4–7 且回落 4 |
+| 3 分钟高频 chaos 专项（每 40 周期 kill Go，seed 99） | **1,310 周期 / 26,173 步 / 21,088 作业** | **0 失败**；**32/32 次 kill Go 恢复**；p50 98.4ms / p95 251.2ms；Go RSS 6.3→峰值 14.3MB，Python 24.1→25.2MB |
+
+> 为什么此前放在 CI 里的只是“3 轮×160 作业”的短浸泡：CI 每次提交需要 1–3 分钟级反馈，20 分钟长跑不适合每次 push；长稳结论应由独立 soak（本地或夜间/手动 workflow）给出。脚本、JSON 结果与限制见 `docs/security.md` 第 11 节、[docs/hybrid_soak_results.json](docs/hybrid_soak_results.json)、[docs/hybrid_soak_chaos_results.json](docs/hybrid_soak_chaos_results.json)。
 
 ## 行为保证（都有测试钉死，79 个用例；Windows 本地 78 passed + 1 skipped）
 
@@ -163,7 +172,7 @@ python -m pytest tests -q      # Linux 79 passed；Windows 78 passed + 1 skipped
 
 ## 性能（2026-12-30 优化前后实测）
 
-同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.5.5：
+同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.5.6：
 
 | 负载 | 优化前 | 默认（fsync=True） | 极致档（fsync=False） |
 |---|---:|---:|---:|
@@ -264,6 +273,9 @@ taskflow/
 ├─ benchmarks/hybrid_security_probe.py 安全探针（输出洪泛内存测量 + 信任边界 PoC）
 ├─ benchmarks/hybrid_race_check.py Go race detector 并发检查（140 作业）
 ├─ benchmarks/hybrid_cpp_fuzz.py C++ 参数 fuzz（36 边界 + 200 随机，可配合 ASan/UBSan）
+├─ benchmarks/hybrid_soak.py 持续浸泡（混合 DAG/重试/审批/缓存/故障恢复/资源采样）
+├─ docs/hybrid_soak_results.json 20 分钟主浸泡结果
+├─ docs/hybrid_soak_chaos_results.json 3 分钟高频 kill Go 专项结果
 ├─ hybrid/go_scheduler/main_test.go Go 单测（5 个）+ Fuzz（2 个）
 ├─ docs/hybrid_security_results.json 最近一次安全探针结果
 ├─ docs/security.md        安全测试报告（威胁模型/测试矩阵/已修/残余风险）
@@ -277,5 +289,5 @@ taskflow/
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
-- 状态格式（v0.5.5）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs` 与 `job`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列），`Runner(scheduler=GoScheduler(...))` 支持 Python 编排 + Go 并发 + C++ CPU 的混血执行（含阻塞背压、worker 输出上限、job 分发再校验、坏编码行跳过与孤立代理项校验）；Linux CI 含 Go 单测/fuzz/race 浸泡、C++ ASan/UBSan 236 例参数 fuzz 与 GLIBCXX 加固构建。
+- 状态格式（v0.5.6）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs` 与 `job`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列），`Runner(scheduler=GoScheduler(...))` 支持 Python 编排 + Go 并发 + C++ CPU 的混血执行（含阻塞背压、worker 输出上限、job 分发再校验、坏编码行跳过与孤立代理项校验）；Linux CI 含 Go 单测/fuzz/race 浸泡、C++ ASan/UBSan 236 例参数 fuzz 与 GLIBCXX 加固构建；20 分钟 soak 已在本地跑完（见上）。
 - 许可：MIT。
