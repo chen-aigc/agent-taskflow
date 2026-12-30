@@ -115,7 +115,9 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 
 压力测试：`python benchmarks/hybrid_stress.py --out docs\hybrid_stress_results.json`（10000 作业 1.263s / 7,916 jobs/s；200 个 C++ hash 1.016–1.288s；500 fan-out→join 0.171s；同一 Go 池复用 100 轮 RSS 稳定约 12MB、线程/事件队列归零；超时风暴后无残留子进程）。压力测试发现并修复了一个真实问题：Go 作业队列（容量 1024）满时旧实现报“提交队列已满”导致失败，现改为**阻塞提交（背压）**；`Runner.max_workers=1500` + Go 4 workers + 1300 作业实测 0.834s 全部完成（旧实现约第 1056 个作业失败）。详见 `docs/hybrid.md` 第八节。
 
-## 行为保证（都有测试钉死，68 个用例）
+安全测试（v0.5.2）：`benchmarks/hybrid_security_probe.py` + `tests/test_hybrid_security.py`（7 条）。job 字段注入、步骤名注入协议、shell 元字符路径均未成功；修复「worker 输出洪泛」：旧 Go 在 64MiB stdout 下峰值 RSS **457.6MB**，加 **stdout 1MiB / stderr 64KiB** 上限后 0.17s 失败、峰值 **11.4MB**；`Step.job` 改为分发时重新校验。**明确边界**：workdir 里的 `state.json`/journal 可被有写权限者伪造（可绕过 approval、可硬链接写穿 journal）——不要把 workdir 放在多用户共享/不可信目录。完整报告见 `docs/security.md`。
+
+## 行为保证（都有测试钉死，75 个用例）
 
 | 场景 | 行为 |
 |---|---|
@@ -141,6 +143,8 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 | 混血失败/重试/降级 | C++ 非零退出/超时/坏输出 → 按 `retries` 重新提交 → `fallback(payload)` → 否则 `failed`；有界在途下失败后未提交的排队作业不会执行；恢复只补跑失败/未开始步骤 |
 | 混血并发/审批/缓存 | Go 池并发受 `workers` 限制（sleep 8×0.12s：4 workers 0.3s 档 vs 1 worker ~1s 档）；Python 步骤 WAITING 前不提交依赖作业；`cache=True` 的 job 步骤跨 workdir 命中且 `tokens=0`；`max_workers=1` 与 `>1` key 一致可互相续跑 |
 | 混血背压 | Go `jobs` 队列满时阻塞提交而非报错；Go 池 1 worker、`Runner.max_workers=1500`、1200 个作业也能全部完成（旧实现会报“提交队列已满”）；失败/超时仍按重试→降级→failed 处理 |
+| 混血安全（输入） | job 只认白名单字段（多余 `bin/args/cmd/shell` 丢弃）、非法类型/范围初始化即拒绝；分发时再次规范化（防运行期改写 `step.job`）；步骤名含换行/引号/NUL/伪协议不生效；`cpp_bin` 路径含 `&`/空格/中文不经 shell |
+| 混血安全（输出/故障） | worker stdout 超 1MiB / stderr 超 64KiB → 步骤失败（不再整段收进内存）；非 JSON 结果/协议错误/Go 提前退出 → `failed`；未知 id 的结果被忽略；畸形 Go stdin 只产生合法 JSON 错误，不崩溃 |
 | workdir 并发 | 跑的过程中持有 OS 独占锁；第二个 Runner `run()` 立即 `RuntimeError`；完成/WAITING/失败后释放，进程崩溃由 OS 释放 |
 | events 裁剪 | `RunStore.trim_events(keep_last=N)` 流式保留最近 N 条并原子重写（可选手动调用，不自动删） |
 | 新任务格式（`key_scheme=2`） | `state.json` 只存任务级字段；每步数据追加进 `steps.jsonl`（含 data/data_fp）；加载时重放 journal（尾部半行跳过），增量指纹链 |
@@ -148,12 +152,12 @@ job 规格（白名单 + 整数范围校验，不接受任意命令/argv）：`c
 | 旧任务格式（无 `key_scheme`） | 按 scheme=1 处理：旧 key 算法 + 内联 `state.json`，升级不强制重跑；新增步骤照常执行 |
 
 ```bash
-python -m pytest tests -q      # 68 passed（缺 g++/go 时混血 13 条 skip）
+python -m pytest tests -q      # 75 passed（缺 g++/go 时混血 13 + 安全 7 条 skip）
 ```
 
 ## 性能（2026-12-30 优化前后实测）
 
-同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.5.1：
+同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.5.2：
 
 | 负载 | 优化前 | 默认（fsync=True） | 极致档（fsync=False） |
 |---|---:|---:|---:|
@@ -241,6 +245,7 @@ taskflow/
 │  └─ trace.py        Trace（JSONL）
 ├─ tests/test_runtime.py   55 个用例
 ├─ tests/test_hybrid.py    13 个混血用例（缺 g++/go 时 skip）
+├─ tests/test_hybrid_security.py 7 个安全回归（注入/协议/输出上限/异常结果）
 ├─ examples/demo.py        4 步演示（重试/人工/续跑/幂等）
 ├─ examples/hybrid_demo.py 混血演示（Python 编排 → Go → C++）
 ├─ docs/design.md          设计说明（一页讲清）
@@ -250,6 +255,9 @@ taskflow/
 ├─ benchmarks/hybrid_bench.py 混血对比基准
 ├─ benchmarks/hybrid_stress.py 混血压力测试（吞吐/CPU 饱和/大 DAG/超时/复用/kill/背压）
 ├─ docs/hybrid_stress_results.json 最近一次压力测试结果
+├─ benchmarks/hybrid_security_probe.py 安全探针（输出洪泛内存测量 + 信任边界 PoC）
+├─ docs/hybrid_security_results.json 最近一次安全探针结果
+├─ docs/security.md        安全测试报告（威胁模型/测试矩阵/已修/残余风险）
 ├─ hybrid/                 Go 并发执行池 + C++ CPU worker + 构建脚本（产物 hybrid/bin/ 不入库）
 ├─ pyproject.toml
 ├─ LICENSE (MIT)
@@ -260,5 +268,5 @@ taskflow/
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
-- 状态格式（v0.5.1）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs` 与 `job`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列），`Runner(scheduler=GoScheduler(...))` 支持 Python 编排 + Go 并发 + C++ CPU 的混血执行（含阻塞背压）。
+- 状态格式（v0.5.2）：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持旧格式兼容；Step 支持 `needs` 与 `job`，workdir 单写者锁（可等 timeout），cache 可设上限/淘汰，`Runner(max_workers=N)` 支持单机并行 DAG（有界在途 + O(N+E) 就绪队列），`Runner(scheduler=GoScheduler(...))` 支持 Python 编排 + Go 并发 + C++ CPU 的混血执行（含阻塞背压、worker 输出上限与 job 分发再校验）。
 - 许可：MIT。

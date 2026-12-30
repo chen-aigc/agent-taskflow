@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.5.1（上一行全部 + 混血执行：Python 编排 + Go 并发池 + C++ CPU worker + 压力测试/阻塞背压修复，见 `docs/hybrid.md`）
+> 优化：v0.5.2（上一行全部 + 混血执行：Python 编排 + Go 并发池 + C++ CPU worker + 压力测试/阻塞背压 + 安全加固（worker 输出上限、job 分发再校验），见 `docs/hybrid.md`、`docs/security.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -157,6 +157,8 @@
 
 **仍是边界**：强杀 Go 时在跑 C++ 子进程不会自动回收（会跑完自然结束）；Go 侧阻塞提交依赖 Python 的 pump 线程持续读 stdout（Runner 路径满足；低层手写协议需自行读取结果）。
 
+**v0.5.2 安全加固（不计入吞吐）**：worker 输出上限 stdout 1MiB / stderr 64KiB；64MiB stdout 洪泛从旧 Go 峰值 RSS **457.6MB** / 0.81s `ok=true`，降到 **11.4MB** / 0.17s 失败；`job_to_wire` 分发时重新规范化可变 `Step.job`。安全测试 7 条、威胁模型与残余风险见 `docs/security.md`。
+
 ## 六、复现
 
 ```bash
@@ -171,4 +173,5 @@ powershell -ExecutionPolicy Bypass -File hybrid\build.ps1   # 或 sh hybrid/buil
 python benchmarks/hybrid_bench.py --repeat 3
 python examples/hybrid_demo.py
 python benchmarks/hybrid_stress.py --out docs/hybrid_stress_results.json
+python benchmarks/hybrid_security_probe.py --out docs/hybrid_security_results.json
 ```

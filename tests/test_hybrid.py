@@ -4,54 +4,14 @@
 需要本机有 g++ 与 go 才能构建混血组件；缺失时整组 skip（taskflow 其余测试仍可跑）。
 """
 import json
-import os
 import queue
-import shutil
-import subprocess
 import time
-from pathlib import Path
 
 import pytest
 
 from taskflow import GoScheduler, Runner, RunStore, Step, StepResult, WAITING
 from taskflow.hybrid import normalize_job
 from taskflow.state import STATUS_DONE, STATUS_FAILED, STATUS_WAITING
-
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def _tool(name):
-    if name == "g++":
-        env = os.environ.get("TASKFLOW_GPP")
-    elif name == "go":
-        env = os.environ.get("TASKFLOW_GO")
-    else:
-        env = None
-    return env or shutil.which(name)
-
-
-@pytest.fixture(scope="module")
-def built(tmp_path_factory):
-    gpp = _tool("g++")
-    go = _tool("go")
-    if not gpp or not go:
-        pytest.skip("缺少 g++ 或 go，跳过混血集成测试")
-    out = tmp_path_factory.mktemp("hybrid_bin")
-    exe = ".exe" if os.name == "nt" else ""
-    cpp = out / ("cpu_worker" + exe)
-    gobin = out / ("go_scheduler" + exe)
-    r = subprocess.run([gpp, "-O3", "-std=c++17", "-o", str(cpp),
-                        str(ROOT / "hybrid" / "cpp" / "cpu_worker.cpp")],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        pytest.skip("g++ 构建失败：" + (r.stderr or "")[-300:])
-    r = subprocess.run([go, "build", "-o", str(gobin), "."],
-                       cwd=str(ROOT / "hybrid" / "go_scheduler"),
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        pytest.skip("go build 失败：" + (r.stderr or "")[-500:])
-    return {"cpp": str(cpp), "go": str(gobin)}
-
 
 def _fnv1a64(size, rounds):
     h = 14695981039346656037

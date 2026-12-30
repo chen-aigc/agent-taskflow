@@ -71,6 +71,39 @@ type sleepSpec struct {
 	Ms int64 `json:"ms"`
 }
 
+// C++ worker 的 stdout/stderr 上限：防止异常/恶意 worker 用大量输出耗尽内存
+// （Go 会把输出整段收进内存，再作为 result JSON 发给 Python）。
+const (
+	maxCppStdout = 1 << 20  // 1 MiB
+	maxCppStderr = 64 << 10 // 64 KiB
+)
+
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.buf.Len() < b.limit {
+		remain := b.limit - b.buf.Len()
+		if len(p) > remain {
+			b.buf.Write(p[:remain])
+			b.truncated = true
+		} else {
+			b.buf.Write(p)
+		}
+	} else {
+		b.truncated = true
+	}
+	return len(p), nil // 继续读走剩余输出，避免子进程因管道写满而阻塞
+}
+
+func (b *limitedBuffer) String() string { return b.buf.String() }
+
 func main() {
 	workers := flag.Int("workers", runtime.NumCPU(), "并发 worker 数量")
 	flag.Parse()
@@ -212,9 +245,10 @@ func runCpp(spec cppSpec) (string, int, error) {
 	defer cancel()
 	// 直接 exec，不经过 shell：避免命令注入。
 	cmd := exec.CommandContext(ctx, spec.Bin, spec.Args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &limitedBuffer{limit: maxCppStdout}
+	stderr := &limitedBuffer{limit: maxCppStderr}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	runErr := cmd.Run()
 	if runErr != nil {
 		code := -1
@@ -225,11 +259,27 @@ func runCpp(spec cppSpec) (string, int, error) {
 		if ctx.Err() == context.DeadlineExceeded {
 			return "", code, fmt.Errorf("cpp 超时（%dms）", spec.TimeoutMs)
 		}
+		if stdout.truncated || stderr.truncated {
+			reason := "cpp 输出超过限制"
+			if stdout.truncated {
+				reason += "（stdout 1MiB）"
+			}
+			if stderr.truncated {
+				reason += "（stderr 64KiB）"
+			}
+			return "", code, fmt.Errorf("%s", reason)
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
 			return "", code, fmt.Errorf("exit code %d: %s", code, msg)
 		}
 		return "", code, fmt.Errorf("cpp 执行失败: %v", runErr)
+	}
+	if stdout.truncated {
+		return "", 0, errors.New("cpp stdout 输出超过限制（1MiB）")
+	}
+	if stderr.truncated {
+		return "", 0, errors.New("cpp stderr 输出超过限制（64KiB）")
 	}
 	return strings.TrimSpace(stdout.String()), 0, nil
 }

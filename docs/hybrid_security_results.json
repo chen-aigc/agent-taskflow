@@ -1,0 +1,53 @@
+{
+  "env": {
+    "os": "nt",
+    "cpu_count": 16
+  },
+  "output_flood": {
+    "stdout_64MiB": {
+      "args": [],
+      "sec": 0.168,
+      "ok": false,
+      "output_len": 0,
+      "error": "cpp stdout 输出超过限制（1MiB）",
+      "peak_go_rss_mb": 11.4,
+      "peak_py_rss_mb": 23.5
+    },
+    "stderr_4MiB": {
+      "args": [
+        "stderr"
+      ],
+      "sec": 0.019,
+      "ok": false,
+      "output_len": 0,
+      "error": "cpp stderr 输出超过限制（64KiB）",
+      "peak_go_rss_mb": 7.3,
+      "peak_py_rss_mb": 23.6
+    }
+  },
+  "accepted_risks": {
+    "approval_forgery": {
+      "first_status": "waiting",
+      "forged_status": "done",
+      "forged_data": {
+        "approved": true,
+        "note": "forged"
+      }
+    },
+    "hardlink_journal": {
+      "supported": true,
+      "status": "done",
+      "victim_original_intact": false,
+      "victim_bytes_after": 224,
+      "note": "steps.jsonl 被预先硬链接到受害者文件时，journal 追加会写入受害者文件"
+    }
+  },
+  "oversized_step_name": {
+    "status": "failed",
+    "error": "Go 调度器意外退出：进程已退出（returncode=0）",
+    "sec": 0.112,
+    "sched_alive": false,
+    "note": "步骤名超过 Go scanner 8MB 上限 → Go fail-closed 退出；无挂起"
+  },
+  "failures": []
+}

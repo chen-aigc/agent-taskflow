@@ -79,6 +79,9 @@ def normalize_job(job):
 
 def job_to_wire(job, cpp_bin=None, timeout_ms=600_000):
     """把规范化 job 变成 Go 的 (kind, spec)；参数由已校验的整数字段拼出，不接受任意 argv。"""
+    # 在分发时重新校验：Step.job 是普通 dict（可被进程内代码改写），不能信任“构造时已校验”。
+    # 重新规范化会丢弃白名单之外的字段，并拒绝非法类型/范围，异常由 Runner 走失败/重试路径。
+    job = normalize_job(job)
     kind = job["kind"]
     if kind == "cpp":
         if not cpp_bin:

@@ -1,0 +1,123 @@
+# 安全测试报告（taskflow 混血版，v0.5.2）
+
+> 日期：2026-12-31 · 范围：`feat/hybrid-go-cpp` 分支的 Python 编排 + Go 执行池 + C++ CPU worker（不包含 manju 等调用方业务）。测试仅在本机对本人仓库进行，未对任何外部系统做探测。
+
+## 一、结论摘要
+
+| 项 | 结果 |
+|---|---|
+| 自动化安全测试 | 新增 `tests/test_hybrid_security.py`（7 条）；全量测试 68 → **75 passed** |
+| 静态检查 | 无 `shell=True` / `os.system` / `eval` / `exec` / `pickle`；Go 仅 `exec.CommandContext` 直接执行；`go vet` 通过；g++ `-Wall -Wextra -Wpedantic` 无警告；无密钥/凭据命中 |
+| 已修复（v0.5.2） | ① Go 无上限缓冲 C++ stdout/stderr（64MiB 洪泛曾使 Go RSS 457.6MB）→ 加 **stdout 1MiB / stderr 64KiB** 上限并 fail-closed；② `job_to_wire` 现在对可变 `Step.job` **分发时重新规范化**（多余字段丢弃、非法值拒绝） |
+| 未发现的问题 | 通过 `Step(job=...)` 的 job 字段注入、步骤名注入协议、shell 元字符路径注入、畸形 Go 协议打崩/挂起、非 JSON 结果被当成功等均未发现成功利用 |
+| 接受的残余风险 | workdir 状态/审批/缓存无完整性签名（可伪造 approval）；journal 追加跟随预先创建的硬链接/符号链接；`GoScheduler.submit()`/Go stdin 是受信低层执行原语；worker 无 OS 沙箱且继承环境变量；SHA-1 指纹不是 MAC |
+
+## 二、威胁模型
+
+**受信（不在本库防护范围内）**
+- 业务代码、`Step` 定义与 `Step(job=...)` 规格本身（步骤名、job 数据是代码/调用方给的）。
+- `workdir` 目录及其中已有文件（状态/审批/journal/缓存）；`cpp_bin`、`go_bin` 二进制；Python 进程与 Go 调度器的启动参数/环境。
+- `GoScheduler` 对象本身与 `GoScheduler.submit()` 低层 API、直接写入 Go stdin 的调用方。
+
+**不可信 / 需验证的输入面**
+- worker（C++ 子进程）产生的 stdout/stderr 与退出行为（可能 bug、异常输出、被替换的构建产物）。
+- Go 发回 Python 的协议消息（可能坏行、非 JSON、未知 id、协议错误、提前退出）。
+- 若业务把用户输入拼进 `job` 规格或步骤名：类型/范围/额外字段/换行/引号/NUL 等（本次重点测）。
+- 资源消耗：超大输出、超多作业、`max_workers` 远大于 Go 池、超时/强杀。
+
+**明确不在范围**：多租户服务端、网络接口、远程攻击者、跨机调度（本项目单机、无监听端口）；同一 OS 用户/管理员权限的本地攻击者（可改仓库/二进制/工作目录，属于完全控制）；供应链（Go/C++ 工具链、系统动态库）。
+
+## 三、攻击面与测试结果
+
+### 1. `Step(job=...)` → Go → C++ 参数注入
+
+| 测试 | 结果 |
+|---|---|
+| job 附带 `bin`（cmd.exe）、`args`（`/c echo pwned > canary`）、`cmd`、`shell`、`env`、`cwd` | `normalize_job` 全部丢弃，只保留白名单字段；canary 文件未创建；`primes` 结果正常（count=168） |
+| `n`/`size`/`rounds` 为字符串、浮点、bool、负数、超上限；`mode` 为 `primes;whoami`、`../../Windows/System32/cmd.exe`；`kind=shell` | 初始化即 `ValueError`，不会进入 Go |
+| 进程内改写 `step.job`（绕过构造时校验）：附加 `bin/args` | 分发时重新 `normalize_job`，多余字段丢弃、仍正常执行 |
+| 进程内改写 `step.job`：`n="1000; echo pwned > canary"` | 分发时 `ValueError`，Runner 将步骤记为 `failed`，Go 未收到该作业，canary 未创建，调度器仍存活 |
+| `cpp_bin` 所在路径含空格、`&`、`$x`、中文（`hyb space & 中文 $x (1)`） | 正常运行、结果正确；Go 直接 exec 不经过 shell，元字符不解释 |
+| `GoScheduler(cpp_bin=目录 / 不存在路径)` | `FileNotFoundError`（启动前拒绝） |
+| 低层 `submit` 传：未知 kind、相对 bin、目录 bin、NUL 参数（`primes 1000\x00`）、多传一个 argv、go hash 越界 | 全部返回 `ok=false` 或错误：相对路径→“必须是绝对路径”；目录/不存在→“不存在或不是文件”；NUL→`fork/exec ...: invalid argument`；多余 argv→C++ 退出码 2；越界→参数错误；均为合法 JSON，不崩溃 |
+| 原始 Go stdin 发送坏 JSON、非法 UTF-8、未知 op、缺 id | 坏行只写 stderr（`坏请求`），未知 op 回 `{"op":"error"}`，缺 id 回 `ok=false`；后续合法请求/`ping` 仍正常；**stdout 全部是合法 JSON** |
+
+证据：`tests/test_hybrid_security.py::test_security_job_spec_injection_rejected_or_stripped`、`test_security_mutated_job_is_revalidated_at_dispatch`、`test_security_cpp_bin_path_with_shell_metachars`、`test_security_malformed_go_protocol_fails_closed`；探针 `docs/hybrid_security_results.json`。
+
+### 2. 步骤名注入 JSON Lines 协议
+
+步骤名含 `"`、`\n`、伪 `{"op":"shutdown"}` / 伪 `submit`、`\r\n`、NUL。实测：`json.dumps` 正确转义，Go 按 id 原样回传，任务 `done`、步骤名集合完全一致、没有多出“ghost”步骤、Go 仍存活且 `ping` 正常、journal 重放一致。`tests/test_hybrid_security.py::test_security_step_name_cannot_inject_protocol`。
+
+超大步骤名：8.5MB（超过 Go `bufio.Scanner` 8MB 行上限）→ Runner 在 **0.11s 内 fail-closed**（`failed`，`Go 调度器意外退出`），不挂起；但 Go 进程退出（该 scheduler 不能再用）。步骤名由代码定义，正常不会这么大；**不要把不可信输入直接作为步骤名**（见残余风险）。
+
+### 3. worker 输出洪泛（已修复）
+
+旧 Go（v0.5.1 及之前）把 C++ 子进程 stdout/stderr 整段读入内存再作为 `result.output` 发给 Python：测试 worker 向 stdout 写 64MiB 时，旧 Go 峰值 **457.6MB**、Python 峰值 **152.2MB**、耗时 0.81s、`ok=true` 且 output 67,108,864 字节；stderr 写 4MiB 时 Go 峰值 16.2MB。
+
+v0.5.2 在 Go 侧用 `limitedBuffer` 限制 **stdout 1MiB、stderr 64KiB**（超出后仍继续读走/丢弃，避免子进程阻塞，然后返回 `ok=false`）：
+
+| 场景 | 旧 Go（无上限） | 新 Go（v0.5.2） |
+|---|---|---|
+| worker stdout 64MiB | 0.81s，`ok=true`，Go 峰值 **457.6MB**，Py 峰值 **152.2MB** | 0.17s，`ok=false`，`cpp stdout 输出超过限制（1MiB）`，Go 峰值 **11.4MB**，Py 峰值 **23.5MB** |
+| worker stderr 4MiB | 0.03s，`ok=true`，Go 峰值 16.2MB | 0.02s，`ok=false`，`cpp stderr 输出超过限制（64KiB）`，Go 峰值 **7.3MB** |
+
+Runner 层同样按失败处理（不会把截断输出当成功结果写 journal）。测试：`test_security_worker_output_limits`；探针：`benchmarks/hybrid_security_probe.py`。
+
+> 说明：worker（`cpp_bin`）本身是受信构建产物；这一项是防“bug/异常 worker 把调度器/编排进程内存打爆”的纵深防御，不防恶意二进制（恶意二进制本来就能以当前用户权限做任何事）。
+
+### 4. 异常 Go 结果 / 协议错误 fail-closed
+
+用假调度器注入：输出不是合法 JSON → 步骤 `failed`（`job 输出不是合法 JSON`），不写成功 entry；未知 id 的结果 → 忽略（trace `go_unexpected_result`），真实结果正常入库；`protocol_error` → 任务 `failed`（`Go 协议错误`）；`eof` → 任务 `failed`（`Go 调度器意外退出`）。测试：`test_security_malformed_go_results_fail_closed`。
+
+### 5. 超时、强杀与资源
+
+- **超时**：`exec.CommandContext` 到 `job_timeout_ms` 会杀 C++ 子进程；压力测试中 24×primes(80M)/40ms：首次只提交 8 个（有界）、0.4s 后子进程残留 0、任务 `failed`；换正常超时恢复后 24 步全部 `done`。
+- **超额提交**：Go `jobs` channel 满时阻塞背压（v0.5.1 修复），1300 个作业/4 workers/`max_workers=1500` 全部完成；1200 作业/1 worker 回归测试通过。
+- **强杀 Go**：Runner 0.28s 返回 `failed`；在跑的 C++ 子进程成为孤儿并自然跑完（约 1.5s 内清空），不会自动回收（已知边界）。
+- **job 规格范围**：单作业被限制在 `N ≤ 2e8`、`size ≤ 5e7`、`rounds ≤ 1e5`、`sleep ≤ 3.6e6ms`，默认超时 10 分钟；若未来把 job 规格开放给不可信用户，仍需在外部加配额（当前是代码定义）。
+
+### 6. 信任边界 PoC（未修复，明确记录）
+
+**(a) 伪造人工审批**：`state.json` 是纯 JSON、无签名/MAC。实测：任务停在 `waiting`（step `gate`）后，把 `state.json` 改为 `status=running, approved_step=gate, waiting_input.approved=true, note=forged`，新 Runner 直接执行并 `done`，`gate` 数据为 `{"approved": true, "note": "forged"}` —— **有 workdir 写权限的人可以绕过 `approve()`**。同理也可伪造 journal 成功条目（key 算法公开、无密钥）。
+
+**(b) 预先硬链接/符号链接写穿 journal**：在 workdir 预先把 `steps.jsonl` 硬链接到另一个文件（Windows 普通用户可创建同卷硬链接；POSIX 同理/可用符号链接），Runner 追加 journal 时会写进受害者文件（实测 victim 从 `ORIGINAL\n` 变成 `ORIGINAL\n{"name": ...}`，224 字节）。`state.json` 用临时文件+`os.replace`，硬链接不会被写穿；但 `steps.jsonl`/`events.jsonl`/`cache` 以追加方式打开，会跟随链接。v0.5.2 未加链接检查（并发攻击下有 TOCTOU，真正的防护是目录权限）。
+
+**(c) `GoScheduler.submit()` / Go stdin 是低层执行原语**：Go 的 `kind=cpp` 接受任意绝对路径 `bin` 与任意 `args` 数组（`exec.CommandContext` 直接执行）。白名单只在 Python 的 `Step(job=...)` → `normalize_job` → `job_to_wire` 路径上。**不要把 `GoScheduler.submit()`、Go stdin 暴露给不可信输入**；`cpp_bin`/`go_bin` 必须来自可信来源。
+
+**(d) worker 权限与环境**：C++ 子进程以当前用户身份运行、继承 Python/Go 环境变量，无 OS 沙箱/降权。`cpp_bin` 被替换即等同任意代码执行；不要给它传敏感环境变量（本库自带的 `cpu_worker` 不读取环境）。
+
+**(e) SHA-1 指纹不是安全 MAC**：`fingerprint` 只用于幂等/缓存 key（截断 20 hex），不用于身份认证或完整性；不要用 key 做安全判断。
+
+## 四、建议（部署/使用时）
+
+1. **workdir 必须私有**：权限仅当前用户可写（Windows ACL / `chmod 700`），不要在多用户共享目录或攻击者可预先写文件的目录里跑任务；这是审批/状态/硬链接风险的根因，优先级最高。
+2. 不要将用户输入直接作为 `step name` / `job` 规格；若必须，先走业务侧白名单（本库的 job 白名单只对 `Step(job=...)` 生效）。
+3. `hybrid/bin/` 的二进制来自可信构建（校验来源/权限），不要在启动前允许低权限用户替换；不要经不可信通道传 `GoScheduler` stdin。
+4. 对不可信 job 规格外来加配额/超时（当前范围仅整数上限 + 默认 10 分钟超时）。
+5. 若需要多用户/跨机，把 approval/状态放到受保护存储或加签名（HMAC + 进程外密钥），并给 worker 加 OS 沙箱；这超出当前“单机单用户、一个目录就是数据库”的设计范围。
+
+## 五、复现
+
+```bash
+# 安全回归（7 条，缺 g++/go 自动 skip）
+python -m pytest tests -q                 # 75 passed
+python -m pytest tests/test_hybrid_security.py -q
+
+# 探针：输出洪泛内存 + 信任边界 PoC（结果写入 json）
+python benchmarks/hybrid_security_probe.py --out docs/hybrid_security_results.json
+
+# 静态检查
+go vet -C hybrid/go_scheduler ./...
+g++ -O2 -std=c++17 -Wall -Wextra -Wpedantic -fsyntax-only hybrid/cpp/cpu_worker.cpp
+```
+
+## 六、文件清单
+
+```
+tests/test_hybrid_security.py          7 条安全回归（注入/协议/输出上限/异常结果）
+benchmarks/hybrid_security_probe.py    输出洪泛内存测量 + 信任边界 PoC
+docs/hybrid_security_results.json      最近一次探针结果
+docs/security.md                       本报告
+src/taskflow/hybrid.py                 job_to_wire 分发时重新 normalize_job（v0.5.2）
+hybrid/go_scheduler/main.go            limitedBuffer：stdout 1MiB / stderr 64KiB（v0.5.2）
+```
