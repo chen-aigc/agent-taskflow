@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """任务状态与持久化：状态文件 + 事件日志。
 
 状态机（刻意保持极小）：
@@ -55,6 +55,8 @@ class TaskState:
     tokens: int = 0
     cost_si: int = 0
     error: str = ""
+    # 1 = 旧格式（步骤数据内联在 state.json、key 每次对全部 prior 做 JSON 指纹）；2 = 优化格式
+    key_scheme: int = 2
     created: float = field(default_factory=time.time)
     updated: float = field(default_factory=time.time)
 
@@ -81,6 +83,8 @@ class TaskState:
             "tokens": raw.get("tokens", 0),
             "cost_si": raw.get("cost_si", 0),
             "error": raw.get("error", ""),
+            # 旧任务文件没有这个字段 → 1（沿用旧 key 算法与内联格式，升级不强制重跑）
+            "key_scheme": raw.get("key_scheme", 1),
             "created": raw.get("created", time.time()),
             "updated": raw.get("updated", time.time()),
         }
@@ -98,6 +102,8 @@ class TaskState:
         for key in ("tokens", "cost_si"):
             if isinstance(d[key], bool) or not isinstance(d[key], int):
                 raise ValueError("%s 必须是整数" % key)
+        if isinstance(d["key_scheme"], bool) or not isinstance(d["key_scheme"], int) or d["key_scheme"] < 1:
+            raise ValueError("key_scheme 必须是正整数")
         for key in ("created", "updated"):
             if isinstance(d[key], bool) or not isinstance(d[key], (int, float)):
                 raise ValueError("%s 必须是数字" % key)
@@ -135,19 +141,79 @@ class RunStore:
         self.root = Path(root)
         self.state_path = self.root / "state.json"
         self.events_path = self.root / "events.jsonl"
+        self.steps_log_path = self.root / "steps.jsonl"
+
+    # ---- 优化格式（key_scheme=2）----
+    # 追加式 journal：每完成一步往 steps.jsonl 追加一行 {"name":步骤, "state":{...data...}}；
+    # 单步写入 O(该步数据量)、只追加不重写；state.json 只放任务级小字段，
+    # 只在 run 开始 / WAIT / failed / approve / done 等状态切换时写，不再每步重写全量状态。
+    # 崩溃恢复：state.json 原子写；journal 尾部半行在重放时跳过；Runner 从 0 重扫，
+    # 已落 journal 且 key 一致的步骤幂等跳过。
+    def append_step(self, name, entry):
+        """追加一步结果并 fsync；同一 name 多次追加以最后一行为准（重跑覆盖语义）。"""
+        self.root.mkdir(parents=True, exist_ok=True)
+        row = {"name": name, "state": {k: v for k, v in entry.items() if k != "_journaled"}}
+        line = json.dumps(row, ensure_ascii=False) + "\n"
+        with self.steps_log_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+        entry["_journaled"] = True
+        return row
+
+    def _replay_steps(self):
+        """重放 journal 得到 {步骤名: 最新状态}；损坏/半行跳过。"""
+        if not self.steps_log_path.exists():
+            return {}
+        steps = {}
+        for line in self.steps_log_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+                name, state = row.get("name"), row.get("state")
+                if not isinstance(name, str) or not isinstance(state, dict):
+                    continue
+            except Exception:  # noqa: BLE001  尾部半行/坏行跳过
+                continue
+            steps[name] = state
+        for entry in steps.values():
+            entry["_journaled"] = True
+        return steps
 
     def load(self):
         if not self.state_path.exists():
             return None
         try:
-            return TaskState.from_dict(json.loads(self.state_path.read_text(encoding="utf-8")))
+            st = TaskState.from_dict(json.loads(self.state_path.read_text(encoding="utf-8")))
+            if st.key_scheme == 2:
+                st.steps = self._replay_steps()
+            return st
         except Exception:  # noqa: BLE001  文件坏了就当没有（上层重新开始）
             return None
 
     def save(self, state: TaskState):
         state.updated = time.time()
+        if getattr(state, "key_scheme", 1) != 2:
+            # 旧任务（key_scheme=1）保持原格式：内联数据、旧 key 算法，升级不强制重跑
+            _atomic_write_text(self.state_path,
+                               json.dumps(state.to_dict(), ensure_ascii=False, indent=2))
+            return
+        # 新格式（scheme=2）：手动构造的、还没进 journal 的步骤先补写（Runner 路径已自行 append_step）
+        for name, entry in list((state.steps or {}).items()):
+            if isinstance(entry, dict) and not entry.get("_journaled"):
+                self.append_step(name, entry)
+        # state.json 只放任务级字段（< 1KB），不内联步骤数据
+        payload = {
+            "task_id": state.task_id, "status": state.status, "cursor": state.cursor,
+            "waiting_step": state.waiting_step,
+            "approved_step": state.approved_step, "waiting_input": state.waiting_input,
+            "tokens": state.tokens, "cost_si": state.cost_si, "error": state.error,
+            "created": state.created, "updated": state.updated, "key_scheme": 2,
+        }
         _atomic_write_text(self.state_path,
-                           json.dumps(state.to_dict(), ensure_ascii=False, indent=2))
+                           json.dumps(payload, ensure_ascii=False, indent=2))
 
     def event(self, kind: str, **fields):
         self.root.mkdir(parents=True, exist_ok=True)

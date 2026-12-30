@@ -1,7 +1,7 @@
 # taskflow —— 通用 Agent 运行时（单机版）
 
 > 把「多步任务 + 崩溃恢复 + 重试 + 降级 + 人工确认 + 成本记账 + 轨迹」抽成 **零依赖的公共设施**。
-> 约 400 行纯 Python（标准库），一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
+> 约 780 行纯 Python（标准库），一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
 
 > 📦 独立包名：`agent-taskflow`，导入名：`taskflow`。
 > 源自 [manju-pipeline](https://github.com/chen-aigc/manju-pipeline) 的 `core/taskflow`（漫剧管线与狼人杀多 Agent 实验台共用）。
@@ -29,15 +29,16 @@
 
 ## 特性
 
-- **纯标准库**：`cache.py / state.py / trace.py / runner.py`，约 400 行，无第三方依赖
+- **纯标准库**：`cache.py / state.py / trace.py / runner.py`，约 780 行，无第三方依赖
 - **状态机极小**：`pending → running → done / waiting / failed`，没有玄学
-- **崩溃安全**：`state.json` 原子写（临时文件 + fsync + 原子替换），坏文件当作没有状态不抛异常
+- **崩溃安全**：`state.json`（任务级小字段）原子写；每步结果追加进 `steps.jsonl` journal（一行 fsync，只追加不重写）；journal 尾部半行忽略，坏 `state.json` 当作没有状态不抛异常
 - **幂等**：同输入重跑已完成步骤直接跳过；输入变了自动重跑
 - **重试 / 降级**：`Step(name, fn, retries=3, fallback=...)`
 - **人工确认**：步骤返回 `WAITING`；`approve(note)` 后从该步继续
 - **成本内建**：`StepResult(tokens=..., cost_si=...)`；任务级 `total_tokens() / total_cost_si()`；金额用整数（1 元 = 100 万微元），避免浮点误差
 - **缓存**：`Step(..., cache=True)` 的步骤，`Runner(cache_dir=...)` 会按输入指纹自动命中缓存（跨 workdir / 状态丢失后也能复用；命中时 tokens 记 0、`source="cache"`；**默认不缓存**，有副作用或人工确认的步骤不要开；fallback 结果不缓存）
 - **轨迹**：`Trace` 写 JSONL；`RunStore.events()` 读事件流
+- **长链路线性写入（2026-12-30）**：增量指纹链 + 追加式 journal + 可选缓存；1600 步 ×1KB 约 7s（旧版 39s），800 步幂等复跑约 0.1s（旧版 17s）；旧任务（无 `key_scheme`）保持旧格式兼容
 
 ## 安装
 
@@ -79,7 +80,7 @@ r.run()                # → done
 
 完整可跑示例：`python examples/demo.py`（重试 → 暂停 → 人工确认 → 新 Runner 从磁盘恢复 → 再跑零调用）。
 
-## 行为保证（都有测试钉死，23 个用例）
+## 行为保证（都有测试钉死，27 个用例）
 
 | 场景 | 行为 |
 |---|---|
@@ -95,10 +96,28 @@ r.run()                # → done
 | 步骤结果/上下文不可 JSON 化 | `Runner` 初始化时明确报错；步骤结果不可序列化记 `failed`，状态不会停在 running |
 | 重名步骤 | `Runner` 初始化直接抛 `ValueError` |
 | 缓存（`Step(cache=True)` + `cache_dir`） | 同输入跨 workdir 命中；命中 `tokens=0, source="cache"`；fallback 不缓存；默认关闭 |
+| 新任务格式（`key_scheme=2`） | `state.json` 只存任务级字段；每步数据追加进 `steps.jsonl`（含 data/data_fp）；加载时重放 journal（尾部半行跳过），增量指纹链 |
+| 旧任务格式（无 `key_scheme`） | 按 scheme=1 处理：旧 key 算法 + 内联 `state.json`，升级不强制重跑；新增步骤照常执行 |
 
 ```bash
-python -m pytest tests -q      # 23 passed
+python -m pytest tests -q      # 27 passed
 ```
+
+## 性能（2026-12-30 优化前后实测）
+
+同一台机器、同一份 `benchmarks/bench.py`，基线为 `6b26899`（旧格式），优化为 v0.2.0：
+
+| 负载 | 优化前 | 优化后 | 提速 |
+|---|---:|---:|---:|
+| 200 步 × 1KB | 1.28s | 0.82s | 1.6× |
+| 800 步 × 1KB | 11.26s | 3.26s | 3.5× |
+| 1600 步 × 1KB | 39.00s | 6.94s | 5.6× |
+| 200 步 × 100KB | 18.55s | 1.08s | 17.2× |
+| 800 步幂等复跑 | 17.17s | 0.10s | 165× |
+| 单步 50MB 结果（复跑） | 0.76s | 0.19s | 4.0× |
+| 200 个串行 WAITING gate | 5.70s | 4.49s | 1.3× |
+
+优化后每步成本接近线性（约 4ms/步，主要是 journal 一次 fsync）；细节、剩余边界与复现方式见 `docs/performance.md`。
 
 ## 状态机
 
@@ -130,7 +149,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（400 行） |
+| 学习/维护成本 | 高 | 中 | 低（约 780 行） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 本包够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已隔离在 `Runner` 后面。
 
@@ -144,6 +163,9 @@ pending ──run()──> running ──全部步骤完成──> done
 - 缓存是选配：只有 `Step(..., cache=True)` 的纯/幂等步骤会被缓存；`fallback` 结果不缓存（否则以后永远不再试主路径）。
 - 成本 `total_tokens() / total_cost_si()` 是**当前各步骤结果之和**（缓存命中计 0），不是跨多次重跑的历史累计；历史花费看 `events.jsonl` 里各次 `step_ok`。
 - `StepResult(ok=False)` 只记录失败标记，不会中断流程；要重试/降级/终止请抛异常。
+- `steps.jsonl` 是追加式 journal：同一步重跑会追加新行（加载时最后一行生效），旧行不删除；磁盘占用随重跑增长，需要清理就重建任务目录（或只保留最终快照，目前不提供压缩命令）。
+- scheme=2 的任务恢复时从第 0 步重扫（journal + key 幂等跳过），所以 `state.json` 的 `cursor` 在运行中可能滞后；外部读状态请用 `RunStore.load()`，不要直接解析 `state.json` 的步骤数据。
+- 并发写同一 workdir 仍不支持（单写者）：两个进程同时跑都会报 done，但 journal 会交错/丢行（实测 40 次调用只剩 34 条）；需要并发请换存储/调度。
 
 ## 已被谁用过
 
@@ -160,9 +182,11 @@ taskflow/
 │  ├─ state.py        TaskState / RunStore / 原子写 / 状态常量
 │  ├─ cache.py        指纹 / Cache
 │  └─ trace.py        Trace（JSONL）
-├─ tests/test_runtime.py   23 个用例
+├─ tests/test_runtime.py   27 个用例
 ├─ examples/demo.py        4 步演示（重试/人工/续跑/幂等）
 ├─ docs/design.md          设计说明（一页讲清）
+├─ docs/performance.md     性能优化前后对比 / 上限与边界 / 复现方法
+├─ benchmarks/bench.py     同一份基准脚本（基线 vs 优化）
 ├─ pyproject.toml
 ├─ LICENSE (MIT)
 └─ README.md
@@ -172,4 +196,5 @@ taskflow/
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
+- 状态格式：新任务 `state.json` 只放任务级字段（`key_scheme: 2`），步骤结果在 `steps.jsonl` 追加 journal；旧任务（无 `key_scheme`）保持旧格式兼容。
 - 许可：MIT。

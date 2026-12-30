@@ -17,7 +17,7 @@
 import json
 import time
 
-from .cache import Cache, fingerprint
+from .cache import Cache, chain_fingerprint, fingerprint
 from .state import (
     STATUS_DONE, STATUS_FAILED, STATUS_RUNNING, STATUS_WAITING,
     RunStore, StepState, TaskState,
@@ -111,10 +111,19 @@ class Runner:
             self.trace.log("still_waiting", task=st.task_id, step=st.waiting_step)
             return st
 
+        scheme = getattr(st, "key_scheme", 1)
+        if scheme == 2:
+            # journal 是步骤结果的真实来源：从 0 重扫，已完成步骤靠「journal + key 一致」跳过。
+            # 这样 state.json 不必每步更新 cursor；崩溃后已落 journal 的步骤不会重跑。
+            st.cursor = 0
         st.status = STATUS_RUNNING
         st.error = ""
         self.store.save(st)
         self.store.event("run_start", task=st.task_id, cursor=st.cursor)
+        # key 方案：新任务 scheme=2 用增量指纹链（O(1)/步，不再每步序列化全部 prior）；
+        # 旧任务（state.json 无 key_scheme）保持 scheme=1 的旧 key 与内联格式，升级不强制重跑。
+        ctx_fp = fingerprint({"context": self.context}) if scheme == 2 else None
+        chain = self._chain_before(st, ctx_fp) if scheme == 2 else None
 
         while st.cursor < len(self.steps):
             step = self.steps[st.cursor]
@@ -122,15 +131,21 @@ class Runner:
             payload = self._step_input(st, step)
             # key 只取「内容相关」的部分：人工确认标记不进 key ——
             # 否则 approve 之后前面所有步骤的 key 都会变，导致整条任务重跑。
-            key = fingerprint({"step": step.name,
-                               "context": payload.get("context"),
-                               "prior": payload.get("prior")})
+            if scheme == 2:
+                key = fingerprint({"step": step.name, "ctx": ctx_fp, "prior": chain})
+            else:
+                key = fingerprint({"step": step.name,
+                                   "context": payload.get("context"),
+                                   "prior": payload.get("prior")})
 
             # 幂等：同输入已成功过 → 跳过，直接复用结果
             if prev.get("ok") and prev.get("key") == key:
+                if scheme == 2:
+                    chain = chain_fingerprint(chain, step.name, self._entry_data_fp(prev))
                 st.cursor += 1
                 self._clear_approval(st, step.name)
-                self.store.save(st)
+                if scheme != 2:      # scheme=2：无需写盘（journal 里已有），done/切换状态时再写
+                    self.store.save(st)
                 self.trace.log("skip_done", step=step.name, key=key)
                 continue
 
@@ -138,13 +153,20 @@ class Runner:
             # 本次没有真正调用，因此 tokens/cost 记 0；source="cache" 标明来源。
             if self.cache is not None and step.cache and self.cache.has(key):
                 cached = self.cache.get(key)
-                st.steps[step.name] = StepState(
+                entry = StepState(
                     key=key, ok=True, data=cached, attempts=0,
                     tokens=0, cost_si=0, error="", ts=time.time(),
                     source="cache").__dict__
+                if scheme == 2:
+                    data_fp = fingerprint(cached)
+                    entry["data_fp"] = data_fp
+                    chain = chain_fingerprint(chain, step.name, data_fp)
+                    self.store.append_step(step.name, entry)
+                st.steps[step.name] = entry
                 st.cursor += 1
                 self._clear_approval(st, step.name)
-                self.store.save(st)
+                if scheme != 2:
+                    self.store.save(st)
                 self.store.event("step_ok", task=st.task_id, step=step.name,
                                  tokens=0, cost_si=0, source="cache")
                 self.trace.log("cache_hit", step=step.name, key=key)
@@ -187,13 +209,20 @@ class Runner:
                 self.trace.log("step_fail", step=step.name, error=st.error)
                 self._close()
                 return st
-            st.steps[step.name] = StepState(
+            entry = StepState(
                 key=key, ok=sr.ok, data=sr.data, attempts=sr.attempts,
                 tokens=sr.tokens, cost_si=sr.cost_si, error=sr.error,
                 ts=time.time(), source=sr.source).__dict__
+            if scheme == 2:
+                data_fp = fingerprint(sr.data)
+                entry["data_fp"] = data_fp
+                chain = chain_fingerprint(chain, step.name, data_fp)
+                self.store.append_step(step.name, entry)
+            st.steps[step.name] = entry
             st.cursor += 1
             self._clear_approval(st, step.name)
-            self.store.save(st)
+            if scheme != 2:
+                self.store.save(st)
             if self.cache is not None and step.cache and sr.ok and sr.source != "fallback":
                 try:
                     self.cache.put(key, sr.data, tokens=sr.tokens)
@@ -239,6 +268,23 @@ class Runner:
         if st.approved_step == step_name:
             st.approved_step = ""
             st.waiting_input = {}
+
+    @staticmethod
+    def _entry_data_fp(entry):
+        fp = (entry or {}).get("data_fp")
+        return fp if fp else fingerprint((entry or {}).get("data"))
+
+    def _chain_before(self, st, ctx_fp):
+        """恢复执行位置之前所有步骤的结果指纹链（每个已有结果一次 sha1，不序列化数据）。"""
+        chain = ctx_fp
+        for idx, s in enumerate(self.steps):
+            if idx >= st.cursor:
+                break
+            entry = st.steps.get(s.name)
+            if entry is None:
+                continue
+            chain = chain_fingerprint(chain, s.name, self._entry_data_fp(entry))
+        return chain
 
     def _step_input(self, st, step):
         """步骤的输入：前面所有步骤的结果 + 外部 context + 人工确认标记。

@@ -29,6 +29,16 @@ def fingerprint(value) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
 
 
+def chain_fingerprint(prev: str, step: str, data_fp: str) -> str:
+    """增量指纹链（key_scheme=2）：把「上一步链值 + 步骤名 + 这一步结果的指纹」压成新链值。
+
+    这样第 i 步的 key 只依赖前 i-1 步的链值（O(1)），不必每一步把前面所有结果重新 JSON 序列化；
+    任何前序结果变了 → 它的 data_fp 变 → 后续链值/key 全变（语义与旧的全量 prior 指纹一致）。
+    """
+    raw = "%s\n%s\n%s" % (prev, step, data_fp)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+
 class Cache:
     """JSONL 动作缓存（键值均为字符串/可 JSON 化对象）。"""
 

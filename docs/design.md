@@ -34,7 +34,7 @@ pending ──run()──> running ──全部步骤完成──> done
 |---|---|---|
 | `Step` | 一个可重跑的步骤 | 普通函数：输入字典 → 结果 + 成本 |
 | `Runner` | 顺序执行 + 容错 + 持久化 | 负责重试/降级/跳过/暂停 |
-| `RunStore` | `state.json`（原子写）+ `events.jsonl` | 崩溃后能接着跑的关键 |
+| `RunStore` | `state.json`（任务级小字段·原子写）+ `steps.jsonl`（每步结果追加 journal）+ `events.jsonl` | 崩溃后能接着跑的关键；每步 O(当前数据量) |
 | `Cache` / `Trace` | 动作缓存 + 轨迹 | 贵的调用只花一次；每步都有记录 |
 
 ## 四、最小用法
@@ -73,6 +73,8 @@ r.run()                    # → done
 返回 WAITING        状态落盘并退出；approve() 后从该步继续（批准只对这一步生效，不传染后续步骤）
 缓存                 Step(cache=True)+cache_dir：同输入跨 workdir 命中，tokens 记 0、source=cache；默认关闭
 进程被杀            下次 new Runner(...).run() 从 state.json 恢复
+恢复（scheme=2）    从 0 重扫：journal 里已有且 key 一致的步骤跳过；journal 尾部半行忽略
+性能                 1600 步×1KB：39s → 6.9s；800 步幂等复跑：17s → 0.1s（详见 performance.md）
 状态损坏/类型不对    当作没有状态；步骤 data 不可 JSON 化记 failed（不把状态留在 running）
 ```
 
@@ -97,7 +99,7 @@ r.run()                    # → done
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（400 行） |
+| 学习/维护成本 | 高 | 中 | 低（约 780 行） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；
 团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
@@ -109,6 +111,8 @@ r.run()                    # → done
 · 不支持跨机器调度 —— 需要时换框架，不硬造
 · 不做单步超时 —— 交给 LLM client / 外部任务自己处理
 · state.json 不是数据库 —— 单写者、单任务目录；多人并发要换存储
+· 新任务（key_scheme=2）用 steps.jsonl 追加 journal + 增量指纹链；旧任务保持旧格式兼容（旧格式仍 O(N²)）
+· journal 只追加不压缩：同一步重跑会追加新行，加载时最后一行生效
 ```
 
 ## 八、已接过的业务（示例）
@@ -136,9 +140,11 @@ cli.py --cache-dir：同一局重放 → 零调用、结果一致（实测 28 �
 ```
 src/taskflow/__init__.py   导出
 src/taskflow/runner.py     Step / Runner / StepResult / WAITING
-src/taskflow/state.py      TaskState / RunStore（原子写）
+src/taskflow/state.py      TaskState / RunStore（state.json 原子写 + steps.jsonl 追加 journal）
 src/taskflow/cache.py      Cache（含旧格式兼容）
 src/taskflow/trace.py      Trace（JSONL 轨迹）
-tests/test_runtime.py                23 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存
-tools/ops/运行时演示.py              4 步任务的完整演示
+tests/test_runtime.py                27 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存/journal/旧格式兼容
+benchmarks/bench.py                  同一负载基准（基线 commit 6b26899 vs 当前）
+docs/performance.md                  优化前后对比、剩余上限、复现方法
+examples/demo.py                     4 步任务的完整演示
 ```

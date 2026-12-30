@@ -378,3 +378,116 @@ def test_cache_put_failure_does_not_dirty_memory(tmp_path):
         c.put("k", {1, 2})
     assert not c.has("k") and c.get("k") is None
     c.close()
+
+
+# --------------------------------------------------------------------------
+# 2026-12-30 性能优化：步骤数据分文件 + 增量指纹链（key_scheme=2）；旧任务兼容
+# --------------------------------------------------------------------------
+def test_state_v2_metadata_only_and_load_reconstructs(tmp_path):
+    calls = []
+
+    def mk(name):
+        def fn(payload):
+            calls.append(name)
+            return StepResult(data={"name": name}, tokens=2)
+        return fn
+
+    steps = [Step("a", mk("a")), Step("b", mk("b"))]
+    st = Runner(steps, tmp_path).run()
+    assert st.status == STATUS_DONE
+    raw = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert raw["key_scheme"] == 2
+    assert "steps" not in raw, "state.json 只存任务级字段，不内联步骤数据/元数据"
+    assert (tmp_path / "state.json").stat().st_size < 2000
+    rows = [json.loads(line) for line in (tmp_path / "steps.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    by_name = {r["name"]: r["state"] for r in rows}
+    assert set(by_name) == {"a", "b"}
+    for name in ("a", "b"):
+        assert by_name[name]["data"] == {"name": name}, "步骤数据追加在 steps.jsonl"
+        assert by_name[name].get("data_fp")
+    loaded = RunStore(tmp_path).load()
+    assert loaded.steps["a"]["data"] == {"name": "a"}
+    assert loaded.steps["b"]["data"] == {"name": "b"}
+    assert loaded.total_tokens() == 4
+
+    calls.clear()
+    r2 = Runner(steps, tmp_path)
+    st2 = r2.run()
+    assert calls == [] and st2.status == STATUS_DONE
+    assert r2.result_of("b") == {"name": "b"}
+
+
+def test_state_v2_multi_step_rerun_on_context_change(tmp_path):
+    calls = []
+
+    def mk(tag):
+        def fn(payload):
+            calls.append(tag)
+            return StepResult(data=tag + str(payload["context"]["v"]))
+        return fn
+
+    steps = [Step("a", mk("a")), Step("b", mk("b"))]
+    Runner(steps, tmp_path, context={"v": 1}).run()
+    calls.clear()
+    Runner(steps, tmp_path, context={"v": 1}).run()
+    assert calls == [], "同输入重跑应全部幂等跳过"
+    Runner(steps, tmp_path, context={"v": 2}).run()
+    assert calls == ["a", "b"], "context 变化 → 指纹链变化 → 全部重跑"
+
+
+def test_legacy_state_scheme1_still_skips_and_runs_new_step(tmp_path):
+    """旧格式 state.json（无 key_scheme、内联 data、旧 key 算法）升级后仍能跳过已完成步骤。"""
+    from taskflow.cache import fingerprint
+
+    calls = []
+
+    def mk(tag):
+        def fn(payload):
+            calls.append(tag)
+            return StepResult(data=tag)
+        return fn
+
+    ctx = {"v": 1}
+    key_a = fingerprint({"step": "a", "context": ctx, "prior": {}})
+    key_b = fingerprint({"step": "b", "context": ctx, "prior": {"a": "A"}})
+    old = {
+        "task_id": "legacy", "status": "done", "cursor": 2,
+        "steps": {
+            "a": {"key": key_a, "ok": True, "data": "A", "attempts": 1, "tokens": 0,
+                  "cost_si": 0, "error": "", "ts": 0.0, "source": ""},
+            "b": {"key": key_b, "ok": True, "data": "B", "attempts": 1, "tokens": 0,
+                  "cost_si": 0, "error": "", "ts": 0.0, "source": ""},
+        },
+        "waiting_step": "", "waiting_input": {}, "tokens": 0, "cost_si": 0, "error": "",
+    }
+    (tmp_path / "state.json").write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
+
+    st = Runner([Step("a", mk("a")), Step("b", mk("b"))], tmp_path, context=ctx).run()
+    assert st.status == STATUS_DONE and calls == []
+    raw = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert raw.get("key_scheme", 1) == 1 and "data" in raw["steps"]["a"], "旧任务保持旧格式"
+
+    st2 = Runner([Step("a", mk("a")), Step("b", mk("b")), Step("c", mk("c"))], tmp_path,
+                 context=ctx).run()
+    assert st2.status == STATUS_DONE and calls == ["c"], "旧任务新增步骤照常执行"
+
+
+def test_journal_partial_tail_line_is_ignored(tmp_path):
+    """journal 尾部半行（崩溃时写一半）应被忽略，已有完整步骤仍可恢复。"""
+    def a(payload):
+        return StepResult(data="A")
+
+    def b(payload):
+        return StepResult(data="B")
+
+    st = Runner([Step("a", a), Step("b", b)], tmp_path).run()
+    assert st.status == STATUS_DONE
+    with (tmp_path / "steps.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write('{"name": "c", "state": {"ok": tru')   # 模拟写到一半被杀
+    loaded = RunStore(tmp_path).load()
+    assert loaded is not None
+    assert loaded.steps["a"]["data"] == "A" and loaded.steps["b"]["data"] == "B"
+    assert "c" not in loaded.steps
+    calls = []
+    st2 = Runner([Step("a", a), Step("b", b), Step("c", lambda p: calls.append(1) or StepResult(data="C"))], tmp_path).run()
+    assert st2.status == STATUS_DONE and calls == [1]
