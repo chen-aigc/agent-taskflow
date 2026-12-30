@@ -1,6 +1,6 @@
 # 混血架构：Python 编排 + Go 并发执行池 + C++ CPU worker
 
-> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.5.3）
+> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.5.4）
 
 ![taskflow 混血架构](hybrid_architecture.png)
 
@@ -46,7 +46,7 @@ taskflow/
 ├─ examples/hybrid_demo.py   端到端演示
 ├─ benchmarks/hybrid_bench.py 三种跑法对比/Go 扩展/幂等复跑/编排开销
 ├─ tests/test_hybrid.py      13 条混血用例（缺工具链自动 skip）
-└─ tests/test_hybrid_security.py 10 条安全回归（注入/协议/输出上限/异常结果/坏编码/代理项）
+└─ tests/test_hybrid_security.py 11 条安全回归（注入/协议/输出上限/异常结果/坏编码/代理项/POSIX 锁边界）
 ```
 
 构建（需要 `g++` 与 `go` 在 PATH，本机实测 g++ 16.2.0 / Go 1.23.4）：
@@ -163,6 +163,7 @@ Go → Python（stdout，只有这些 JSON 行）：
 - **worker 输出上限（v0.5.2）**：C++ stdout 最多缓冲 **1MiB**、stderr **64KiB**；超出时仍读走丢弃（避免子进程阻塞）并返回 `ok=false`。旧实现无上限：64MiB stdout 洪泛使 Go 峰值 RSS 达 457.6MB / Python 152.2MB；新实现 0.17s 拦截、Go 峰值 11.4MB。
 - **分发时重新校验（v0.5.2）**：`Step.job` 是可变 dict，`job_to_wire` 每次提交前重新 `normalize_job`，多余字段丢弃、非法值拒绝；不信任“构造时已校验”。
 - **坏编码容错（v0.5.3）**：journal/events/cache 逐行二进制读取后单行 UTF-8 decode，非法行只跳过该行（不会整份状态丢失或抛 `UnicodeDecodeError`）；步骤名/needs/task_id/context 含未配对代理项在 Runner 初始化即 `ValueError`。
+- **POSIX 锁边界（v0.5.4 实测）**：`flock` 跟随 inode，删除 `.lock` 再新建可绕过单写者锁（Linux CI 有测试验证）；Windows 打开中的 `.lock` 无法删除。锁只防误并发，不是跨用户安全边界，依赖 workdir ACL。
 - **仅本机单客户端**：stdin/stdout 管道，不监听端口；不暴露给网络。
 - 注意：`GoScheduler` 会信任你给的 `cpp_bin`（它是程序路径，不是用户输入）；不要把 job 规格直接暴露给不可信用户。
 - **明确信任边界**：`workdir` 的状态/审批/journal/缓存没有签名/MAC——有目录写权限者可伪造 `approve()` 或预置硬链接让 journal 追加写穿其他文件；`GoScheduler.submit()`/Go stdin 是低层执行原语（任意绝对路径 bin + args），白名单只在 `Step(job=...)` 路径生效；worker 以当前用户权限运行、继承环境变量、无 OS 沙箱。完整威胁模型、PoC 与建议见 `docs/security.md`。
@@ -203,8 +204,10 @@ python examples\hybrid_demo.py
 python benchmarks\hybrid_bench.py --repeat 3
 python benchmarks\hybrid_stress.py --out docs\hybrid_stress_results.json
 python benchmarks\hybrid_security_probe.py --out docs\hybrid_security_results.json
-python -m pytest tests -q          # 78 passed（缺 g++/go 时混血 13 + 安全 10 条 skip）
+python -m pytest tests -q          # Linux 79 passed；Windows 78 passed + 1 skipped（POSIX 锁边界）；缺 g++/go 时混血/安全 skip
 ```
+
+Linux CI（`ubuntu-latest`）已验证：Go `-race`（140 混合并发作业，0 DATA RACE）、C++ ASan/UBSan 冒烟、全量 79 测试、`-D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG` 加固构建 23 测试；详见 `docs/security.md` 第 9 节。
 
 ## 八、压力测试（2026-12-31，v0.5.1）
 
@@ -250,15 +253,16 @@ hybrid/go_scheduler/main.go   Go 并发执行池（-workers；ping/submit/shutdo
 hybrid/go_scheduler/go.mod
 hybrid/cpp/cpu_worker.cpp     C++ CPU worker（primes / hash；stdout 一行确定性 JSON）
 hybrid/build.ps1 / build.sh   构建脚本（产物 hybrid/bin/，gitignore）
-src/taskflow/hybrid.py        GoScheduler / normalize_job / job_to_wire（约 327 行；v0.5.2 分发时重新 normalize）
+src/taskflow/hybrid.py        GoScheduler / normalize_job / job_to_wire（约 328 行；v0.5.2 分发时重新 normalize；v0.5.4 解析 cpp_bin 绝对路径）
 src/taskflow/runner.py        Step(job=...) + Runner(scheduler=...)：_run_hybrid_locked 调度（约 1,047 行）
 examples/hybrid_demo.py       端到端演示
 benchmarks/hybrid_bench.py    对比基准
 benchmarks/hybrid_stress.py   压力测试（吞吐/CPU 饱和/大 DAG/超时风暴/长作业/复用泄漏/kill Go/背压）
 docs/hybrid_stress_results.json  最近一次压力测试结果（可复现）
 benchmarks/hybrid_security_probe.py 安全探针（输出洪泛内存 + 信任边界 PoC）
+benchmarks/hybrid_race_check.py     Go race detector 并发检查（140 作业）
 docs/hybrid_security_results.json   最近一次安全探针结果
 docs/security.md              安全测试报告（威胁模型/测试矩阵/已修/残余风险）
 tests/test_hybrid.py          13 条混血用例
-tests/test_hybrid_security.py 10 条安全回归
+tests/test_hybrid_security.py 11 条安全回归
 ```

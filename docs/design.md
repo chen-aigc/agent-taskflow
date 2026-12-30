@@ -119,7 +119,7 @@ events 裁剪         RunStore.trim_events(keep_last=N)：流式保留最近 N �
 ```
 · 并行是单机线程池 DAG（max_workers）：needs 只能指向写在前面的步骤（无环）；needs=None 仍串行；不做多机/单步超时/抢占；CPU 密集重活交给子进程/外部服务
 · 混血是单机常驻 Go 池 + 每作业一个 C++ 子进程：需要本机 g++/go 构建 hybrid/bin/（产物不入库）；GoScheduler 由调用方管理、同时只服务一个 Runner；job 只支持白名单 primes/hash/sleep（不接受任意 argv/shell）；C++ 超时由 Go 侧 job_timeout_ms 控制；Python 步骤仍受 GIL；协议为内部 JSON Lines，无版本协商
-· 安全边界（v0.5.3）：workdir/状态/审批/缓存按受信本地文件处理（无签名/MAC，有写权限者可伪造 approval、伪造 journal/cache 或预置硬链接写穿 journal）；GoScheduler.submit()/Go stdin 是低层执行原语（任意 bin+args），仅 Step(job=...) 走白名单；worker stdout 1MiB / stderr 64KiB 上限、job 分发时重新校验；坏的 UTF-8 行只跳过该行，孤立代理项初始化即拒绝；详见 docs/security.md
+· 安全边界（v0.5.4）：workdir/状态/审批/缓存按受信本地文件处理（无签名/MAC，有写权限者可伪造 approval、伪造 journal/cache 或预置硬链接写穿 journal）；GoScheduler.submit()/Go stdin 是低层执行原语（任意 bin+args），仅 Step(job=...) 走白名单；worker stdout 1MiB / stderr 64KiB 上限、job 分发时重新校验；坏的 UTF-8 行只跳过该行，孤立代理项初始化即拒绝；POSIX 删除 .lock 可绕过单写者（Linux CI 实测），锁不是安全边界；详见 docs/security.md
 · 不支持跨机器调度 —— 需要时换框架，不硬造
 · 不做单步超时 —— 交给 LLM client / 外部任务自己处理
 · state.json 不是数据库 —— 单写者、单任务目录；多人并发要换存储
@@ -162,12 +162,13 @@ src/taskflow/cache.py      Cache（含旧格式兼容）
 src/taskflow/trace.py      Trace（JSONL 轨迹）
 tests/test_runtime.py                55 个用例：幂等/重试/降级/确认（多关卡隔离）/续跑/输入变更/状态校验/缓存（含上限淘汰）/journal/compact/fsync/深嵌套/needs/并发锁（含 timeout）/events 裁剪/并行 DAG（含有界在途）/旧格式兼容
 tests/test_hybrid.py                 13 个用例：端到端 DAG/哈希对拍/Go 池与 C++ 并发/重试降级/有界失败/规格变更重跑/WAITING/顺序并行 key/缓存/超额提交背压/校验/协议失败
-tests/test_hybrid_security.py        10 个用例：job 字段注入/步骤名协议注入/shell 元字符路径/可变 job 分发再校验/输出上限/畸形 Go 协议/异常结果 fail-closed/坏 UTF-8 行/孤立代理项
+tests/test_hybrid_security.py        11 个用例：job 字段注入/步骤名协议注入/shell 元字符路径/可变 job 分发再校验/输出上限/畸形 Go 协议/异常结果 fail-closed/坏 UTF-8 行/孤立代理项/POSIX 锁边界（Windows skip）
 benchmarks/bench.py                  同一负载基准（基线 commit 6b26899 vs 当前）
 benchmarks/hybrid_bench.py           混血基准（顺序 vs Python 线程池 vs Go 池；Go 原生扩展；幂等复跑；编排开销）
 benchmarks/hybrid_stress.py          混血压力测试（吞吐/CPU 饱和/大 DAG/超时风暴/长作业/复用泄漏/kill Go/背压）
 docs/hybrid_stress_results.json      最近一次压力测试结果（可复现）
 benchmarks/hybrid_security_probe.py  安全探针（输出洪泛内存 + 信任边界 PoC）
+benchmarks/hybrid_race_check.py      Go race detector 并发检查（140 作业）
 docs/hybrid_security_results.json    最近一次安全探针结果
 docs/security.md                     安全测试报告（威胁模型/测试矩阵/已修/残余风险）
 docs/performance.md                  优化前后对比、剩余上限、复现方法

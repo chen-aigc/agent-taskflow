@@ -1,4 +1,4 @@
-# 安全测试报告（taskflow 混血版，v0.5.3）
+# 安全测试报告（taskflow 混血版，v0.5.4）
 
 > 日期：2026-12-31 · 范围：`feat/hybrid-go-cpp` 分支的 Python 编排 + Go 执行池 + C++ CPU worker（不包含 manju 等调用方业务）。测试仅在本机对本人仓库进行，未对任何外部系统做探测。
 
@@ -6,10 +6,11 @@
 
 | 项 | 结果 |
 |---|---|
-| 自动化安全测试 | `tests/test_hybrid_security.py`（7 → **10 条**）；全量测试 68 → **78 passed** |
-| 静态检查 | 无 `shell=True` / `os.system` / `eval` / `exec` / `pickle`；Go 仅 `exec.CommandContext` 直接执行；`go vet` 通过；g++ `-Wall -Wextra -Wpedantic` 无警告；无密钥/凭据命中；CI 已加 `permissions: contents: read`、`persist-credentials: false`、`timeout-minutes: 15` |
+| 自动化安全测试 | `tests/test_hybrid_security.py`（7 → **11 条**，其中 POSIX 锁边界 1 条在 Windows skip）；全量测试 68 → **79 条**（Linux CI 79 passed；Windows 本地 78 passed + 1 skipped） |
+| 静态检查 | 无 `shell=True` / `os.system` / `eval` / `exec` / `pickle`；Go 仅 `exec.CommandContext` 直接执行；`go vet` 通过；g++ `-Wall -Wextra -Wpedantic` 无警告；`g++ -fanalyzer` 无告警（本地）；无密钥/凭据命中；CI 已加 `permissions: contents: read`、`persist-credentials: false`、`timeout-minutes: 20`，三个 actions 固定到 commit SHA |
 | 已修复（v0.5.2） | ① Go 无上限缓冲 C++ stdout/stderr（64MiB 洪泛曾使 Go RSS 457.6MB）→ 加 **stdout 1MiB / stderr 64KiB** 上限并 fail-closed；② `job_to_wire` 现在对可变 `Step.job` **分发时重新规范化**（多余字段丢弃、非法值拒绝） |
 | 已修复（v0.5.3） | ③ 非法 UTF-8 的 journal/events/cache 行只跳过该行（原来一条坏字节会让整份 journal 当无状态、全部步骤重跑，或让 `events()`/`trim_events()`/`Cache()` 抛 `UnicodeDecodeError`）；④ 步骤名/task_id/context 含未配对代理项时初始化即 `ValueError`（原来 `run()` 中途抛 `UnicodeEncodeError`，状态可能停在 running） |
+| 已修复（v0.5.4） | ⑤ `GoScheduler(cpp_bin=相对路径)` 初始化解析为绝对路径（原来初始化通过、执行时被 Go 以“必须是绝对路径”拒绝）；⑥ Linux CI 自 v0.2.3 起一直失败的根因：`test_deep_nested_json_fails_gracefully` 硬假设 3000 层嵌套必然 `RecursionError`，CI 的 Python 能序列化 → 改为解释器自适应；同时 CI 增加 Go race、ASan/UBSan、GLIBCXX 加固构建与失败 annotations |
 | 未发现的问题 | 通过 `Step(job=...)` 的 job 字段注入、步骤名注入协议、shell 元字符路径注入、畸形 Go 协议打崩/挂起、非 JSON 结果被当成功等均未发现成功利用 |
 | 接受的残余风险 | workdir 状态/审批/缓存无完整性签名（可伪造 approval）；journal 追加跟随预先创建的硬链接/符号链接；`GoScheduler.submit()`/Go stdin 是受信低层执行原语；worker 无 OS 沙箱且继承环境变量；SHA-1 指纹不是 MAC |
 
@@ -91,7 +92,7 @@ Runner 层同样按失败处理（不会把截断输出当成功结果写 journa
 
 **(f) 伪造 journal / 缓存结果（v0.5.3 新增 PoC）**：保留 key 只改 `steps.jsonl` 里的 `data` → 重跑时该步骤仍被当作已完成跳过、下游拿到伪造数据（实测 `{"tag":"FORGED"}`，业务函数 calls=0）；把 `cache` 文件里某 key 的 `v` 改成伪造值 → 换新 workdir 同 key 命中，`source=cache`、业务函数 calls=0（实测 `{"v":"FORGED_CACHE"}`）。journal / cache 与 state.json 一样属于 workdir 受信文件。
 
-**(g) 锁文件删除（跨平台差异）**：Windows 实测 Runner 持锁期间无法删除 `.lock`（`WinError 32`），第二个 Runner 仍被拒绝；POSIX 上 `flock` 跟随 inode，删除 `.lock` 再新建可绕过单写者锁。有此权限的人本就能改 workdir 内状态，仍归入同一信任边界；不要依赖该锁做安全隔离。
+**(g) 锁文件删除（跨平台差异）**：Windows 实测 Runner 持锁期间无法删除 `.lock`（`WinError 32`），第二个 Runner 仍被拒绝；POSIX 上 `flock` 跟随 inode，删除 `.lock` 再新建可绕过单写者锁——v0.5.4 新增 `test_security_posix_lock_unlink_is_known_trust_boundary`，在 Linux CI 上实测通过（第二个 Runner 并发完成）。有此权限的人本就能改 workdir 内状态，仍归入同一信任边界；不要依赖该锁做安全隔离。
 
 ### 7. 非法编码与孤立 Unicode（v0.5.3 已修）
 
@@ -111,7 +112,26 @@ Runner 层同样按失败处理（不会把截断输出当成功结果写 journa
 - **低层 `submit()` 任意可执行文件**：`GoScheduler.submit("low","cpp",{"bin":cmd.exe,"args":["/c","echo LOWLEVEL_EXEC_OK"]})` 实测 `ok=true, output="LOWLEVEL_EXEC_OK"`；再次确认白名单只在 `Step(job=...)` 路径（见 (c)）。
 - **锁文件**：见上面 (g)。
 - **C++ worker 参数 fuzz**（16 组：`+1000`、前导空格、`0x10`、`1e3`、超大整数、空串、负数、`rounds=0/-1/超上限`、多余参数、大小写模式、缺参数、小数、阿拉伯数字）：退出码全部 ∈ {0, 2}，无崩溃/挂起；`primes +1000` 与前导空格被 `strtoll` 接受为 1000（结果正确，无害）；其余越界/非法均 stderr 报错退出 2。
-- **CI 配置加固**：`.github/workflows/ci.yml` 增加顶层 `permissions: contents: read`、`actions/checkout` 的 `persist-credentials: false`、job `timeout-minutes: 15`。仍建议把 `actions/*@v4/@v5` 固定到完整 commit SHA（本轮未改，避免离线无法校验 SHA）。
+- **CI 配置加固**：`.github/workflows/ci.yml` 顶层 `permissions: contents: read`、`actions/checkout` 的 `persist-credentials: false`、job `timeout-minutes: 20`；`actions/checkout@v4` → `11d5960a326750d5838078e36cf38b85af677262`、`actions/setup-python@v5` → `a26af69be951a213d495a4c3e4e4022e16d87065`、`actions/setup-go@v5` → `40f1582b2485089dde7abd97c1529aa768e1baff`（v0.5.4 已固定）；后续可用 Dependabot/Renovate 自动更新 SHA。
+
+### 9. Linux CI、Go race 与 C++ sanitizer 验证（v0.5.4）
+
+此前本地只有 Windows；v0.5.4 用 GitHub Actions（`ubuntu-latest`）完成真实 Linux 验证。首次全绿：**run `52801877476`**（commit `4d99ba1`，2026-12-31），所有步骤成功：
+
+| CI 步骤 | 内容 | 结果 |
+|---|---|---|
+| Build hybrid components | `sh hybrid/build.sh`（g++ + go 1.23.x） | 通过 |
+| Go vet | `go vet -C hybrid/go_scheduler ./...` | 通过 |
+| Go race detector | `go build -race` + `benchmarks/hybrid_race_check.py`：140 个并发作业（80 sleep + 40 Go hash + 20 C++ primes），检查调度器 stderr 是否出现 `DATA RACE` | 通过（本地 Windows 同样 `race_lines=0`） |
+| C++ sanitizers (ASan/UBSan) | `-fsanitize=address,undefined -fno-sanitize-recover=all` 构建并运行 4 个正常用例（primes 1000/2M、hash 1024×3、1M×5）+ 4 个非法参数用例 | 通过（Linux 上 libasan/libubsan 可用；本机 MSYS2 缺运行库，未在 Windows 跑 ASan） |
+| Test | 全量 pytest（79 tests，含 POSIX 锁边界、混血与安全用例） | 通过 |
+| C++ hardened build tests | `TASKFLOW_CXXFLAGS="-O1 -D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG -fstack-protector-strong"` 重新构建 C++ worker 并跑混血/安全 23 条 | 通过 |
+
+其他说明：
+- 本地 Windows 验证：`TASKFLOW_CXXFLAGS` 加固构建 23 passed；`g++ -O1 -std=c++17 -D_GLIBCXX_ASSERTIONS -fstack-protector-strong -Wall -Wextra -Wpedantic -fanalyzer`（编译期静态分析）exit 0；MSYS2 无 `libasan`/`libubsan`（`cannot find -lasan/-lubsan`），所以 ASan/UBSan 只在 Linux CI 执行。
+- 修复的 CI 根因：`test_deep_nested_json_fails_gracefully` 在 CI 的 Python 3.12 下 3000 层嵌套可被 `json.dumps` 序列化 → 任务正常 `done`，原断言 `failed` 失败。改为先探测 `json.dumps(d)`：抛 `RecursionError` 则断言 `failed`/`ValueError`，否则断言正常 `done`。这把“库对递归溢出的兜底”与“解释器是否抛递归溢出”解耦。
+- 修复 `GoScheduler(cpp_bin=相对路径)`：初始化即 `Path(...).resolve()`，避免 `is_file` 通过但 Go 层报“必须是绝对路径”。
+- 仍未做/边界：ASan/UBSan 目前是冒烟用例，不是对全部 16 组 fuzz 在 sanitizer 下运行；Go race 检查是固定 140 作业的工作负载，不是持续 fuzz；POSIX 锁绕过已有测试确认是已知边界；workdir 状态/审批/缓存伪造仍是文档化的信任边界（不修）。
 
 ## 四、建议（部署/使用时）
 
@@ -125,8 +145,8 @@ Runner 层同样按失败处理（不会把截断输出当成功结果写 journa
 ## 五、复现
 
 ```bash
-# 安全回归（10 条，缺 g++/go 自动 skip）
-python -m pytest tests -q                 # 78 passed
+# 安全回归（11 条；Windows 上 POSIX 锁边界 1 条 skip；缺 g++/go 自动 skip）
+python -m pytest tests -q                 # Linux: 79 passed；Windows: 78 passed + 1 skipped
 python -m pytest tests/test_hybrid_security.py -q
 
 # 探针：输出洪泛内存 + 信任边界 PoC（结果写入 json）
@@ -140,14 +160,16 @@ g++ -O2 -std=c++17 -Wall -Wextra -Wpedantic -fsyntax-only hybrid/cpp/cpu_worker.
 ## 六、文件清单
 
 ```
-tests/test_hybrid_security.py          10 条安全回归（注入/协议/输出上限/异常结果/坏编码/代理项）
+tests/test_hybrid_security.py          11 条安全回归（注入/协议/输出上限/异常结果/坏编码/代理项/POSIX 锁边界）
 benchmarks/hybrid_security_probe.py    输出洪泛内存测量 + 信任边界 PoC
+benchmarks/hybrid_race_check.py        Go race detector 并发检查（140 作业）
 docs/hybrid_security_results.json      最近一次探针结果
 docs/security.md                       本报告
-src/taskflow/hybrid.py                 job_to_wire 分发时重新 normalize_job（v0.5.2）
+src/taskflow/hybrid.py                 job_to_wire 分发时重新 normalize_job（v0.5.2）；cpp_bin 相对路径 resolve（v0.5.4）
 src/taskflow/state.py                  非法 UTF-8 行逐行跳过（journal/events/trim，v0.5.3）
 src/taskflow/cache.py                  非法 UTF-8 行逐行跳过（v0.5.3）
 src/taskflow/runner.py                 步骤名/needs/task_id/context UTF-8 校验（v0.5.3）
 hybrid/go_scheduler/main.go            limitedBuffer：stdout 1MiB / stderr 64KiB（v0.5.2）
-.github/workflows/ci.yml               permissions: contents: read / persist-credentials: false / timeout（v0.5.3）
+.github/workflows/ci.yml               permissions: contents: read / persist-credentials: false / SHA 固定 / Go 1.23 / race / ASan+UBSan / GLIBCXX 加固（v0.5.4）
+tests/conftest.py                      TASKFLOW_CXXFLAGS 支持（v0.5.4）
 ```

@@ -10,6 +10,7 @@ import os
 import queue
 import shutil
 import subprocess
+import threading
 import time
 
 import pytest
@@ -377,3 +378,38 @@ def test_security_lone_surrogates_rejected_at_init(tmp_path):
     st2 = Runner([Step("a", lambda p: StepResult(data={"x": "\ud800"}), needs=[])],
                  tmp_path / "w6", fsync=False).run()
     assert st2.status == STATUS_FAILED
+
+
+# --------------------------------------------------------------------------
+# 10) POSIX 锁文件边界：删除 .lock 后第二个 Runner 可并发进入（Windows 上无法删除）
+# --------------------------------------------------------------------------
+@pytest.mark.skipif(os.name == "nt", reason="Windows 打开中的 .lock 无法删除；POSIX 专属验证")
+def test_security_posix_lock_unlink_is_known_trust_boundary(tmp_path):
+    """已知 workdir 信任边界（非修复目标）：flock 跟随 inode，删除 .lock 可绕过单写者锁。
+    Linux CI 上验证该行为确实存在；有 workdir 写权限者本就能改状态，防护靠目录 ACL。
+    """
+    wd = tmp_path / "w"
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def slow(payload):
+        calls.append("a")
+        started.set()
+        release.wait(3)
+        return StepResult(data=1)
+
+    ra = Runner([Step("a", slow, needs=[])], wd, fsync=False)
+    t = threading.Thread(target=ra.run, daemon=True)
+    t.start()
+    try:
+        assert started.wait(2)
+        os.unlink(wd / ".lock")
+        rb = Runner([Step("b", lambda p: StepResult(data=2), needs=[])], wd, fsync=False)
+        stb = rb.run()
+        assert stb.status == STATUS_DONE and stb.steps["b"]["data"] == 2
+    finally:
+        release.set()
+        t.join(5)
+    assert calls == ["a"]
+    assert ra.state.status == STATUS_DONE

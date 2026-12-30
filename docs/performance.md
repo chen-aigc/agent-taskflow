@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.5.3（上一行全部 + 混血执行：Python 编排 + Go 并发池 + C++ CPU worker + 压力测试/阻塞背压 + 安全加固（worker 输出上限、job 分发再校验、坏编码行跳过、孤立代理项校验），见 `docs/hybrid.md`、`docs/security.md`）
+> 优化：v0.5.4（上一行全部 + 混血执行：Python 编排 + Go 并发池 + C++ CPU worker + 压力测试/阻塞背压 + 安全/健壮性加固（worker 输出上限、job 分发再校验、坏编码行跳过、孤立代理项校验、cpp_bin 绝对路径）+ Linux CI 验证（Go race / ASan+UBSan / GLIBCXX 加固），见 `docs/hybrid.md`、`docs/security.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -160,6 +160,8 @@
 **v0.5.2 安全加固（不计入吞吐）**：worker 输出上限 stdout 1MiB / stderr 64KiB；64MiB stdout 洪泛从旧 Go 峰值 RSS **457.6MB** / 0.81s `ok=true`，降到 **11.4MB** / 0.17s 失败；`job_to_wire` 分发时重新规范化可变 `Step.job`。安全测试 7 条、威胁模型与残余风险见 `docs/security.md`。
 
 **v0.5.3 健壮性加固**：journal/events/cache 逐行解码，非法 UTF-8 行只跳过该行（不再整份状态丢失或抛异常）；步骤名/task_id/context 的孤立代理项初始化即拒绝。安全测试 10 条（全量 78），详见 `docs/security.md` 第 7 节。
+
+**v0.5.4 跨平台/竞态验证（不计入吞吐）**：GitHub Actions `ubuntu-latest` 全绿（run `52801877476`）：`go vet`、Go `-race`（140 个混合并发作业，0 DATA RACE）、C++ ASan/UBSan 冒烟、全量 79 测试、GLIBCXX 加固构建 23 测试；`test_deep_nested_json_fails_gracefully` 改为解释器自适应（修复自 v0.2.3 起 Linux CI 一直失败的问题）；actions 固定 commit SHA。安全测试 11 条（全量 79：Linux 79 passed / Windows 78 passed + 1 skipped），详见 `docs/security.md` 第 9 节。
 
 ## 六、复现
 
