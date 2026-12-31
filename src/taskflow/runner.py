@@ -23,7 +23,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from .cache import Cache, chain_fingerprint, fingerprint
 from .hybrid import normalize_job
-from .jobs import BUILTIN_KINDS
+from .jobs import BUILTIN_KINDS, job_key_extra
 from .py_scheduler import PyScheduler
 from .state import (
     STATUS_DONE, STATUS_FAILED, STATUS_RUNNING, STATUS_WAITING,
@@ -582,6 +582,9 @@ class Runner:
                 base = {"step": step.name, "ctx": ctx_fp, "needs": needed}
             if step.job is not None:
                 base["job"] = step.job
+                identity_extra = job_key_extra(step.job)
+                if identity_extra:
+                    base.update(identity_extra)
             _add_step_version(base, step)
             return fingerprint(base)
 

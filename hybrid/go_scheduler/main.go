@@ -25,6 +25,10 @@
 // 自定义 native worker（kind 不在内置三个里、spec 带 argv）：
 //
 //	{"op":"submit","id":"...","kind":"gpu_fft","spec":{"argv":["/path/worker","--n","1024"],"timeout_ms":600000,"max_output":1048576}}
+//
+// 常驻 native worker（spec.mode == "daemon"）：
+//
+//	{"op":"submit","id":"...","kind":"gpu_fft","spec":{"mode":"daemon","spawn":["/path/worker","--daemon"],"request":{...},"startup_timeout_ms":30000,"timeout_ms":600000,"max_output":4194304}}
 package main
 
 import (
@@ -78,9 +82,14 @@ type jobSpec struct {
 
 // 自定义 native worker 的 wire spec（Python jobs.job_to_wire 生成；低层调用方也可直接传）。
 type nativeSpec struct {
-	Argv      []string `json:"argv"`
-	TimeoutMs int64    `json:"timeout_ms"`
-	MaxOutput int64    `json:"max_output"`
+	Mode             string            `json:"mode"`
+	Argv             []string          `json:"argv"`
+	Spawn            []string          `json:"spawn"`
+	Request          json.RawMessage   `json:"request"`
+	TimeoutMs        int64             `json:"timeout_ms"`
+	MaxOutput        int64             `json:"max_output"`
+	StartupTimeoutMs int64             `json:"startup_timeout_ms"`
+	Env              map[string]string `json:"env"`
 }
 
 // cappedBuffer：有上限的 stdout/stderr 收集器；超过上限时置 overflow 并调用 onOverflow（取消进程）。
@@ -150,6 +159,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "workers 必须 ≥ 1")
 		os.Exit(2)
 	}
+	daemonMaxIdle = *workers
 
 	jobs := make(chan job, 1024)
 	var outMu sync.Mutex
@@ -202,6 +212,7 @@ func main() {
 		case "shutdown":
 			close(jobs)
 			wg.Wait()
+			closeAllDaemons()
 			return
 		default:
 			write(map[string]any{"op": "error", "error": "未知操作: " + req.Op})
@@ -212,6 +223,7 @@ func main() {
 	}
 	close(jobs)
 	wg.Wait()
+	closeAllDaemons()
 }
 
 func runJob(j job) result {
@@ -228,7 +240,7 @@ func runJob(j job) result {
 			tms = timeoutMillis(spec.TimeoutMs)
 		}
 	} else {
-		output, err = runNative(j.Kind, j.Spec)
+		output, err = runNative(j.ID, j.Kind, j.Spec)
 	}
 	if err == nil && tms > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tms)*time.Millisecond)
@@ -294,11 +306,9 @@ func runJob(j job) result {
 }
 
 // runNative：执行自定义 native worker（C++/CUDA/GPU 等行业算子）。
-//   - argv 来自 Python job_to_wire / 受信低层调用；exec 直接启动，不经 shell
-//   - 硬超时用 ctx（Step.timeout 或 job_timeout_ms），到点 CommandContext 杀进程
-//   - stdout 上限 max_output（默认 1MiB，夹到 [1KiB, 64MiB]）、stderr 上限 64KiB；超限取消并失败
-//   - 退出码 0 要求 stdout 是合法 JSON（一行结果）；非 0 把 stderr 尾部带进错误
-func runNative(kind string, raw json.RawMessage) (string, error) {
+//   - spec.mode == "daemon" → 常驻热池（runDaemonJob，worker 只启动一次、多 job 复用）
+//   - 否则 → 一次性 worker（runOneshotJob：每个 job 启动一次，stdout 一行 JSON）
+func runNative(jobID, kind string, raw json.RawMessage) (string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", fmt.Errorf("不支持的 job kind: %q（固定内置：primes / hash / sleep）", kind)
 	}
@@ -306,44 +316,65 @@ func runNative(kind string, raw json.RawMessage) (string, error) {
 	if e := json.Unmarshal(raw, &ns); e != nil {
 		return "", fmt.Errorf("%s spec 非法: %v", kind, e)
 	}
+	if ns.Mode == "daemon" {
+		if len(ns.Spawn) == 0 {
+			return "", errors.New("native worker 缺少 spawn")
+		}
+		return runDaemonJob(jobID, kind, &ns)
+	}
 	if len(ns.Argv) == 0 {
 		return "", fmt.Errorf("不支持的 job kind: %q（固定内置：primes / hash / sleep）", kind)
 	}
+	return runOneshotJob(kind, &ns)
+}
+
+// runOneshotJob：一次性 native worker。
+//   - argv 来自 Python job_to_wire / 受信低层调用；exec 直接启动，不经 shell
+//   - 硬超时（Step.timeout 或 job_timeout_ms）到点杀整棵进程树（含孙进程）
+//   - stdout 上限 max_output（默认 1MiB，夹到 [1KiB, 64MiB]）、stderr 上限 64KiB；超限杀进程并失败
+//   - 退出码 0 要求 stdout 是合法 JSON（一行结果）；非 0 把 stderr 尾部带进错误
+func runOneshotJob(kind string, ns *nativeSpec) (string, error) {
 	for _, a := range ns.Argv {
 		if strings.IndexByte(a, 0) >= 0 {
 			return "", errors.New("native argv 含 NUL")
 		}
 	}
-	maxOut := ns.MaxOutput
-	if maxOut <= 0 {
-		maxOut = 1 << 20
-	}
-	if maxOut < 1024 {
-		maxOut = 1024
-	}
-	if maxOut > 64<<20 {
-		maxOut = 64 << 20
-	}
+	maxOut := clampNativeMaxOutput(ns.MaxOutput)
 	const maxErr = 64 << 10
 	tms := timeoutMillis(ns.TimeoutMs)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tms)*time.Millisecond)
-	defer cancel()
-	rctx, rcancel := context.WithCancel(ctx)
-	defer rcancel()
-	cmd := exec.CommandContext(rctx, ns.Argv[0], ns.Argv[1:]...)
-	outBuf := &cappedBuffer{limit: int(maxOut), onOverflow: rcancel}
-	errBuf := &cappedBuffer{limit: maxErr, onOverflow: rcancel}
+	cmd := exec.Command(ns.Argv[0], ns.Argv[1:]...)
+	cmd.Env = mergedEnv(ns.Env)
+	setProcAttrs(cmd)
+	outBuf := &cappedBuffer{limit: int(maxOut)}
+	errBuf := &cappedBuffer{limit: maxErr}
 	cmd.Stdout = outBuf
 	cmd.Stderr = errBuf
 	cmd.WaitDelay = 2 * time.Second
-	runErr := cmd.Run()
+	outBuf.onOverflow = func() { killProcessTree(cmd) }
+	errBuf.onOverflow = func() { killProcessTree(cmd) }
+	if e := cmd.Start(); e != nil {
+		return "", fmt.Errorf("无法启动 native worker: %v", e)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	timer := time.NewTimer(time.Duration(tms) * time.Millisecond)
+	defer timer.Stop()
+	var runErr error
+	timedOut := false
+	select {
+	case runErr = <-done:
+	case <-timer.C:
+		timedOut = true
+		killProcessTree(cmd)
+		runErr = <-done
+	}
 	if outBuf.Overflow() || errBuf.Overflow() {
 		return "", fmt.Errorf("native 输出超过限制（stdout %d / stderr %d 字节）", maxOut, maxErr)
 	}
+	if timedOut {
+		return "", fmt.Errorf("native 超时（%dms）", tms)
+	}
 	if runErr != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return "", fmt.Errorf("native 超时（%dms）", tms)
-		}
 		var ee *exec.ExitError
 		if errors.As(runErr, &ee) {
 			tail := strings.TrimSpace(errBuf.String())

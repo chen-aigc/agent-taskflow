@@ -4,7 +4,8 @@
 与 Go 调度器（hybrid/go_scheduler）保持同一套语义：
     · 内置三种操作：primes / hash / sleep（同样的参数范围、确定性输出 JSON）
     · 自定义 native worker（jobs.register_job_kind 注册的 C++/CUDA/…）：与 Go 池同样按 argv 启动、
-      硬超时杀进程、stdout/stderr 有上限、不走 shell——所以没有 Go 也能跑行业原生算子
+      硬超时杀进程树（含孙进程）、stdout/stderr 有上限、不走 shell；支持一次性（oneshot）与常驻
+      （daemon：JSON Lines，worker 只启动一次、多 job 复用）——没有 Go 也能跑行业原生算子
     · 同样的错误文案：`<kind> 参数越界…`、`<kind> 超时（Nms）`、`不支持的 job kind…`
     · 同样的协议事件形状：{"op":"result","id","ok","kind","output","error","exit_code","elapsed_ms"}
     · 同样的 `submit_job(job_id, job, timeout_ms=...)` / `get_event(timeout)` / `ping()` / `close()`
@@ -13,12 +14,13 @@
 定位：**可用性保底，不是性能路径**。Python 线程受 GIL 限制，CPU 密集的 primes/hash 比 Go 慢
 一到两个数量级；超时靠循环内协作检查（deadline），到点尽快返回超时错误。要吞吐请用 Go 池。
 
-内置算子没有 exec、没有子进程；自定义 kind 只会启动注册时 argv 构造器给出的受信 worker 二进制。
+内置算子没有 exec、没有子进程；自定义 kind 只会启动注册时配置的受信 worker 二进制。
 """
 import json
 import math
 import os
 import queue
+import signal
 import subprocess
 import threading
 import time
@@ -35,6 +37,8 @@ _FNV_PRIME = 1099511628211
 _MASK64 = (1 << 64) - 1
 # 字节模式 (i*31+7)&0xff 以 256 为周期（31 与 256 互质）
 _BYTE_PATTERN = bytes(((i * 31 + 7) & 0xFF) for i in range(256))
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
 
 def py_primes(n, deadline=None):
@@ -91,8 +95,45 @@ def _spec_int(spec, name, default=0):
     return value
 
 
-def run_py_job(job_id, kind, spec):
-    """执行一个内置 job，返回与 Go 调度器同形状的 result 事件（不抛异常）。"""
+def _popen_group_kwargs():
+    """让 worker 成为独立进程组/会话的 leader，超时可整组回收（含孙进程）。"""
+    if os.name == "nt":
+        return {"creationflags": _CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _merged_env(extra):
+    if not extra:
+        return None
+    env = dict(os.environ)
+    for k, v in extra.items():
+        env[str(k)] = str(v)
+    return env
+
+
+def _kill_process_tree(proc):
+    """尽力杀掉 worker 进程及其派生进程树（Windows: taskkill /T /F；POSIX: 杀进程组）。"""
+    if proc is None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        else:
+            try:
+                os.killpg(proc.pid, _SIGKILL)      # start_new_session → pgid == pid
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        proc.kill()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def run_py_job(job_id, kind, spec, daemon_pool=None):
+    """执行一个 job（内置 / native oneshot / native daemon），返回与 Go 同形状的 result 事件。"""
     start = time.perf_counter()
     res = {"op": "result", "id": job_id, "ok": False, "kind": kind if isinstance(kind, str) else "",
            "output": "", "error": "", "exit_code": 0, "elapsed_ms": 0}
@@ -140,7 +181,16 @@ def run_py_job(job_id, kind, spec):
                 output = '{"mode":"sleep","ms":%d}' % ms
         else:
             # 自定义 native worker（行业可注册 C++/CUDA/…）：spec 由 job_to_wire 生成
-            if isinstance(spec, dict) and isinstance(spec.get("argv"), list) and spec.get("argv"):
+            if isinstance(spec, dict) and spec.get("mode") == "daemon":
+                if daemon_pool is None:
+                    err = "native worker daemon 需要调度器上下文"
+                else:
+                    out2, nerr = daemon_pool.run(job_id, spec, tms)
+                    if nerr is not None:
+                        err = nerr
+                    else:
+                        output = out2
+            elif isinstance(spec, dict) and isinstance(spec.get("argv"), list) and spec.get("argv"):
                 out2, nerr = _run_native_process(spec, tms)
                 if nerr is not None:
                     err = nerr
@@ -182,7 +232,8 @@ def _run_native_process(spec, tms):
         return None, "无法启动 native worker: 可执行文件不存在：%s" % argv[0]
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+                                stderr=subprocess.PIPE, env=_merged_env(spec.get("env")),
+                                **_popen_group_kwargs())
     except OSError as exc:
         return None, "无法启动 native worker: %s" % exc
     out_box = {"data": bytearray(), "total": 0, "over": False}
@@ -229,10 +280,7 @@ def _run_native_process(spec, tms):
         except subprocess.TimeoutExpired:
             continue
     if out_box["over"] or err_box["over"] or timed_out:
-        try:
-            proc.kill()
-        except Exception:  # noqa: BLE001
-            pass
+        _kill_process_tree(proc)
         try:
             proc.wait(timeout=2.0)
         except Exception:  # noqa: BLE001
@@ -257,6 +305,241 @@ def _run_native_process(spec, tms):
     except Exception:  # noqa: BLE001
         return None, "native 输出不是合法 JSON"
     return raw, None
+
+
+class _DaemonPool:
+    """常驻 native worker 热池（Python 保底引擎）：worker 只启动一次、顺序复用多个 job。
+
+    协议：worker 启动后打印 {"op":"ready"}；每个 job 发
+    {"op":"run","id":<job id>,"spec":<规范化字段>}，worker 回
+    {"op":"result","id":...,"ok":true,"data":...} 或 {"ok":false,"error":...}。
+    按 (spawn, env, max_output) 分池；同一 worker 同一时刻只服务一个 job（并发靠多个 worker）。
+    超时/输出超限/崩溃 → 杀整棵进程树并丢弃该 worker；正常响应（含 ok=false）→ 放回池中复用。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._idle = {}
+        self._live = []
+
+    # ---------------- 池管理 ----------------
+    def _forget(self, w):
+        with self._lock:
+            self._live = [x for x in self._live if x is not w]
+            for lst in self._idle.values():
+                if w in lst:
+                    lst.remove(w)
+
+    def _discard(self, w):
+        try:
+            _kill_process_tree(w["proc"])
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            w["proc"].wait(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if w["proc"].stdin is not None:
+                w["proc"].stdin.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self._forget(w)
+
+    def _acquire_idle(self, key):
+        dead = []
+        with self._lock:
+            lst = self._idle.get(key)
+            while lst:
+                w = lst.pop()
+                if w["proc"].poll() is None:
+                    return w
+                dead.append(w)
+        for w in dead:
+            self._discard(w)
+        return None
+
+    def _release(self, key, w):
+        with self._lock:
+            if w in self._live:
+                self._idle.setdefault(key, []).append(w)
+
+    @staticmethod
+    def _tail(w):
+        try:
+            return bytes(w["tail"]).decode("utf-8", "replace").strip()[-500:]
+        except Exception:  # noqa: BLE001
+            return ""
+
+    @staticmethod
+    def _read(w, timeout):
+        try:
+            return w["q"].get(timeout=max(0.0, timeout))
+        except queue.Empty:
+            return None
+
+    def _spawn(self, key, spawn, env, max_out, startup_ms):
+        try:
+            proc = subprocess.Popen(spawn, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, env=_merged_env(env),
+                                    **_popen_group_kwargs())
+        except OSError as exc:
+            return None, "无法启动 native worker: %s" % str(exc)[:300]
+        w = {"key": key, "proc": proc, "q": queue.Queue(), "tail": bytearray()}
+
+        def stdout_reader():
+            try:
+                while True:
+                    line = proc.stdout.readline(max_out + 1)
+                    if not line:
+                        break
+                    if len(line) > max_out and not line.endswith(b"\n"):
+                        w["q"].put(("too_long", None))
+                        return
+                    w["q"].put(("line", line.decode("utf-8", "replace").strip()))
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            w["q"].put(("eof", None))
+
+        def stderr_reader():
+            try:
+                while True:
+                    chunk = proc.stderr.read(65536)
+                    if not chunk:
+                        break
+                    w["tail"].extend(chunk)
+                    if len(w["tail"]) > NATIVE_STDERR_CAP:
+                        del w["tail"][:len(w["tail"]) - NATIVE_STDERR_CAP]
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                try:
+                    proc.stderr.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        t1 = threading.Thread(target=stdout_reader, name="taskflow-daemon-stdout", daemon=True)
+        t2 = threading.Thread(target=stderr_reader, name="taskflow-daemon-stderr", daemon=True)
+        w["threads"] = (t1, t2)
+        t1.start()
+        t2.start()
+        item = self._read(w, startup_ms / 1000.0)
+        if item is None:
+            self._discard(w)
+            return None, "native worker 启动超时（ready 未在 %dms 内返回）" % startup_ms
+        kind_, payload = item
+        if kind_ != "line":
+            self._discard(w)
+            tail = self._tail(w)
+            return None, "native worker 启动失败：" + (tail or "启动阶段退出")
+        try:
+            obj = json.loads(payload)
+        except Exception:  # noqa: BLE001
+            self._discard(w)
+            return None, "native worker ready 行不是合法 JSON"
+        if not isinstance(obj, dict) or obj.get("op") != "ready":
+            self._discard(w)
+            return None, "native worker ready 行格式错误（期望 {\"op\":\"ready\"}）"
+        with self._lock:
+            self._live.append(w)
+        return w, None
+
+    # ---------------- 执行一个 job ----------------
+    def run(self, job_id, spec, tms):
+        spawn = spec.get("spawn")
+        if not isinstance(spawn, list) or not spawn or not all(isinstance(a, str) and a for a in spawn):
+            return None, "native worker 缺少 spawn"
+        if any("\x00" in a for a in spawn):
+            return None, "native argv 含 NUL"
+        max_out = spec.get("max_output", 1 << 20)
+        if isinstance(max_out, bool) or not isinstance(max_out, int) or max_out <= 0:
+            max_out = 1 << 20
+        max_out = max(1024, min(max_out, NATIVE_MAX_OUTPUT_CAP))
+        startup = spec.get("startup_timeout_ms", 30_000)
+        if isinstance(startup, bool) or not isinstance(startup, int) or startup <= 0:
+            startup = 30_000
+        startup = max(100, min(startup, 3_600_000))
+        env = spec.get("env") if isinstance(spec.get("env"), dict) else None
+        request = spec.get("request")
+        if not isinstance(request, dict):
+            return None, "native worker 请求 spec 非法"
+        key = (tuple(spawn), tuple(sorted((env or {}).items())), max_out)
+        w = self._acquire_idle(key)
+        if w is None:
+            w, werr = self._spawn(key, spawn, env, max_out, startup)
+            if w is None:
+                return None, werr
+        try:
+            line = json.dumps({"op": "run", "id": job_id, "spec": request},
+                              ensure_ascii=False, separators=(",", ":")) + "\n"
+            w["proc"].stdin.write(line.encode("utf-8"))
+            w["proc"].stdin.flush()
+        except Exception as exc:  # noqa: BLE001
+            self._discard(w)
+            return None, "native worker 退出：%s" % (self._tail(w) or str(exc)[:200])
+        item = self._read(w, tms / 1000.0)
+        if item is None:
+            self._discard(w)
+            return None, "native 超时（%dms）" % tms
+        kind_, payload = item
+        if kind_ == "too_long":
+            self._discard(w)
+            return None, "native 输出超过限制（stdout %d / stderr %d 字节）" % (max_out, NATIVE_STDERR_CAP)
+        if kind_ in ("eof", "error"):
+            self._discard(w)
+            return None, "native worker 退出：%s" % (self._tail(w) or kind_)
+        try:
+            obj = json.loads(payload)
+        except Exception:  # noqa: BLE001
+            self._discard(w)
+            return None, "native worker 响应不是合法 JSON"
+        if not isinstance(obj, dict) or obj.get("op") != "result" or obj.get("id") != job_id:
+            self._discard(w)
+            return None, "native worker 响应格式或 id 不匹配"
+        if not obj.get("ok"):
+            self._release(key, w)
+            return None, str(obj.get("error") or "native worker 返回失败")[:2000]
+        output = json.dumps(obj.get("data"), ensure_ascii=False, separators=(",", ":"))
+        self._release(key, w)
+        return output, None
+
+    def close_all(self):
+        """关停所有常驻 worker（先优雅 shutdown，1s 未退则杀进程树）。幂等。"""
+        with self._lock:
+            workers = list(self._live)
+            self._live = []
+            self._idle = {}
+        for w in workers:
+            proc = w["proc"]
+            try:
+                if proc.poll() is None:
+                    try:
+                        proc.stdin.write(b'{"op":"shutdown"}\n')
+                        proc.stdin.flush()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        proc.stdin.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+            finally:
+                if proc.poll() is None:
+                    _kill_process_tree(proc)
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                for t in w.get("threads", ()):
+                    t.join(timeout=1.0)
 
 
 class PyScheduler:
@@ -284,6 +567,7 @@ class PyScheduler:
         self._stop = object()
         self._jobs = queue.Queue(maxsize=QUEUE_MAX)
         self._events = queue.Queue()
+        self._daemon = _DaemonPool()
         self._threads = []
         for i in range(self.workers):
             t = threading.Thread(target=self._worker, name="taskflow-py-worker-%d" % i, daemon=True)
@@ -298,7 +582,7 @@ class PyScheduler:
                 return
             job_id, kind, spec = item
             try:
-                msg = run_py_job(job_id, kind, spec)
+                msg = run_py_job(job_id, kind, spec, daemon_pool=self._daemon)
             except Exception as exc:  # noqa: BLE001  run_py_job 已兜底；这里再保一层
                 msg = {"op": "result", "id": job_id, "ok": False, "kind": str(kind),
                        "output": "", "error": "PyScheduler 内部错误: %s" % str(exc)[:300],
@@ -352,6 +636,10 @@ class PyScheduler:
                 break
         for t in self._threads:
             t.join(timeout=timeout)
+        try:
+            self._daemon.close_all()
+        except Exception:  # noqa: BLE001
+            pass
 
     def __enter__(self):
         return self

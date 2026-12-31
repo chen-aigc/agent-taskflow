@@ -1,7 +1,7 @@
 # taskflow —— 通用 Agent 运行时（单机版）
 
 > 把「多步任务 + 崩溃恢复 + 重试/退避 + 降级 + 人工确认 + 成本记账 + 轨迹」抽成 **零依赖的公共设施**。
-> 约 2,700 行纯 Python（标准库）+ 可选 Go 并发核心 + **可注册的 native worker 计算层（C++ / CUDA / GPU / 任意行业可执行）**；Go 原生内置 `primes/hash/sleep` 为默认示例，**没有 Go 或 g++ 也能自动跑纯 Python 保底**；一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
+> 约 3,100 行纯 Python（标准库）+ 可选 Go 并发核心 + **可注册的 native worker 计算层（C++ / CUDA / GPU / 任意行业可执行；一次性 + 常驻热池）**；Go 原生内置 `primes/hash/sleep` 为默认示例，**没有 Go 或 g++ 也能自动跑纯 Python 保底**；worker 版本自动进 key、进程树回收、env/GPU 注入；一个目录就是数据库，不依赖 Temporal / LangGraph / Redis / 数据库。
 
 > 📦 独立包名：`agent-taskflow`，导入名：`taskflow`。
 > 源自 [manju-pipeline](https://github.com/chen-aigc/manju-pipeline) 的 `core/taskflow`（漫剧管线与狼人杀多 Agent 实验台共用）。
@@ -32,23 +32,23 @@
 |---|---|---|
 | Python Runner | DAG / key / 幂等 / journal / 缓存 / 审批 / 重试退避 / 超时 / 成本 / 轨迹 | 无关（通用核心） |
 | Go 调度池（固定核心） | worker 池、背压、硬超时取消、事件协议；Python 保底是同接口的纯 Python 实现 | 无关 |
-| 计算后端（可替换） | ① Go 原生内置 `primes/hash/sleep`（轻量默认） ② 自定义 native worker（C++ / CUDA / GPU / 任意可执行） ③ 纯 Python 保底（没有 Go 时） | **行业在这里扩展** |
+| 计算后端（可替换） | ① Go 原生内置 `primes/hash/sleep`（轻量默认） ② 自定义 native worker（C++ / CUDA / GPU / 任意可执行；一次性或常驻热池） ③ 纯 Python 保底（没有 Go 时） | **行业在这里扩展** |
 
 ## 特性
 
-- **纯标准库**：`cache.py / state.py / trace.py / hybrid.py / py_scheduler.py / jobs.py / runner.py`，约 2,700 行，无第三方依赖
+- **纯标准库**：`cache.py / state.py / trace.py / hybrid.py / py_scheduler.py / jobs.py / runner.py`，约 3,100 行，无第三方依赖
 - **状态机极小**：`pending → running → done / waiting / failed`，没有玄学
 - **崩溃安全**：`state.json`（任务级小字段）原子写；每步结果追加进 `steps.jsonl` journal（一行 fsync，只追加不重写）；坏行/尾部半行跳过，坏 `state.json` 当作没有状态
 - **幂等 / 实现版本**：同输入重跑已完成步骤直接跳过；输入变了自动重跑；`Step(version="v2")` 主动让幂等与缓存失效（不设则兼容旧 key）
 - **重试 / 退避 / 降级**：`Step(..., retries=3, fallback=..., retry_delay=..., retry_backoff=..., retry_max_delay=..., retry_jitter=...)`；第 n 次失败等待 `min(max_delay, delay*backoff^(n-1))`，抖动 `1±j`；Python 步骤、Go 内置 job、native worker 都生效
-- **每步超时**：`Step(..., timeout=秒)`；Go 内置 job 硬超时（`primes` 筛法检查 context、`hash` 每 65536 次迭代检查、`sleep` 可取消）；native worker 由 Go/Python 到点杀进程；Python 步骤为软超时（daemon 线程 `join`，线程无法强杀）
+- **每步超时**：`Step(..., timeout=秒)`；Go 内置 job 硬超时（`primes` 筛法检查 context、`hash` 每 65536 次迭代检查、`sleep` 可取消）；native worker 由 Go/Python 到点**杀整棵进程树**（含 worker 派生的孙进程）；Python 步骤为软超时（daemon 线程 `join`，线程无法强杀）
 - **人工确认**：步骤返回 `WAITING`；`approve(note)` 后从该步继续；批准只对当步生效（不传染后续/多关卡各自确认）
 - **按需依赖（`Step(needs=[...])`）**：只把指定前序步骤结果放进 `payload["prior"]`；`needs=[]` 无依赖、`needs=None` 兼容旧行为（全部前序）；key 只依赖声明的 needs + context（以及可选的 `Step.version`）
 - **单写者锁**：同一 workdir 同时只允许一个 Runner（OS 文件锁，进程崩溃自动释放）；`lock_timeout=0` 并发立即 `RuntimeError`，`>0` 最多等待这么久
 - **单机并行 DAG（`max_workers=N`）**：`Step(needs=[...])` 表达依赖，就绪步骤用 `ThreadPoolExecutor` 并行；支持 fan-out / fan-in join；key 与顺序模式一致（可互相续跑）；journal/state 仍由主线程单写者落盘
 - **Go 并发池（可选构建）**：`GoScheduler(go_bin, workers=N)` 常驻进程；Python 步骤 + job 作业共享 `max_workers` 有界在途；`jobs` 队列满时阻塞提交（背压）
 - **Python 保底**：`Runner` 不传 `scheduler` 时自动用 `PyScheduler`；`open_scheduler(go_bin=...)` 在 Go 缺失/启动失败时自动回退；`source="python:…"`（内置）或 `"native:…"`（自定义）
-- **代码级 JobKind / native worker**：`register_job_kind(name, normalize, argv)` 把任意可执行（C++ / CUDA / GPU / Rust…）注册成 job；`normalize` 校验白名单字段，`argv(spec)` 生成参数数组；Go 池或 Python 保底直接 exec（不经 shell）、硬超时杀进程、stdout 上限 1MiB（可配到 64MiB）/stderr 64KiB；结果是一行 JSON
+- **代码级 JobKind / native worker**：`register_job_kind(name, normalize, argv | worker, mode="oneshot"|"daemon", env, version, ...)` 把任意可执行（C++ / CUDA / GPU / Rust…）注册成 job；`normalize` 校验白名单字段；一次性 worker 用 `argv(spec)` 拼命令行、stdout 一行 JSON；常驻 worker（`mode="daemon"`，JSON Lines 协议）只启动一次、热池复用多个 job（模型/显存只初始化一次）；Go 池或 Python 保底都直接 exec（不经 shell）、硬超时杀整棵进程树、stdout/响应 ≤ `max_output`（默认 1MiB，可配到 64MiB）/stderr 64KiB；`env` 注入（含 `CUDA_VISIBLE_DEVICES`）；`version` 或 worker 二进制 sha256 指纹自动进 key
 - **成本内建**：`StepResult(tokens=..., cost_si=...)`；任务级 `total_tokens() / total_cost_si()`；金额用整数（1 元 = 100 万微元），避免浮点误差
 - **缓存**：`Step(..., cache=True)` + `Runner(cache_dir=...)` 按 key 跨 workdir 命中（命中 `tokens=0, source="cache"`；默认关闭；fallback 不缓存）；`cache_max_entries=N` FIFO 淘汰 + 墓碑 + 自动/手动 `Cache.compact()`
 - **轨迹**：`Trace` 写 JSONL；`RunStore.events()` 读事件流（`trim_events(keep_last=N)` 手动裁剪）
@@ -144,35 +144,68 @@ with GoScheduler("hybrid/bin/go_scheduler.exe", workers=4) as sched:
 - **性能边界**：Python 内置算子受 GIL 限制，只适合保底与小作业；自定义 native worker 在 Python 保底里是独立子进程（可并行），重活在 worker 里。内置算子实测单作业 `hash 10M×10`：Go 0.164s vs Python 8.14s（约 49×）；4 个并行：Go 0.163s vs Python 32.9s（约 202×）；`primes 40M`：0.125s vs 1.38s（约 11×）；小作业差距 1–3 倍。
 - **超时**：内置 `primes`/`hash` 在循环里协作检查 deadline，`sleep` 到点取消；native worker 到点杀进程。错误文案 `primes 超时（Nms）` / `native 超时（Nms）`，随后走重试/降级/failed。
 
-## 行业扩展：注册自定义 job kind（C++ / CUDA / GPU worker）
+## 行业扩展：注册自定义 job kind（C++ / CUDA / GPU worker；一次性 / 常驻热池）
 
-计算后端可替换：**任何行业**都可以把自己的可执行文件注册成 job kind，编排/幂等/缓存/审批/重试/超时/成本/轨迹全部复用，Python 编排层不用改。
+计算后端可替换：任何行业都可以把自己的可执行文件注册成 job kind，编排/幂等/缓存/审批/重试/超时/成本/轨迹全部复用，Python 编排层不用改。两种 worker 模式：
+
+- **oneshot（一次性）**：每个 job 启动一个进程，stdout 输出一行 JSON。
+- **daemon（常驻热池）**：worker 只启动一次（模型/显存初始化只做一次），通过 stdin JSON Lines 顺序复用多个 job；Go 池与 Python 保底都维护热池（空闲复用、超时/崩溃即丢并重起）。适合 GPU/模型推理这类启动成本高的行业。
 
 ```python
+import sys
 from taskflow import register_job_kind, Step
 
-# 1) 注册：normalize 校验/白名单字段；argv 把规范化字段拼成命令行（argv[0] = 可执行文件）
+# 1) 一次性 worker：argv(spec) 拼命令行；worker= 可选（用于自动二进制指纹，也可传 version="v3"）
 register_job_kind(
-    "gpu_matmul",
-    normalize=lambda job: {"m": int(job["m"]), "n": int(job["n"]), "k": int(job["k"]),
-                           "data": str(job["data"])},          # 字段校验/类型转换由你负责
-    argv=lambda spec: [r"D:\gpu\matmul_worker.exe", str(spec["m"]), str(spec["n"]),
-                       str(spec["k"]), spec["data"]],
-    max_output=4 << 20,                                    # stdout 上限（默认 1MiB，最大 64MiB）
+    "cpp_hash",
+    normalize=lambda job: {"size": int(job["size"]), "rounds": int(job["rounds"])},
+    argv=lambda spec: [r"D:\cpp\hash_worker.exe", str(spec["size"]), str(spec["rounds"])],
+    worker=r"D:\cpp\hash_worker.exe",
+    max_output=4 << 20,
 )
 
-# 2) 像内置 job 一样用
+# 2) 常驻 worker（GPU/模型类）：worker 只起一次，JSON Lines 热池复用
+register_job_kind(
+    "gpu_sum_sq",
+    normalize=lambda job: {"mode": "sum_sq", "n": int(job["n"])},
+    worker=[sys.executable, "gpu_worker_torch.py", "--device", "cuda"],  # 命令前缀（exe 或 解释器+脚本）
+    worker_args=("--daemon",),
+    mode="daemon",
+    env={"CUDA_VISIBLE_DEVICES": "0"},     # 注入 worker 进程环境（多卡分配/线程数等）
+    startup_timeout_ms=20000,              # ready 握手超时（模型加载）
+)
+
 steps = [Step("mm", None, needs=[], timeout=120, retries=2,
-              job={"kind": "gpu_matmul", "m": 4096, "n": 4096, "k": 4096, "data": "input.bin"})]
+              job={"kind": "gpu_sum_sq", "n": 1000000})]
 ```
 
-- **worker 契约**：可执行文件接收 `argv`，stdout 输出**一行 JSON**（退出码 0）作为 job 的 `data`；错误写 stderr 并非 0 退出；**不经 shell**；硬超时（`Step.timeout` 或调度器 `job_timeout_ms`，默认 10 分钟）到点杀进程；stdout 有上限、stderr 上限 64KiB；结果必须确定（不要含耗时/随机数），否则会破坏幂等 key 与缓存。
-- **GPU / CUDA**：用 `nvcc` 把你的算子编成可执行文件（同一个 `argv → stdout JSON` 契约，CUDA runtime/driver 对子进程可见）；注册时 `argv` 里放 GPU worker 路径与参数。也可以用 `torch`/`cupy` 等命令行脚本包装现有模型——只要可执行、输出 JSON。
-- **C++ 参考 worker**：`hybrid/cpp/cpu_worker.cpp`（`primes`/`hash` 两个 CLI 示例，需要 g++）就在 `hybrid/bin/cpu_worker`；`examples/native_worker_demo.py` 演示把它注册成 `cpp_primes`/`cpp_hash`，分别由 **Go 池**与 **Python 保底**执行（结果、幂等一致）。
-- **C++ worker vs Go 内置**（本机 16 核，经 Go 池）：hash 10M×10 ×8——Go 内置 0.193s / C++ worker 0.196s（基本持平）；primes 40M ×4——Go 内置 0.128s / C++ worker 0.414s（C++ 示例用 `vector<bool>` 且每作业起子进程，慢 3.2×）。**重活（尤其 GPU）应放 native worker；轻量内置算子用 Go 原生。**
-- **安全边界**：`register_job_kind` 是**代码级、受信**配置（与业务代码同级），不是运行期不受信插件；`normalize` 必须校验/限制字段，不要让不可信输入直接进入 `argv`；低层 `GoScheduler.submit()`/Go stdin 可传任意 `argv`，只对可信调用方开放。参数/脚本注入防护由你的 `normalize` 负责。
+**worker 契约**：
 
-## 行为保证（都有测试钉死，98 个用例；Windows 本地 97 passed + 1 skipped）
+| 项 | 约定 |
+|---|---|
+| 启动 | 常驻：进程启动后打印 `{"op":"ready"}`（≤ `startup_timeout_ms`，默认 30s）；一次性：直接执行 `argv` |
+| 请求/响应 | 常驻：每 job 一行 `{"op":"run","id":"<job id>","spec":{规范化字段}}` → 回 `{"op":"result","id":"<job id>","ok":true,"data":<任意 JSON>}` 或 `{"ok":false,"error":"..."}`；一次性：stdout 一行 JSON 作为 `data`；`{"op":"shutdown"}` 优雅退出 |
+| 输出/错误 | 退出码 0；错误写 stderr 并非 0 退出（常驻用 `ok:false`）；**不走 shell**（直接 exec 命令数组，argv 不得含 NUL） |
+| 超时 | `Step.timeout` 或调度器 `job_timeout_ms`（默认 10 分钟）到点杀**整棵进程树**（Windows `taskkill /T /F`；POSIX 杀进程组）——worker 派生的孙进程也会被回收 |
+| 有界输出 | 一次性 stdout / 常驻响应行 ≤ `max_output`（默认 1MiB，可配到 64MiB），stderr 保留尾部 ≤ 64KiB；超限即失败 |
+| 确定性 | 结果必须确定（不含耗时/随机数/可变 PID），否则破坏幂等 key 与缓存 |
+| 失败语义 | 非 JSON / 非 0 退出 / 超时 / 输出超限 / ready 握手失败 / 崩溃 → `retries` → `fallback` → `failed`；不会打崩调度器；坏 worker 被丢弃、后续 job 自动重起新 worker |
+| 热池行为 | 同 (spawn, env, max_output) 的空闲 worker 复用（同 PID）；`ok:false` 业务错误后仍复用；4 并发各占一个 worker；超时/坏响应/崩溃/洪泛后丢弃重起（新 PID） |
+
+**GPU / CUDA**：
+
+- `env={"CUDA_VISIBLE_DEVICES": "0"}` 注入（可把不同 kind 绑到不同卡，或按行业约定在 worker 内选择设备）；GPU 显存/并发配额仍由 worker 自身或上层管理（本包只做进程级并发 `workers`、超时、输出上限）。
+- 模板：`examples/gpu_worker_torch.py`（常驻 daemon 协议，PyTorch GPU 整数求和；`--device cuda|cpu`）与 `examples/gpu_worker_demo.py`（注册成 `gpu_sum_sq`，幂等复跑零提交）。**本机实测**：`python examples\gpu_worker_demo.py --device cpu` 通过（协议/热池/幂等）；本机是 RTX 3060 但**没有 CUDA Toolkit/nvcc、PyTorch 为 CPU 版**，`--device cuda` 会明确报「CUDA 不可用」，**CUDA 真机未在本机验证**——在 CUDA 机器上装 CUDA 版 PyTorch 后运行同一命令即可复现。
+- C++/CUDA 自研算子：用 `nvcc` 编成可执行文件，实现上面的 daemon 或 oneshot 契约（JSON 解析可复用 `hybrid/cpp/cpu_worker.cpp` 的轻量解析器或 nlohmann/json），把「模型/显存初始化放到 ready 之前」；`env` 里注入 `CUDA_VISIBLE_DEVICES` 即可。
+- 参考 C++ worker：`hybrid/cpp/cpu_worker.cpp` 同时支持 `primes/hash/sleep` 一次性 CLI 与 `--daemon` 常驻协议；`examples/native_worker_demo.py` 演示注册成 `cpp_primes`/`cpp_hash` 由 Go 池或 Python 保底执行。
+
+**worker 版本自动进 key**：注册时给了 `version="v3"` → key 带 `native_identity="version:v3"`；未给 version 但给了 `worker`（可执行文件/命令前缀中的文件）→ 自动计算 `sha256:<16位>` 二进制指纹进 key。换 worker 二进制/模型权重但 job 字段不变 → key 变化 → 重新执行/缓存失效；身份未变的复跑仍幂等跳过。`Step.version` 仍可叠加使用（两者都进 key）。
+
+**性能（常驻热池 vs 一次性，200 × primes(1000)，经 Go 池）**：w=1 时一次性 2.969s → 常驻 **0.160s（18.6×）**；w=4 时 1.047s → **0.127s（8.3×）**——进程启动开销主导的小 job 提升最大；GPU 行业「加载一次模型、复用很多次」的价值同理。
+
+**安全边界**：`register_job_kind` 是**代码级、受信**配置（与业务代码同级），不是运行期不受信插件；`normalize` 必须校验/限制字段，不要让不可信输入直接进入 `argv`（或常驻的 `request`）；低层 `GoScheduler.submit()`/Go stdin 可传任意 `argv`/`spawn`，只对可信调用方开放。`env` 只注入你给的键值；进程树回收是尽力而为（不保证覆盖 worker 用 detached/新会话方式故意脱离的进程）；不强制 CPU/内存/磁盘配额（用容器/cgroup 或 worker 自限）。
+
+## 行为保证（都有测试钉死，106 个用例；Windows 本地 105 passed + 1 skipped）
 
 | 场景 | 行为 |
 |---|---|
@@ -189,8 +222,12 @@ steps = [Step("mm", None, needs=[], timeout=120, retries=2,
 | 并行 DAG（`max_workers>1`） | 有界在途（≤ max_workers，其余留在就绪队列）；失败/WAITING 后停止提交未开始步骤；join 等齐依赖；键与顺序模式一致可互相续跑 |
 | job 步骤 | 传 `scheduler=GoScheduler(...)` 用 Go 池（内置 `source="hybrid:primes|hash|sleep"`，自定义 `"native:<kind>"`）；不传 scheduler 自动 `PyScheduler` 保底（内置 `python:*`，自定义仍是 `native:<kind>`）；`data` 为输出 JSON |
 | Python 保底 | 内置算子输出/key 与 Go 一致（有对拍测试）；`open_scheduler` 在 Go 缺失/启动失败时回退并记录 `fallback_reason`；未传 scheduler 时默认 `max_workers=1` |
-| 自定义 JobKind | `register_job_kind` 校验；多余字段被 `normalize` 拒绝/丢弃；`job_to_wire` 分发时重新校验；未知 kind 报错并提示注册；`unregister` 后失效；缺 worker 二进制时报 `native worker 不存在` |
-| native worker（Go/Python 双引擎） | 同一 `argv` 契约；输出一致；硬超时（`native 超时（Nms）`）；非 0 退出（退出码+stderr 尾部）；非 JSON 输出失败；stdout 超限失败（1MiB 默认/可配）；不因 worker 失败打崩调度器 |
+| 自定义 JobKind | `register_job_kind` 校验（mode/worker/worker_args/env/version/startup_timeout_ms）；多余字段被 `normalize` 拒绝/丢弃；`job_to_wire` 分发时重新校验；未知 kind 报错并提示注册；`unregister` 后失效；缺 worker 二进制时报 `native worker 不存在` |
+| native worker（Go/Python 双引擎） | 同一 `argv` 契约；输出一致；硬超时（`native 超时（Nms）`）并**杀进程树**；非 0 退出（退出码+stderr 尾部）；非 JSON 输出失败；stdout 超限失败（1MiB 默认/可配）；不因 worker 失败打崩调度器 |
+| native worker 常驻热池（daemon） | worker 只启动一次（ready 握手，默认 30s 超时），顺序复用多个 job（同 PID）；4 并发各占一个 worker；`ok=false` 响应后复用；超时/坏 JSON/崩溃/输出超限 → 丢弃并重起（新 PID）；启动超时/ready 非法 → 失败 |
+| worker 身份进 key | 显式 `version` 或 `worker` 二进制 sha256 前 16 位自动进 key（`native_identity`）；换 worker 二进制/version → key 变 → 重新执行；身份未变 → 幂等跳过；daemon 与 oneshot 都生效 |
+| 进程树回收 | 超时杀 worker 派生的孙进程（Windows `taskkill /T /F`、POSIX 杀进程组）；测试用「子进程持续写心跳文件」验证超时后心跳停止 |
+| env 注入 | `env={"CUDA_VISIBLE_DEVICES": "0", ...}` 注入一次性/常驻 worker；测试验证 worker 读到注入值且其他环境保留 |
 | native worker 并行/幂等/缓存 | Go 池与 Python 保底都能并行启动多个 worker；同一 workdir 复跑零执行；`cache=True` 跨引擎跨 workdir 命中 |
 | Go 失败/退避/降级 | 参数错误/超时/坏输出/worker 失败 → `retries`（指数退避 + 封顶 + 抖动；退避期间仍占在途名额，失败/WAITING 后不再提交）→ `fallback` → `failed` |
 | Go 背压 | Go `jobs` 队列满时阻塞提交；Go 池 1 worker、`max_workers=1500`、1200/1300 个作业全部完成 |
@@ -203,7 +240,7 @@ steps = [Step("mm", None, needs=[], timeout=120, retries=2,
 | 旧任务格式（无 `key_scheme`） | 按 scheme=1 处理（旧 key + 内联 state），升级不强制重跑 |
 
 ```bash
-python -m pytest tests -q      # Linux 98 passed；Windows 97 passed + 1 skipped（仅 POSIX 锁测试）；缺 go/g++ 时需 Go/C++ 的用例 skip，保底用例照跑
+python -m pytest tests -q      # Linux 106 passed；Windows 105 passed + 1 skipped（仅 POSIX 锁测试）；缺 go/g++ 时需 Go/C++ 的用例 skip，保底/native 用例照跑
 ```
 
 ## 性能
@@ -250,7 +287,16 @@ python -m pytest tests -q      # Linux 98 passed；Windows 97 passed + 1 skipped
 | primes 40M ×4，workers=4 | 0.128s | 0.414s | C++ 示例为 `vector<bool>` + 每作业进程，约 3.2× |
 | C++ 参数 fuzz（`hybrid_cpp_fuzz.py`，修复后） | — | 96 例边界+随机：bad=0（本地）；CI：ASan/UBSan 200 例 + GLIBCXX 加固 200 例 | 见 `docs/security.md` |
 
-> 保底定位：小作业/等待型作业够用，CPU 重活明显更慢（Go 内置受 GIL 限制；native worker 在 Python 保底里是子进程，可并行）。结果、key、协议事件与 Go 完全一致（8 条 `tests/test_py_fallback.py` + 7 条 `tests/test_native_jobs.py` 覆盖，含逐项对拍）。
+**常驻热池 vs 一次性（C++ worker，200 × primes(1000)，经 Go 池，`fsync=False`）**：
+
+| 场景 | 一次性（每 job 起进程） | 常驻 daemon（热池复用） | 提升 |
+|---|---:|---:|---:|
+| workers=1 | 2.969s | **0.160s** | **18.6×** |
+| workers=4 | 1.047s | **0.127s** | **8.3×** |
+
+> 小 job 的进程启动开销被热池消掉；GPU/模型类 worker 的「加载一次、复用多次」收益更大。
+
+> 保底定位：小作业/等待型作业够用，CPU 重活明显更慢（Go 内置受 GIL 限制；native worker 在 Python 保底里是子进程，可并行）。结果、key、协议事件与 Go 完全一致（8 条 `tests/test_py_fallback.py` + 7 条 `tests/test_native_jobs.py` + 8 条 `tests/test_daemon_native.py` 覆盖，含逐项对拍、热池与进程树回收）。
 
 **本地极限基准（`benchmarks/local_extreme.py`，`fsync=False`，7 场景 0 失败）**：
 
@@ -284,7 +330,7 @@ python -m pytest tests -q      # Linux 98 passed；Windows 97 passed + 1 skipped
 
 > 期望值对拍：`hash_small=4ce4713a407b2125`、`hash_big=58c16223072b1225`、`primes(1M)=78498`；每次恢复后 `recovered_chaos` 都等于 `chaos_cycles`。
 
-> 说明：以上 Go/soak/极限数字是 `fsync=False`、单机 Windows（16 核、Python 3.12）的快速档结果；`fsync=True` 默认档仍以每步落盘为主。Python 步骤 `timeout` 是软超时；Go 内置 job / native worker 才是硬超时。完整分析/边界见 `docs/performance.md`、`docs/security.md`。CI 的 Linux 结果：Go 单测（`-race`，6 Test + 2 Fuzz）+ FuzzHash/FuzzPrimes 各 5s、随机 race 浸泡（480 作业）、C++ ASan/UBSan + GLIBCXX 加固构建 + 各 200 例参数 fuzz、全量 98 测试；详见 `docs/security.md`。
+> 说明：以上 Go/soak/极限数字是 `fsync=False`、单机 Windows（16 核、Python 3.12）的快速档结果；`fsync=True` 默认档仍以每步落盘为主。Python 步骤 `timeout` 是软超时；Go 内置 job / native worker 才是硬超时。完整分析/边界见 `docs/performance.md`、`docs/security.md`。CI 的 Linux 结果：Go 单测（`-race`，7 Test + 2 Fuzz）+ FuzzHash/FuzzPrimes 各 5s、随机 race 浸泡（480 作业）、C++ ASan/UBSan + GLIBCXX 加固构建 + 各 200 例参数 fuzz、全量 106 测试；详见 `docs/security.md`。
 
 ## 状态机
 
@@ -305,10 +351,10 @@ pending ──run()──> running ──全部步骤完成──> done
 | `Cache` / `Trace` | 动作缓存 + 轨迹 | 贵的调用只花一次；每步都有记录 |
 | `GoScheduler` | Go 并发 worker 池 | 内置 `primes/hash/sleep`（Go 原生）+ 自定义 native worker（argv + JSON，硬超时/输出上限） |
 | `PyScheduler` | 纯 Python 保底执行器 | 没有 Go 时同接口执行内置算子与 native worker；内置算子受 GIL 限制 |
-| `JobKind` / `register_job_kind` | 代码级自定义 job kind | 行业原生 worker（C++ / CUDA / GPU / 任意可执行）接入点：`normalize` 校验 + `argv` 构造 |
+| `JobKind` / `register_job_kind` | 代码级自定义 job kind | 行业原生 worker（C++ / CUDA / GPU / 任意可执行）接入点：`normalize` 校验 + oneshot `argv` 或 daemon `worker/worker_args`；`env`/`version`/`startup_timeout_ms` |
 
 `Runner(steps, workdir, task_id="task", cache_dir=None, trace_path=None, context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0, max_workers=None, scheduler=None)`；`r.run()`；`r.approve(note="")`；`r.result_of(name)`；`r.cost_summary()`。
-`Step(name, fn=None, retries=1, fallback=None, description="", cache=False, needs=None, job=None, timeout=None, retry_delay=0.0, retry_backoff=2.0, retry_max_delay=30.0, retry_jitter=0.0, version=None)`；`GoScheduler(go_bin, workers=None, job_timeout_ms=600000)`；`PyScheduler(workers=None, job_timeout_ms=600000)`；`open_scheduler(go_bin=None, workers=None, python_fallback=True)`；`register_job_kind(name, normalize, argv, max_output=1MiB)` / `unregister_job_kind(name)` / `list_job_kinds()`。
+`Step(name, fn=None, retries=1, fallback=None, description="", cache=False, needs=None, job=None, timeout=None, retry_delay=0.0, retry_backoff=2.0, retry_max_delay=30.0, retry_jitter=0.0, version=None)`；`GoScheduler(go_bin, workers=None, job_timeout_ms=600000)`；`PyScheduler(workers=None, job_timeout_ms=600000)`；`open_scheduler(go_bin=None, workers=None, python_fallback=True)`；`register_job_kind(name, normalize, argv=None, max_output=1MiB, *, worker=None, worker_args=(), mode=None, env=None, version=None, startup_timeout_ms=30000)` / `unregister_job_kind(name)` / `list_job_kinds()`。
 
 ## 为什么不直接用 Temporal / LangGraph
 
@@ -320,7 +366,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 2,700 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 3,100 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 本包够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已隔离在 `Runner` 后面。
 
@@ -328,7 +374,7 @@ pending ──run()──> running ──全部步骤完成──> done
 
 - 本地单机、不追求平台：**不做**多用户/多租户/RBAC/SSO/UI/HTTP 服务/跨机调度/高可用；Go 池在单机内，不做分布式队列。
 - 执行层是 **Python 编排 + 可替换计算后端**：内置 `primes/hash/sleep`（Go 原生/Python 保底）+ 代码级注册的自定义 native worker（C++ / CUDA / GPU / 任意可执行）；Go 池由调用方创建/关闭，同一时刻只服务一个 Runner；`max_workers>1` 的 job 任务只支持 scheme=2 新任务。
-- **native worker 是受信扩展**：`register_job_kind` 的 `normalize`/`argv` 属于业务代码同级信任；**不要**把不可信输入未经校验直接拼进 `argv`；低层 `GoScheduler.submit()`/Go stdin 可传任意 `argv`，只对可信调用方开放、不要暴露给不可信输入。worker 可执行文件/参数校验由注册方负责；超时杀主进程（不保证杀干净 worker 自己派生的孙进程）；stdout/stderr 有上限、不走 shell。
+- **native worker 是受信扩展**：`register_job_kind` 的 `normalize`/`argv`/`worker` 属于业务代码同级信任；**不要**把不可信输入未经校验直接拼进 `argv`/常驻 `request`；低层 `GoScheduler.submit()`/Go stdin 可传任意 `argv`/`spawn`，只对可信调用方开放、不要暴露给不可信输入。超时杀进程树是尽力而为（不保证覆盖 worker 故意用新会话/detached 脱离的进程）；**不强制** CPU/内存/磁盘配额（用容器/cgroup 或 worker 自限）；stdout/响应/stderr 有上限、不走 shell；GPU 真机未在本机验证（无 CUDA Toolkit/nvcc、torch 为 CPU 版）。
 - **Python 保底不是性能路径**：内置算子受 GIL 限制（实测 hash 10M×10 单作业 Go 0.164s vs Python 8.14s，4 并行 Go 0.163s vs Python 32.9s）；未传 scheduler 时默认 `max_workers=1`；native worker 在 Python 保底里是独立子进程可并行。
 - **每步超时**：Go 内置 job 是硬超时（`primes`/`hash`/`sleep` 检查 context）；native worker 到点杀进程；Python 步骤是软超时（daemon 线程无法强杀，后台线程可能跑完并继续产生副作用）。
 - **缓存/幂等 key** 默认只含输入指纹（步骤名 + context + needs + 可选的 job/version），不含代码版本/执行引擎/二进制路径；改实现而输入不变时请用 `Step(version="v2")` 主动失效（顺序/并行/job 执行 key 一致）。
@@ -347,30 +393,34 @@ pending ──run()──> running ──全部步骤完成──> done
 
 ```
 taskflow/
-├─ src/taskflow/            # 约 2,700 行（纯标准库，8 个文件）
+├─ src/taskflow/            # 约 3,100 行（纯标准库，8 个文件）
 │  ├─ __init__.py           导出 Cache / GoScheduler / PyScheduler / open_scheduler / JobKind 注册 / Runner / RunStore / Step / StepResult / TaskState / Trace / WAITING
-│  ├─ runner.py  1,164 行   Step / StepResult / Runner / WAITING / 顺序·并行·job 调度
+│  ├─ runner.py  1,167 行   Step / StepResult / Runner / WAITING / 顺序·并行·job 调度
 │  ├─ state.py    432 行    TaskState / RunStore / 原子写 / journal / events
 │  ├─ cache.py    163 行    指纹 / Cache（上限/淘汰/compact）
 │  ├─ trace.py     59 行    Trace（JSONL）
-│  ├─ jobs.py     171 行    内置 job 校验 + JobKind 注册表（自定义 native worker 的 normalize/argv）
+│  ├─ jobs.py     300 行    内置 job 校验 + JobKind 注册表（oneshot/daemon、env、version 指纹、key 身份）
 │  ├─ hybrid.py   303 行    GoScheduler / open_scheduler / 协议翻译 / job_to_wire
-│  └─ py_scheduler.py 361 行 PyScheduler（纯 Python 保底：内置 primes/hash/sleep + native worker 子进程 + 协作超时）
+│  └─ py_scheduler.py 649 行 PyScheduler（纯 Python 保底：内置算子 + native oneshot/daemon 热池 + 进程树回收 + 协作超时）
 ├─ hybrid/
-│  ├─ cpp/cpu_worker.cpp        C++ 参考 native worker（argv 入口 + 一行 JSON；g++ 构建；GPU/CUDA 同一契约）
+│  ├─ cpp/cpu_worker.cpp        C++ 参考 native worker（一次性 CLI + --daemon 常驻协议；g++ 构建；GPU/CUDA 同一契约）
 │  ├─ go_scheduler/main.go      Go 并发池 + 内置 primes/hash/sleep + native worker 执行（argv + 输出上限 + 硬超时）
-│  ├─ go_scheduler/main_test.go Go 单测（6 个）+ Fuzz（2 个：FuzzHash/FuzzPrimes）
+│  ├─ go_scheduler/{main.go, daemon.go, proc_windows.go, proc_unix.go} Go 并发池 + 内置算子 + native oneshot/daemon 热池（argv/超时/进程树/输出上限）
+│  ├─ go_scheduler/main_test.go Go 单测（7 个）+ Fuzz（2 个：FuzzHash/FuzzPrimes）
 │  ├─ build.ps1 / build.sh      构建 Go（必需）+ C++ 参考 worker（有 g++ 时；产物 hybrid/bin/，gitignore）
-├─ tests/                   # 98 条
+├─ tests/                   # 106 条
 │  ├─ test_runtime.py       55 条（核心/并行/锁/needs/缓存/…）
 │  ├─ test_hybrid.py        13 条（Go 并发/缓存/审批/退避/超时/幂等）
 │  ├─ test_hybrid_security.py 9 条（注入/协议/坏编码/代理项/POSIX 锁；Windows skip 1 条）
 │  ├─ test_local_extreme.py 6 条（超时/退避/version）
 │  ├─ test_py_fallback.py   8 条（Python 保底：输出/自动回退/并发/校验/超时/对拍）
-│  └─ test_native_jobs.py   7 条（JobKind 注册/native worker：双引擎/超时/输出上限/C++ worker/并行/幂等缓存）
+│  ├─ test_native_jobs.py   7 条（JobKind 注册/native worker：双引擎/超时/输出上限/C++ worker/并行/幂等缓存）
+│  └─ test_daemon_native.py 8 条（常驻热池/复用/并行/失败重起/启动超时/身份进 key/进程树回收/C++ daemon）
 ├─ examples/demo.py         4 步演示
 ├─ examples/hybrid_demo.py  Go 原生内置 job 演示
 ├─ examples/native_worker_demo.py  C++ worker 注册成 job kind（Go 池 / Python 保底都可跑）
+├─ examples/gpu_worker_torch.py   GPU 常驻 worker 模板（PyTorch，--device cuda|cpu，JSON Lines 协议）
+├─ examples/gpu_worker_demo.py    注册 gpu_sum_sq 并跑（--device cpu 本机可 smoke；cuda 需 CUDA 版 torch+GPU）
 ├─ benchmarks/
 │  ├─ bench.py              核心运行时基准（基线 vs 优化）
 │  ├─ hybrid_bench.py       Go 内置 hash/primes 扩缩容、混合 DAG、幂等复跑、编排开销
@@ -386,7 +436,7 @@ taskflow/
 │  ├─ hybrid_stress_results.json · hybrid_security_results.json
 │  ├─ hybrid_soak_results.json · hybrid_soak_chaos_results.json
 │  └─ local_extreme_results.json
-├─ .github/workflows/ci.yml  # Linux CI：Go vet/单测(race)/fuzz/race soak + C++ ASan/UBSan+加固 fuzz + 98 测试（actions 固定 SHA）
+├─ .github/workflows/ci.yml  # Linux CI：Go vet/单测(race)/fuzz/race soak + C++ ASan/UBSan+加固 fuzz + 106 测试（actions 固定 SHA）
 ├─ pyproject.toml · LICENSE (MIT) · README.md
 ```
 
@@ -394,5 +444,5 @@ taskflow/
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
-- 状态格式（v0.9.0）：`state.json` 只放任务级字段（`key_scheme: 2`）；步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持兼容；Step 支持 `needs/job/timeout/retry_*/version`；job 执行 = Go 内置（`primes/hash/sleep`）+ 代码级注册的 native worker（C++/CUDA/GPU 等，`argv → 一行 JSON`）+ Python 保底；Linux CI 含 Go 单测(race)/fuzz/race soak、C++ ASan/UBSan+加固 fuzz 与 98 测试。
+- 状态格式（v0.10.0）：`state.json` 只放任务级字段（`key_scheme: 2`）；步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持兼容；Step 支持 `needs/job/timeout/retry_*/version`；job 执行 = Go 内置（`primes/hash/sleep`）+ 代码级注册的 native worker（C++/CUDA/GPU 等；一次性 argv → 一行 JSON 或常驻 daemon JSON Lines 热池；`env`/`version`/二进制指纹进 key；超时杀进程树）+ Python 保底；Linux CI 含 Go 单测(race)/fuzz/race soak、C++ ASan/UBSan+加固 fuzz 与 106 测试。
 - 许可：MIT。

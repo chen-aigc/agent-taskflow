@@ -140,7 +140,7 @@ def test_register_job_kind_validation_and_unknown_kind(kinds, worker, tmp_path):
             Step("x", None, job=bad)
     kind, spec = job_to_wire({"kind": "sum_sq", "n": 10}, timeout_ms=5000)
     assert kind == "sum_sq"
-    assert spec == {"argv": [sys.executable, worker, "sum_sq", "10"],
+    assert spec == {"mode": "oneshot", "argv": [sys.executable, worker, "sum_sq", "10"],
                     "timeout_ms": 5000, "max_output": 1 << 20}
 
     # 未知 kind：报错里提示 register_job_kind

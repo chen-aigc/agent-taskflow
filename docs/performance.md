@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.9.0（上一行全部 + 通用 native worker 层：`register_job_kind` 注册 C++/CUDA/GPU worker（恢复 C++ 参考 worker，Go 池/Python 保底双引擎执行）+ Go 原生内置 primes/hash/sleep + Python 保底 + 本地极致增强（Step 超时/重试退避抖动/version 失效）+ 本地极限基准，见 `docs/hybrid.md`、`docs/security.md`）
+> 优化：v0.10.0（上一行全部 + 常驻 native worker 热池（ready/JSON Lines 复用/失败重起）、worker 身份进 key（version 或二进制指纹）、进程树回收、env/GPU 注入 + 通用 native worker 层 + Go 原生内置 + Python 保底 + 本地极致增强，见 `docs/hybrid.md`、`docs/security.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -127,13 +127,16 @@
 
 > 与 v0.5.x 的“每作业一个 C++ 子进程”对比：C++ worker 模型下 1000 个小 hash 作业需 2.828s（进程启动开销主导）；Go 内置实现 **0.223s**（见五·十），约 12.7×——内置算子不需要子进程。v0.9.0 恢复 C++ 作为**通用 native worker 层**（C++/CUDA/GPU 等行业算子）：经 Go 池执行时同样有进程启动开销，但 GPU/重活的价值在于 worker 内部，启动开销可忽略。
 
-### Native worker（C++ 参考 worker 注册为 `cpp_primes`/`cpp_hash`，经 Go 池；v0.9.0，2026-12-31，本机 16 核）
+### Native worker（C++ 参考 worker 注册为 `cpp_primes`/`cpp_hash`，经 Go 池；v0.9.0–v0.10.0，2026-12-31，本机 16 核）
 
 | 场景 | Go 内置 | C++ worker | 说明 |
 |---|---:|---:|---|
 | hash 10M×10 ×8，workers=8 | 0.193s | 0.196s | 每作业起子进程，吞吐基本持平 |
 | primes 40M ×4，workers=4 | 0.128s | 0.414s | 参考 worker 用 `vector<bool>` + 每作业进程，约 3.2× |
 | `examples/native_worker_demo.py`（primes 2M/3M + hash 5M×4，3 jobs） | — | Go 池 0.106s（复跑 0.079s，提交 0）/ Python 保底 0.110s（复跑 0.072s，提交 0） | 输出一致，source=native:* |
+| 200 × primes(1000) 一次性，w=1 / w=4 | — | 2.969s / 1.047s | 每 job 起进程 |
+| 200 × primes(1000) 常驻 daemon，w=1 / w=4 | — | **0.160s / 0.127s** | 热池复用：**18.6× / 8.3×** |
+| `examples/gpu_worker_demo.py --device cpu`（PyTorch CPU，2 jobs） | — | Go 池 3.226s（含 torch 导入与 worker 启动）；幂等复跑提交 0 | GPU 真机未验证（本机无 CUDA Toolkit/nvcc、torch CPU 版） |
 
 > 结论：内置轻量算子用 Go 原生最省（无子进程）；行业重活/GPU 用 native worker（C++/CUDA/GPU 同一 argv → 一行 JSON 契约）。worker 是受信代码，参数校验/白名单由注册的 `normalize` 负责。
 
@@ -229,6 +232,9 @@ python benchmarks/local_extreme.py --out docs/local_extreme_results.json
 python examples/native_worker_demo.py
 python examples/native_worker_demo.py --no-go
 python benchmarks/hybrid_cpp_fuzz.py --bin hybrid/bin/cpu_worker --iterations 200 --seed 20261231
+
+# GPU 常驻 worker 模板（本机 --device cpu smoke；GPU 机器用 --device cuda，需 CUDA 版 torch）
+python examples/gpu_worker_demo.py --device cpu
 
 # Linux race 检查
 go build -C hybrid/go_scheduler -race -o /tmp/go_scheduler_race .
