@@ -44,10 +44,10 @@
 <body>
 
 <h1>agent-taskflow · 系统架构</h1>
-<div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 3,650 行 + Go 原生内置 + native worker（一次性/热池）+ Python 保底 + 运行控制/CLI · 一个目录就是数据库 · 顺序 / 并行 / DAG · 重试/退避 / 降级 / 超时 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
+<div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 3,751 行 + Go 原生内置 + native worker（一次性/热池）+ Python 保底 + 运行控制/CLI · 一个目录就是数据库 · 顺序 / 并行 / DAG · 重试/退避 / 降级 / 超时 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
 <div class="meta">
   <div><b>github.com/chen-aigc/agent-taskflow</b> · Python ≥ 3.9 · MIT</div>
-  <div><b>0 第三方依赖</b> · 10 个模块 · 121 个测试函数（pytest，含 5 条 GPU 真机：CuPy + PyTorch CUDA）· 状态机 5 态</div>
+  <div><b>0 第三方依赖</b> · 10 个模块 · 121 个测试函数（含 5 条 GPU 真机；CUDA C++ worker 已验证）· 状态机 5 态</div>
 </div>
 
 <!-- ① 调用方 -->
@@ -83,7 +83,7 @@
     <h3>Runner <small>调度与容错</small></h3>
     <div class="l"><span class="k">Runner(steps, workdir, cache_dir=None, trace_path=None, context=None, fsync=True, max_workers=None, scheduler=None)</span></div>
     <div class="l">· <span class="k">run()</span> → 执行到完成 / 失败 / 等待人工；返回 TaskState</div>
-    <div class="l">· <span class="k">approve(note)</span> → 清 waiting + 写入批准标记；下次 run() 从该步继续</div>
+    <div class="l">· <span class="k">approve(note)</span> → 持锁重读 + 清 waiting/写批准状态；下次 run() 从该步继续</div>
     <div class="l">· <span class="k">result_of(name)</span> · <span class="k">cost_summary()</span>（tokens / cost_si / steps / status）</div>
   </div>
   <div class="card sm" style="left:604px;top:54px;width:520px;height:122px;--ac:var(--ac-api);">
@@ -109,8 +109,8 @@
 
 <!-- ③ 主循环 -->
 <div class="layer" style="left:64px;top:570px;width:1872px;height:310px;--tint:#fff4e6;--tint-b:#f3d9b5;--layer-ac:var(--ac-run);">
-<div class="lt"><span class="no">③</span>Runner 主循环 — runner.py（1,312 行）</div>
-  <div class="ln">顺序/并行/Go 内置 + native worker（热池）+ Python 保底 · 指纹/worker 身份幂等 · 重试/退避/降级/超时 · WAITING/approve · task_timeout/取消 · 预算 · on_event · CLI · 每步落盘</div>
+<div class="lt"><span class="no">③</span>Runner 主循环 — runner.py（1,349 行）</div>
+  <div class="ln">顺序/并行/Go 内置 + native worker（热池）+ Python 保底 · 指纹/worker 身份幂等 · 重试/退避/降级/超时 · WAITING/approve · task_timeout/取消 · 预算粘性 · on_event · CLI · 每步落盘</div>
   <div class="card sm" style="left:24px;top:90px;width:360px;height:146px;--ac:var(--ac-run);">
     <h3>1 · 取输入 + 指纹</h3>
     <div class="l"><span class="k">_step_input()</span>：context + 前面步骤结果 + 人工确认标记</div>
@@ -146,31 +146,31 @@
 
 <!-- ④ 模块 -->
 <div class="layer" style="left:64px;top:910px;width:1096px;height:410px;--tint:#eef8fc;--tint-b:#c9e5f2;--layer-ac:var(--ac-mod);">
-  <div class="lt"><span class="no">④</span>核心四模块 + 执行层（jobs / hybrid / py_scheduler）</div>
-<div class="ln">src/taskflow/ — 10 个文件 3,643 行（hybrid 312、py_scheduler 720、cli 274；Go/C++ 在 hybrid/）</div>
+  <div class="lt"><span class="no">④</span>核心四模块 + 执行层</div>
+<div class="ln">src/taskflow/ — 10 个文件约 3,751 行（runner 1,349、state 479、cache 173、trace 61；执行层 jobs 304 / hybrid 318 / py_scheduler 730 / cli 287）</div>
   <div class="card sm" style="left:24px;top:62px;width:520px;height:150px;--ac:var(--ac-mod);">
-<h3>runner.py <small>1,312 行 · 核心</small></h3>
+<h3>runner.py <small>1,349 行 · 核心</small></h3>
     <div class="l">· 顺序/并行/job 调度（内置/native 热池/保底）、幂等 key（含 worker 身份）、重试/降级</div>
     <div class="l">· <span class="k">run() / approve(note) / result_of(name) / cost_summary()</span></div>
     <div class="l">· 成本汇总：<span class="k">total_tokens() / total_cost_si()</span>（整数微元）</div>
     <div class="l">· scheme=2：每步 append_step（journal）+ event/trace；state.json 只在状态切换时 save</div>
   </div>
   <div class="card sm" style="left:564px;top:62px;width:508px;height:150px;--ac:var(--ac-mod);">
-<h3>state.py <small>453 行 · 状态与落盘</small></h3>
+<h3>state.py <small>479 行 · 状态与落盘</small></h3>
     <div class="l">· StepState / TaskState / RunStore（workdir 目录）</div>
     <div class="l">· <span class="k">_atomic_write_text</span>：临时文件 + fsync + 原子替换</div>
     <div class="l">· state.json（任务级）+ steps.jsonl（追加 journal）+ events.jsonl</div>
     <div class="l">· 每步 append_step 追加一行；fsync 可选（默认开/快速档关）；DONE 自动 compact</div>
   </div>
   <div class="card sm" style="left:24px;top:224px;width:520px;height:150px;--ac:var(--ac-mod);">
-<h3>cache.py <small>163 行 · 幂等缓存</small></h3>
+<h3>cache.py <small>173 行 · 幂等缓存</small></h3>
     <div class="l">· <span class="k">fingerprint(value)</span>：输入指纹（稳定、与顺序无关）</div>
     <div class="l">· Cache：按输入指纹缓存贵调用；<span class="k">Step(cache=True)</span> 时 Runner 自动 get/put</div>
     <div class="l">· 兼容旧格式 <span class="k">{"h": 指纹, "r": 结果}</span>；<span class="k">cache_dir=None</span> 时不启用</div>
     <div class="l">· 默认关闭；fallback 不缓存；命中记 tokens=0 / source=cache</div>
   </div>
   <div class="card sm" style="left:564px;top:224px;width:508px;height:150px;--ac:var(--ac-mod);">
-<h3>trace.py <small>59 行 · 轨迹</small></h3>
+<h3>trace.py <small>61 行 · 轨迹</small></h3>
     <div class="l">· Trace：JSONL 轨迹；<span class="k">log(event, **fields)</span> / <span class="k">summary()</span></div>
     <div class="l">· 记录：skip_done / retry / fallback / wait / approve / step_ok / cache_hit / done</div>
     <div class="l">· 与 events.jsonl 的区别：events 是给业务/审计的事件流，trace 是调试细节</div>
@@ -212,15 +212,15 @@
     <div class="l">done ──再次 run()──▶ running（cursor 归零；已完成按输入指纹跳过，新增步骤照跑）</div>
   </div>
   <div class="card sm" style="left:1044px;top:54px;width:804px;height:120px;--ac:var(--ac-fsm);font-size:12px;">
-    <h3>行为保证（121 个用例：含 GPU 真机 5 条；native/daemon、任务超时、故障注入、CLI）</h3>
-    <div class="l">· 同输入重跑：已完成步骤跳过（幂等），不重复扣费；输入变了：自动重跑</div>
-    <div class="l">· 步骤抛异常：按 retries 重试（可退避）→ fallback → failed；返回 WAITING：落盘并退出，approve() 后继续</div>
+    <h3>行为保证（121 个用例：GPU 真机 5 条 + CUDA C++；native/daemon、超时、故障注入、CLI）</h3>
+    <div class="l">· 同输入重跑：已完成跳过（幂等）；输入变了重跑；预算超限 failed 具粘性（同预算重跑仍 failed）</div>
+    <div class="l">· 步骤抛异常：按 retries 重试（可退避）→ fallback → failed；返回 WAITING：落盘并退出，approve()（持锁重读）后继续</div>
     <div class="l">· 进程被杀：重放 journal 恢复（尾部半行跳过；在跑一步最多重跑一次）；state.json 损坏/删除时也从 journal 重放</div>
-    <div class="l">· 崩溃在写一半：state.json 原子写；步骤结果每步一行追加</div>
+    <div class="l">· 写一半崩溃：state.json 原子写；步骤每步一行追加；state 汇总 tokens/cost 与步骤一致</div>
   </div>
 </div>
 
-<div class="ft">v0.15.0 · src/taskflow 10 文件 3,643 行 · tests 121 个测试函数（含 test_gpu_worker.py 5 条 GPU 真机；CUDA C++ cuda_worker.cu）· docs/verification.md · github.com/chen-aigc/agent-taskflow · Linux CI 116 passed + 5 skipped</div>
+<div class="ft">v0.15.0 · src/taskflow 10 文件 3,751 行 · tests 121（含 5 条 GPU 真机；CUDA C++）· docs/README.md（技术文档索引）· docs/verification.md · github.com/chen-aigc/agent-taskflow · Linux CI 116 passed + 5 skipped</div>
 
 <!-- ============================ 连线 ============================ -->
 <svg class="wires" viewBox="0 0 2000 1600" xmlns="http://www.w3.org/2000/svg">

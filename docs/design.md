@@ -137,7 +137,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 3,650 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 3,750 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
 
@@ -164,15 +164,15 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 
 ```
 src/taskflow/__init__.py             导出
-src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,312 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
-src/taskflow/cli.py                  运维 CLI（约 274 行；inspect/approve/events/trim-events/compact；非 UTF-8 代码页输出不崩）
+src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,349 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
+src/taskflow/cli.py                  运维 CLI（约 287 行；inspect/approve/events/trim-events/compact；非 UTF-8 代码页输出不崩）
 src/taskflow/__main__.py             `python -m taskflow` 入口（8 行）
 src/taskflow/state.py                TaskState / RunStore（state.json 原子写 + steps.jsonl journal + events；坏行跳过；state.json 损坏/缺失时从 journal 重放已完成步骤）
 src/taskflow/cache.py                Cache（上限/淘汰/墓碑/compact）
 src/taskflow/trace.py                Trace（JSONL）
-src/taskflow/jobs.py                 内置 job 校验 + JobKind 注册表 / job_to_wire（约 300 行；oneshot/daemon、env、version/指纹、key 身份）
-src/taskflow/hybrid.py               GoScheduler / open_scheduler / 协议翻译（约 312 行；内置 primes/hash/sleep + native worker + cancel 协议）
-src/taskflow/py_scheduler.py         PyScheduler（约 720 行；纯 Python 保底：内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消 + 协作超时）
+src/taskflow/jobs.py                 内置 job 校验 + JobKind 注册表 / job_to_wire（约 304 行；oneshot/daemon、env、version/指纹、key 身份）
+src/taskflow/hybrid.py               GoScheduler / open_scheduler / 协议翻译（约 318 行；内置 primes/hash/sleep + native worker + cancel 协议）
+src/taskflow/py_scheduler.py         PyScheduler（约 730 行；纯 Python 保底：内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消 + 协作超时）
 hybrid/go_scheduler/main.go          Go 并发池 + 内置 primes/hash/sleep + native oneshot 执行（argv/超时/进程树/输出上限/env）
 hybrid/go_scheduler/daemon.go        native daemon 热池（ready 握手/spawn/复用/超时丢弃/关闭）
 hybrid/go_scheduler/proc_windows.go / proc_unix.go   进程树回收（taskkill /T /F 或 POSIX 进程组）

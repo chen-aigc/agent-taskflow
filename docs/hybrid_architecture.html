@@ -84,7 +84,7 @@
     <div class="pill"><b>0</b> 第三方 Python 依赖</div>
     <div class="pill"><b>121</b> 测试（含 5 条 GPU 真机）</div>
     <div class="pill"><b>JSON Lines</b> 协议</div>
-    <div class="pill"><b>docs/hybrid.md</b></div>
+    <div class="pill"><b>docs/hybrid.md · docs/README.md</b></div>
   </div>
 </header>
 
@@ -213,7 +213,7 @@
         <tr><td>C++ worker primes 40M ×4</td><td>Go 内置 0.128s → C++ <span class="num">0.414s</span>（进程+vector&lt;bool&gt;）</td></tr>
         <tr><td>200 × primes(1000) oneshot → daemon</td><td>w=1 2.969s → <span class="num">0.160s</span>（<span class="up">18.6×</span>）· w=4 1.047s → <span class="num">0.127s</span>（8.3×）</td></tr>
       </table>
-      <div class="honest"><b>诚实结论：</b>内置轻量算子用 Go 原生最省；行业重活/GPU 走 <b>native worker</b>：一次性每 job 起进程，<b>daemon 热池</b>复用后 200 个小 primes job 从 2.969s → 0.160s（w=1，18.6×）；C++ 参考 worker hash 10M×10 ×8 0.196s ≈ Go 0.193s。GPU 模板 <code>gpu_worker_cupy.py</code>、<code>gpu_worker_torch.py</code> 与 CUDA C++ <code>cuda_worker.cu</code> 均已在本机 RTX 3060 <b>真机验证</b>：CuPy（Go 池 0.794s / Python 保底 0.742s）、PyTorch CUDA（2.259s / 2.238s）、CUDA C++（nvcc 12.4.131，Docker Linux，0.492s / 0.546s），幂等复跑 0 提交，5 条 GPU 测试 passed；ASan/UBSan 也已用 Docker Linux g++ 14.2 验证（236 例 bad=0）。进程树回收为尽力而为、不强制 CPU/内存/磁盘配额。</div>
+      <div class="honest"><b>诚实结论：</b>内置轻量算子用 Go 原生最省；行业重活/GPU 走 <b>native worker</b>：一次性每 job 起进程，<b>daemon 热池</b>复用后 200 个小 primes job 从 2.969s → 0.160s（w=1，18.6×）；C++ 参考 worker hash 10M×10 ×8 0.196s ≈ Go 0.193s。GPU 模板 <code>gpu_worker_cupy.py</code>、<code>gpu_worker_torch.py</code> 与 CUDA C++ <code>cuda_worker.cu</code> 均已在本机 RTX 3060 <b>真机验证</b>：CuPy（Go 池 0.794s / Python 保底 0.742s）、PyTorch CUDA（2.259s / 2.238s）、CUDA C++（nvcc 12.4.131，Docker Linux，0.492s / 0.546s），幂等复跑 0 提交，5 条 GPU 测试 passed；ASan/UBSan 也已用 Docker Linux g++ 14.2 验证（236 例 bad=0）。内核语义：预算失败粘性、approve 持锁重读、state 汇总同步（见 docs/architecture.md）。进程树回收为尽力而为、不强制 CPU/内存/磁盘配额。</div>
     </div>
 
     <div class="side-card">
@@ -230,7 +230,7 @@
 </main>
 
 <footer>
-  <div><span class="badge">v0.15.0</span><span class="files">src/taskflow/{runner 1312, hybrid 312, py_scheduler 720, jobs 300, cli 274, __main__ 8, state 453, cache 163, trace 59, __init__ 42} 行 = 3643 行 · hybrid/{go_scheduler/{main,daemon,proc_windows,proc_unix,main_test}.go, cpp/cpu_worker.cpp, build.ps1, build.sh} · examples/{gpu_worker_cupy,torch,demo,cuda_worker_demo}.py · hybrid/cpp/cuda_worker.cu · tests/test_hybrid.py（13）· test_hybrid_security.py（9）· test_local_extreme.py（6）· test_py_fallback.py（8）· test_native_jobs.py（7）· test_daemon_native.py（8）· test_control_cli.py（5）· test_fault_injection.py（5）· test_gpu_worker.py（5，GPU 真机：CuPy + PyTorch CUDA）· docs/{gpu_verification,verification}.md · benchmarks/{hybrid_stress,hybrid_race_check,hybrid_cpp_fuzz,hybrid_soak,local_extreme}.py</span></div>
+  <div><span class="badge">v0.15.0</span><span class="files">src/taskflow/{runner 1349, hybrid 318, py_scheduler 730, jobs 304, cli 287, __main__ 8, state 479, cache 173, trace 61, __init__ 42} 行 = 3751 行 · hybrid/{go_scheduler/{main,daemon,proc_windows,proc_unix,main_test}.go, cpp/cpu_worker.cpp, build.ps1, build.sh} · examples/{gpu_worker_cupy,torch,demo,cuda_worker_demo}.py · hybrid/cpp/cuda_worker.cu · tests/test_hybrid.py（13）· test_hybrid_security.py（9）· test_local_extreme.py（6）· test_py_fallback.py（8）· test_native_jobs.py（7）· test_daemon_native.py（8）· test_control_cli.py（5）· test_fault_injection.py（5）· test_gpu_worker.py（5，GPU 真机：CuPy + PyTorch CUDA）· docs/README.md（技术文档索引）· docs/{architecture,gpu_verification,verification}.md · benchmarks/{hybrid_stress,hybrid_race_check,hybrid_cpp_fuzz,hybrid_soak,local_extreme}.py</span></div>
   <div>docs/hybrid.md（协议 / job 规格 / 安全 / 基准 / 边界）　|　github.com/chen-aigc/agent-taskflow</div>
 </footer>
 </body>
