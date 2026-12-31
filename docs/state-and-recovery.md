@@ -1,0 +1,172 @@
+# 状态、存储与恢复
+
+适用版本：`0.15.x`。实现：[`src/taskflow/state.py`](../src/taskflow/state.py)、[`cache.py`](../src/taskflow/cache.py)、[`trace.py`](../src/taskflow/trace.py)；调用方见 [`runner.py`](../src/taskflow/runner.py)。
+
+## 1. workdir 目录布局
+
+```text
+<workdir>/
+├── state.json      # 任务级状态（原子替换写）
+├── steps.jsonl     # 步骤结果 journal（追加写；key_scheme=2）
+├── events.jsonl    # 运行事件（追加写；flush，不保证 fsync）
+├── .lock           # 单写者锁文件（OS 文件锁；文件可能保留，锁只在运行期持有）
+├── <cache>.jsonl   # 可选：Runner(cache_dir=<file>) 指定的动作缓存
+└── <trace>.jsonl   # 可选：Runner(trace_path=<file>) 指定的轨迹
+```
+
+- `cache_dir` 参数名带 `_dir`，但实际是**缓存文件路径**，例如 `runs/task-1/cache.jsonl`。
+- 一个 workdir 对应一个任务/一个 `task_id`；同一时刻必须只有一个 `Runner` 或运维写命令持有锁。
+- 所有路径由调用方给出；taskflow 不创建全局目录、不使用数据库。
+
+## 2. `state.json`
+
+当前格式（`key_scheme: 2`）只保存任务级字段，不内联步骤结果。示例：
+
+```json
+{
+  "task_id": "task",
+  "status": "running",
+  "cursor": 0,
+  "waiting_step": "",
+  "approved_step": "",
+  "waiting_input": {},
+  "tokens": 0,
+  "cost_si": 0,
+  "error": "",
+  "created": 1798700000.0,
+  "updated": 1798700001.0,
+  "key_scheme": 2
+}
+```
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `task_id` | str | 调用方指定/恢复补回的任务 ID |
+| `status` | enum | `pending` / `running` / `waiting` / `done` / `failed` |
+| `cursor` | int ≥0 | 当前执行游标；`key_scheme=2` 的 `run()` 会从 0 重扫并靠 key 跳过，不依赖它跳过步骤 |
+| `waiting_step` | str | 正在等待人工确认的步骤名 |
+| `approved_step` | str | 最近被批准、尚待执行的步骤名（批准只对该步生效） |
+| `waiting_input` | object | 等待/批准时保存的附加输入；`approve()` 写入 `approved=True`、`note` |
+| `tokens` / `cost_si` | int | 任务级累计展示字段；步骤条目中的值才是逐步骤权威记录 |
+| `error` | str | 任务失败/超时/预算错误信息 |
+| `created` / `updated` | float | Unix 时间戳 |
+| `key_scheme` | int | `2` = 当前格式；`1` = 旧格式（步骤数据内联在 state.json） |
+
+写入方式：
+
+- `state.json` 用临时文件 + flush +（默认 `fsync=True` 时）`fsync` + `os.replace` 原子替换；不会出现半写 state。
+- `fsync=False` 仍原子替换，但掉电/OS 崩溃可能丢最近的写入（速度换持久性）。
+- 任务级字段只在状态切换时写：run 开始、WAITING、failed、approve、done 等；`key_scheme=2` 不每步重写整个 state。
+- `state.json` 损坏（无法解析/字段非法）或缺失：`RunStore.load()` 尝试从 `steps.jsonl` 重放（见 §5）。
+
+旧格式 `key_scheme=1`：`state.json` 包含内联 `steps`，使用旧 key 算法（全量 context/prior JSON 指纹）；只支持顺序模式。新任务默认 `key_scheme=2`。
+
+## 3. `steps.jsonl`（journal）
+
+每完成一个步骤追加一行；`key_scheme=2` 下它是步骤结果的**真实来源**。格式：
+
+```json
+{"name": "draft", "state": {"key": "4f0...", "ok": true, "attempts": 1, "tokens": 1200, "cost_si": 0, "error": "", "ts": 1798700000.0, "source": "llm", "data_fp": "9a1...", "data": {"text": "草稿"}}}
+```
+
+| 字段 | 语义 |
+|---|---|
+| `name` | 步骤名 |
+| `state.key` | 该次执行的输入/版本指纹（幂等 key） |
+| `state.ok` | `StepResult.ok`；仅 `ok=true` 且 key 相同的步骤会在重跑时跳过 |
+| `state.data` | 步骤结果（JSON 值；大结果建议存文件路径） |
+| `state.data_fp` | `data` 的 SHA-1 前 20 位（dict/list 用排序 JSON；与缓存/fingerprint 一致） |
+| `state.attempts` | 实际尝试次数（1 = 首次成功；含重试/fallback 归属） |
+| `state.tokens` / `state.cost_si` | 该步骤记录的成本（整数；cost_si 为 10^-6 元） |
+| `state.error` | 步骤错误信息（成功时为空） |
+| `state.source` | 结果来源：如 `llm` / `manual` / `cache` / `fallback` / `hybrid:<kind>` / `python:<kind>` / `native:<kind>` |
+| `state.ts` | 步骤完成时间戳 |
+
+写入规则：
+
+- 追加写，一行一个 JSON；同一 `name` 多次追加时**最后一行为准**（重跑覆盖语义）。
+- 默认 `fsync=True` 对每行执行 flush + fsync；`fsync=False` 仅 flush。
+- 写失败（只读、磁盘满、权限）会抛 `OSError`，fail-fast；不会静默写坏。恢复权限后重跑会按 key 跳过已完成步骤。
+- 数据序列化：`data` 必须是可 JSON 序列化值；非法值在落盘前导致步骤失败。
+- 内部字段 `_journaled` 只存在于内存状态，不写入文件。
+
+## 4. 其他文件
+
+### `events.jsonl`
+
+一行一个运行事件：
+
+```json
+{"ts": 1798700000.123, "event": "step_ok", "task": "task", "step": "draft", "tokens": 1200, "cost_si": 0, "source": "llm"}
+```
+
+- `event` 名称来自 Runner 的 `_emit`：`run_start`、`step_ok`、`wait`、`approve`、`done`、`failed`（不同事件携带字段以实际写入为准）。
+- `Runner(on_event=fn)` 收到与 `events.jsonl` 同名的 `name` 和 `fields`；回调异常只写 trace，不影响任务。
+- `events.jsonl` 使用 append + flush（不额外 fsync）；不是恢复的权威数据源。
+- 读取时跳过坏 UTF-8/坏 JSON 行；`RunStore.trim_events(keep_last=N)` 原子重写只保留最近 N 条；CLI 命令 `events` / `trim-events`。
+- 长期运行任务可按需 trim，避免事件文件无限增长。
+
+### 动作缓存（`cache_dir` 指定的 JSONL 文件）
+
+由 `Cache(path, max_entries=None)` 管理；只有 `Runner(cache_dir=<file>)` 且 `Step(cache=True)` 时参与。
+
+```json
+{"k": "<key>", "v": {"text": "草稿"}, "t": 1200, "ts": 1798700000}
+{"k": "<旧 key>", "d": 1, "ts": 1798700001}
+```
+
+- `k` = 步骤 key；`v` = 缓存结果；`t` = 记录时的 tokens；`d:1` = 淘汰墓碑。
+- 命中：返回 `v`；Runner 把结果作为 `source="cache"` 的步骤落盘，`tokens=cost_si=0`，不重新执行。
+- 写入：`Step.cache=True`、`StepResult.ok=True` 且 `source != "fallback"`。先序列化/写盘成功，再更新内存。
+- `max_entries`：达到上限后按插入顺序淘汰最旧 key（FIFO，不是 LRU），写墓碑；墓碑数 > `max(64, len(data))` 时自动 `compact()`。
+- 读取兼容旧格式 `{"h": key, "r": value, ...}`；坏行/坏 UTF-8 逐行跳过。
+- `Cache.compact()`：关闭句柄 → 原子重写只保留活跃条目；`Cache.close()` 关闭文件句柄。
+- 缓存是**优化**：损坏/缺失只导致未命中，不破坏任务正确性；缓存无签名，受 workdir/文件写权限边界保护。
+
+### 轨迹（`trace_path`）
+
+- `Trace(path)` 可无文件（只保留内存 `rows`）；有路径时 JSONL 追加。
+- 事件：`step_ok`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等。
+- `Trace.summary()` 汇总 events/steps/retries/fallbacks/cache_hits/waits/failures。
+- 轨迹不是恢复依据；`trace.rows` 会随进程内存增长，长任务可按需关闭文件路径或控制步数。
+
+### `.lock`
+
+- `RunStore.acquire_lock(timeout)`：Windows `msvcrt.locking` / POSIX `flock` 非阻塞加锁；`timeout>0` 每 50ms 重试，超时抛 `RuntimeError("任务目录正在被另一个 Runner 占用：...")`。
+- 进程崩溃时 OS 自动释放文件锁，不会留下“死锁文件”；锁文件本身可能保留在目录中。
+- POSIX 上删除 `.lock` 后重建可绕过锁（已记录的边界）；不要把 workdir 暴露给不可信写者。
+
+## 5. 恢复流程
+
+`RunStore.load()`：
+
+1. `state.json` 不存在：尝试 `_load_from_journal()`；无有效 journal 行则返回 `None`（Runner 视为新任务）。
+2. `state.json` 存在且合法：
+   - `key_scheme == 2` → 解析 state 后调用 `_replay_steps()`，用 journal 覆盖 `st.steps`（journal 是步骤结果真实来源）。
+   - `key_scheme == 1` → 使用 state 内联 steps；不重放 journal。
+3. `state.json` 解析失败/字段类型错误：尝试 `_load_from_journal()`；无有效 journal 行则返回 `None`。
+4. `_load_from_journal()`：按二进制逐行读 `steps.jsonl`，逐行 UTF-8 解码、JSON 解析；非法/半行/结构不符只跳过该行；同名步骤后行覆盖前行；返回 `TaskState(task_id="", steps=..., key_scheme=2)`，`status` 默认 `pending`，并从步骤汇总 tokens/cost_si（仅展示）。
+5. Runner 拿到恢复状态后：补 `task_id`（若空）；`run()` 从 0 重扫；每个步骤重新计算 key，`prev.ok and prev.key == key` 则跳过，否则执行；依赖步骤结果按 `needs` 从已恢复 steps 中取。
+
+恢复时的语义边界：
+
+- 丢失/损坏的 `state.json` 只恢复**步骤结果**；`status`、`waiting_step`、`approved_step`、`waiting_input`、`task_id` 等任务级字段不恢复（Runner 参数/当前调用补回 task_id；审批状态需重新建立）。
+- 恢复依赖步骤定义/context/worker 身份未变；若 key 变化（例如修改 context、步骤函数对应的 `Step.version`、job 规格、worker 版本），该步骤会按新 key 重跑。
+- journal 被整体删除/清空/所有行都坏：等价于没有已完成步骤，需要重跑。
+- in-flight 步骤没有 journal 行；崩溃后最多重跑这一次（若步骤有外部副作用，应自行做幂等/去重）。
+- 写失败是 fail-fast，不做自动重试；修复文件系统/权限后重新 `run()` 即可（已完成步骤已在 journal 中）。
+
+## 6. 压缩与维护
+
+- **DONE 自动 compact**：任务完成时 Runner 调 `store.compact()`（按 journal 最后一行去重，原子重写 `steps.jsonl`）；只压缩 journal，不动 `state.json` / `events.jsonl`。若每步本来只有一行，跳过重写（`compacted=False`）。
+- 手动 compact：`python -m taskflow compact <workdir>` 或 `RunStore(workdir).compact(state)`；单写者前提下使用。
+- `trim_events(keep_last=N)` / CLI `trim-events --keep N`：只保留最近 N 条事件，原子重写。
+- 备份/迁移：复制 workdir（state.json + steps.jsonl ± 可选 cache/trace）即可；不要同时运行两个 Runner 复制同一个正在写入的目录。
+- 版本兼容：`key_scheme=1` 旧任务保持旧格式；新任务默认 `2`。修改步骤/任务规格前请评估 key 变化与重跑成本。
+
+## 7. 与其它模块的交互
+
+- Runner 在状态切换时调用 `store.save()`；每步完成调用 `store.append_step()`；结束时 `store.close()`（关闭 journal/events 句柄并释放锁）。
+- `cli.py` 只读写 workdir 文件，不执行步骤；`inspect` 只读；`approve`/`trim-events`/`compact` 获取 workdir 锁。
+- 缓存不参与 `steps.jsonl` 恢复判断；缓存命中只发生在步骤被判定为需要执行后、真正调用 `fn`/job 之前。
+- 任何并发/写入修改（外部脚本直接改 state/journal）都不在支持范围内；违反单写者锁可能导致状态不一致。

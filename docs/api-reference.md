@@ -1,0 +1,234 @@
+# API 参考
+
+适用版本：`0.15.x`。公开导出位于 [`src/taskflow/__init__.py`](../src/taskflow/__init__.py)；实现以源码为准。
+
+```python
+from taskflow import (
+    Runner, Step, StepResult, WAITING,
+    GoScheduler, PyScheduler, open_scheduler,
+    register_job_kind, unregister_job_kind, get_job_kind, list_job_kinds, JobKind,
+    RunStore, TaskState, Cache, Trace,
+)
+```
+
+## Step / StepResult / WAITING
+
+### `Step`
+
+```python
+Step(
+    name, fn=None, retries=1, fallback=None, description="", cache=False,
+    needs=None, job=None, timeout=None,
+    retry_delay=0.0, retry_backoff=2.0, retry_max_delay=30.0, retry_jitter=0.0,
+    version=None,
+)
+```
+
+| 参数 | 约束 / 语义 |
+|---|---|
+| `name` | 非空字符串、合法 UTF-8；`Runner` 中必须唯一 |
+| `fn` | 可调用；签名 `fn(payload) -> StepResult | JSON 值 | WAITING`；与 `job` 二选一（都提供/都不提供抛 `ValueError`） |
+| `job` | dict（内置或已注册自定义 kind）；在 `Step` 构造时即通过 `normalize_job` 校验；`fn` 必须为 `None` |
+| `needs` | `None` 或字符串序列；`None` = 依赖全部前序（旧行为）；`[]` = 无依赖；非 `None` 时只依赖声明步骤（必须是更早定义的步骤名，不能重复） |
+| `retries` | `>=0` 整数；最多尝试 `1 + retries` 次 |
+| `fallback` | 可调用；所有重试都失败后以同一 payload 调用一次；受同一 `timeout` 限制 |
+| `cache` | `bool`；为真且 Runner 配了缓存时按 key 复用结果；只对纯/幂等且贵的步骤开启 |
+| `timeout` | 正数秒或 `None`；Python 步骤软超时；job 步骤作为硬超时 `timeout_ms` 下发 |
+| `retry_delay` / `retry_max_delay` | 非负数秒；退避基数与上限 |
+| `retry_backoff` | `>=1` 的数；默认 2.0 |
+| `retry_jitter` | `[0,1]`；在计算出的延迟上乘 `1 + U(-jitter, jitter)`，结果不小于 0 |
+| `version` | `str/int/float` 或 `None`；非 `None` 时进步骤 key（变更即重跑/缓存失效） |
+| `description` | 字符串说明（不参与 key） |
+
+### `WAITING`
+
+单例哨兵对象：`Step.fn` 返回 `WAITING` 表示需要人工确认。`Runner.run()` 返回 `TaskState(status="waiting")`；`approve()` 后下一次 `run()` 会用相同 payload 的 `approved=true`/`note` 重新执行该步骤。
+
+### `StepResult`
+
+```python
+StepResult(data=None, tokens=0, cost_si=0, ok=True, error="", source="")
+```
+
+- `data`：任意可 JSON 序列化值；二进制/大结果存路径。
+- `tokens` / `cost_si`：整数成本；`cost_si` 单位为 10^-6 元。
+- `ok=False`：记录失败标记，不触发重试/降级/失败；下次 run 因 `ok=false` 重跑该步。
+- `source`：结果来源（`llm` / `manual` / `cache` / `fallback` / `hybrid:<kind>` / `python:<kind>` / `native:<kind>`）；不填时内置默认为空或 `fallback`。
+- `attempts`：由 Runner 在完成时写入（尝试次数）。
+
+## Runner
+
+```python
+Runner(
+    steps, workdir, task_id="task", cache_dir=None, trace_path=None,
+    context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0,
+    max_workers=None, scheduler=None, on_event=None,
+    cost_budget_si=None, token_budget=None, task_timeout=None,
+)
+```
+
+| 参数 | 语义 |
+|---|---|
+| `steps` | `Step` 序列；初始化时校验名称唯一、`needs` 只能引用前序步骤且无重复 |
+| `workdir` | 状态目录；必须可写且不被其他 Runner 占用 |
+| `task_id` | 字符串；新任务写入 state；恢复时若 state 空则补回 |
+| `cache_dir` | 动作缓存 JSONL **文件路径**（不是目录）；`None` 关闭缓存 |
+| `trace_path` | 可选轨迹文件路径；`None` 仅内存轨迹 |
+| `context` | dict；必须可 JSON 序列化且 UTF-8；进入 payload 与步骤 key |
+| `fsync` | 默认 `True`；False 仅原子替换/flush，掉电可能丢尾部（更快） |
+| `cache_max_entries` | 正整数或 `None`；缓存 FIFO 上限 |
+| `lock_timeout` | 获取 workdir 锁的最长等待秒数；0 立即失败 |
+| `max_workers` | 在途上限（Python + job）；`None` 时：有 job 步骤且传了 scheduler 用其 `workers`，否则 1 |
+| `scheduler` | `GoScheduler`/`PyScheduler` 或兼容对象；有 job 步骤且为 `None` 时自动创建 `PyScheduler` |
+| `on_event` | 可调用 `fn(name, fields)` 或 `None`；同步回调；异常被吞并写 trace |
+| `cost_budget_si` / `token_budget` | 非负整数或 `None`；步骤落盘后累计超限 → failed |
+| `task_timeout` | 正数秒或 `None`；任务级 deadline；`run(timeout=)` 可覆盖 |
+
+初始化异常：`ValueError`/`TypeError`（步骤名/needs/job/回调/预算/超时/context 非法）；`job` 校验发生在 `Step` 构造时。
+
+### 方法
+
+| 方法 | 行为 |
+|---|---|
+| `run(timeout=None) -> TaskState` | 获取 workdir 锁、重读状态、执行/继续任务；成功/等待/失败均返回 `TaskState`；锁与文件句柄在结束时释放/关闭。`timeout` 覆盖构造参数 |
+| `approve(note="") -> bool` | 仅 `status == "waiting"` 时返回 True：写 `approved_step`、`waiting_input={"approved": True, "note": note}`、状态改 `running`；否则返回 False。不执行步骤 |
+| `result_of(name)` | 返回该步骤 `data`；不存在返回 `None` |
+| `cost_summary() -> dict` | `{"tokens": int, "cost_si": int, "steps": int, "status": str}` |
+| 属性 `state` | 当前 `TaskState` |
+| 属性 `store` / `cache` / `trace` | `RunStore` / `Cache|None` / `Trace` |
+
+`run()` 运行时异常：锁被占用（`RuntimeError`）；状态数据损坏等极端情况；持久化写入失败（`OSError`，fail-fast）。步骤自身抛异常会在 `retries`/`fallback` 用尽后变成 `TaskState.status="failed"`，不会从 `run()` 抛出。
+
+## 调度器
+
+### `GoScheduler`
+
+```python
+GoScheduler(go_bin, workers=None, cwd=None, env=None, startup_timeout=10.0, job_timeout_ms=600_000)
+```
+
+- `go_bin`：Go 调度器可执行文件（`hybrid/bin/go_scheduler(.exe)`）；不存在抛 `FileNotFoundError`。
+- `workers`：≥1；默认 `os.cpu_count()`。
+- `cwd`/`env`：Go 进程工作目录/额外环境（合并到继承环境）。
+- `startup_timeout`：启动 `ping/pong` 握手超时秒数。
+- `job_timeout_ms`：默认 job 超时毫秒；`Step.timeout` 可覆盖。
+- 属性：`backend="go"`、`workers`、`submitted`（已提交 job 数）。
+- 方法：`submit(job_id, kind, spec)`（阻塞背压）、`get_event(timeout=None)`、`cancel(job_id)`、`close(timeout=5.0)`；支持 `with`。
+
+### `PyScheduler`
+
+```python
+PyScheduler(workers=None, job_timeout_ms=600_000)
+```
+
+- 属性：`backend="python"`、`workers`、`submitted`。
+- 方法同 `GoScheduler`：`submit(job_id, kind, spec)`、`get_event(timeout=None)`、`cancel(job_id)`、`close(timeout=5.0)`；支持 `with`。
+- 内置 `primes/hash/sleep` 为 Python 实现（受 GIL 限制）；native worker 以子进程/daemon 热池运行，可并行。
+- `Runner` 未传 scheduler 且有 job 步骤时自动使用本类（本次 run 结束自动关闭）。
+
+### `open_scheduler`
+
+```python
+open_scheduler(go_bin=None, workers=None, job_timeout_ms=600_000, python_fallback=True, **go_kwargs)
+```
+
+- `go_bin` 指向存在文件 → 尝试 `GoScheduler`；启动失败且 `python_fallback=True` → 回退 `PyScheduler`（`fallback_reason` 保存原因）。
+- `go_bin` 为 `None`/不存在 → `PyScheduler`；`python_fallback=False` 时抛 `FileNotFoundError`/启动异常。
+- 返回对象有 `backend`（`"go"`/`"python"`）、`workers`、`submit`/`get_event`/`cancel`/`close`；回退时有 `fallback_reason`。
+
+## Job kind 注册
+
+```python
+register_job_kind(
+    name, normalize, argv=None, max_output=1 << 20, *,
+    worker=None, worker_args=(), mode=None, env=None, version=None,
+    startup_timeout_ms=30_000,
+) -> JobKind
+```
+
+约束与报文见 [worker-protocol.md](worker-protocol.md)。相关：
+
+- `unregister_job_kind(name) -> bool`
+- `get_job_kind(name) -> JobKind | None`
+- `list_job_kinds() -> list[str]`
+- `JobKind` 属性：`name`、`normalize`、`argv`、`worker`、`worker_args`、`mode`、`env`、`identity`、`max_output`、`startup_timeout_ms`
+
+## 存储 / 缓存 / 轨迹
+
+### `RunStore`
+
+```python
+RunStore(root, fsync=True)
+```
+
+属性：`root`、`state_path`、`steps_log_path`、`events_path`、`lock_path`、`fsync`。
+
+| 方法 | 行为 |
+|---|---|
+| `load() -> TaskState | None` | 按 [state-and-recovery.md](state-and-recovery.md) §5 恢复；无有效状态返回 `None` |
+| `save(state)` | 原子写 `state.json`；`key_scheme=2` 只写任务级字段（未 journal 的步骤先补写 journal） |
+| `append_step(name, entry, data_text=None)` | 追加 `steps.jsonl`；`fsync` 时每行 fsync；写失败抛 `OSError` |
+| `compact(state=None) -> dict` | 按 journal 每步最后一行原子重写 `steps.jsonl`；返回 `steps/before/after/compacted` |
+| `event(kind, **fields)` | 追加 `events.jsonl`（flush） |
+| `events() -> list[dict]` | 读取合法事件行（坏行跳过） |
+| `trim_events(keep_last=1000) -> dict` | 原子重写只保留最近 N 条；返回 `kept/removed/before/after` |
+| `acquire_lock(timeout=0.0)` / `release_lock()` | 单写者文件锁；占用超时抛 `RuntimeError` |
+| `close()` | 关闭 journal/events 句柄并释放锁 |
+
+### `TaskState` / `StepState`
+
+`TaskState` 字段见 [state-and-recovery.md](state-and-recovery.md) §2；`StepState` 字段：`key`、`ok`、`data`、`attempts`、`tokens`、`cost_si`、`error`、`ts`、`source`（`data_fp`、`_journaled` 为运行时/持久化扩展字段）。
+
+### `Cache`
+
+```python
+Cache(path, max_entries=None)
+```
+
+- `get(key)`（未命中返回 `None`）、`has(key)`、`put(key, value, tokens=0)`、`compact() -> dict`、`close()`、`stats() -> dict`。
+- JSONL 格式、FIFO 淘汰、墓碑、坏行跳过见 [state-and-recovery.md](state-and-recovery.md) §4。
+- 只有在 `Runner(cache_dir=<file>)` 且 `Step(cache=True)` 时才自动参与 Runner。
+
+### `Trace`
+
+```python
+Trace(path=None)
+```
+
+- `log(event, **fields)`：追加内存行，有 path 时写 JSONL；线程安全。
+- `summary() -> dict`：events/steps/retries/fallbacks/cache_hits/waits/failures。
+- `close()`；属性 `rows`（内存列表）。
+
+## CLI
+
+入口：`python -m taskflow` 或安装后的 `taskflow`。
+
+| 命令 | 说明 |
+|---|---|
+| `inspect <workdir> [--json]` | 只读查看状态、步骤、成本 |
+| `approve <workdir> --note "..."` | 批准 waiting 步骤（持 workdir 锁）；非 waiting 返回 1 |
+| `events <workdir> [--tail N] [--follow]` | 打印/跟踪事件；`--tail 0` 为全部，默认 20 |
+| `trim-events <workdir> --keep N` | 只保留最近 N 条事件（持锁） |
+| `compact <workdir>` | 压缩 `steps.jsonl`（持锁） |
+
+通用错误：workdir 不存在/非法 → 退出码 2；workdir 被占用 → 3。CLI 不执行步骤；继续执行需调用方的 `Runner.run()`。CLI 与 `Runner.approve` 同信任边界。
+
+## 小型组合示例
+
+```python
+from taskflow import Runner, Step, StepResult, GoScheduler, open_scheduler
+
+# 没有 Go 时自动回退 Python 保底
+sched = open_scheduler(go_bin="hybrid/bin/go_scheduler", workers=4)  # Windows: 路径加 .exe
+try:
+    steps = [
+        Step("a", lambda p: StepResult(data={"n": 1000}), needs=[]),
+        Step("b", None, needs=["a"], job={"kind": "primes", "n": 2000}),
+    ]
+    with_go_or_py = Runner(steps, "runs/demo", scheduler=sched, max_workers=2)
+    assert with_go_or_py.run().status == "done"
+finally:
+    sched.close()
+```
+
+工作示例见 [`examples/`](../examples/)；完整测试见 [`tests/`](../tests/)。
