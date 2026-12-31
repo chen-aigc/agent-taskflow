@@ -36,6 +36,16 @@ go test -C hybrid/go_scheduler -race -count=1 ./...
   - 无 GPU 环境：`tests/test_gpu_worker.py` 按依赖逐条 skip；无网络/无 CUDA 版 torch 时同样 skip
 - 常用定向测试：`pytest tests/test_runtime.py -q`（核心）、`test_control_cli.py`（超时/预算/回调/CLI）、`test_fault_injection.py`（损坏/写失败/崩溃/Go 被杀）、`test_gpu_worker.py`（CuPy/PyTorch CUDA，需 GPU venv）。
 
+### 推送前检查
+
+每次 `git push` 前在仓库根目录运行：
+
+```bash
+python scripts/prepush_check.py
+```
+
+脚本执行：git whitespace 检查（工作区/index/最近提交）、全部文档的本地链接与代码块配对检查、`pytest tests -q`、`go vet` + `go test`（本机有 Go 时；没有则跳过提示）。仅文档修改可快速跑 `--skip-tests`，但仍须检查链接/代码块，并在 push 后确认三平台 CI；检查未通过不推送。
+
 ## 3. 临时产物与工作区清理
 
 - **benchmarks**：`bench.py`、`hybrid_bench.py`、`hybrid_stress.py`、`hybrid_race_check.py`、`hybrid_soak.py`、`local_extreme.py` 在 `finally`/末尾用 `shutil.rmtree` 删除自己 `tempfile.mkdtemp` 创建的目录（前缀 `tf_*`）。
