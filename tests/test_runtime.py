@@ -911,12 +911,10 @@ def test_parallel_runs_concurrently_with_limit(tmp_path):
         return fn
 
     steps = [Step("s%d" % i, mk(i), needs=[]) for i in range(6)]
-    t0 = time.perf_counter()
     st = Runner(steps, tmp_path, max_workers=3).run()
-    dt = time.perf_counter() - t0
     assert st.status == STATUS_DONE
+    # 并发事实由 max_active 证明；不要用墙钟上限（Windows runner 负载高时会误报）
     assert 2 <= stat["max"] <= 3, "应真的并行，且不超过 max_workers=3"
-    assert dt < 0.6, "6×0.12s 串行需 0.72s；3 并发应明显更快"
 
 
 def test_parallel_dag_dependencies_and_join(tmp_path):
