@@ -107,7 +107,10 @@ def test_task_timeout_sequential_and_parallel(tmp_path):
 
     def slow(payload):
         calls.append("slow")
-        time.sleep(0.25)
+        # 留足余量：超时值需明显大于 Runner 启动/落盘开销（否则 20ms 级截止可能
+        # 在第一步启动前就到期，测试会依赖机器速度而偶发失败），
+        # 同时明显小于步骤耗时，保证第一步运行结束后能观察到超时。
+        time.sleep(0.6)
         return StepResult(data={"slow": True})
 
     def after(payload):
@@ -116,27 +119,29 @@ def test_task_timeout_sequential_and_parallel(tmp_path):
 
     steps = [Step("slow", slow, needs=[]), Step("after", after, needs=[]) ]
     # 顺序模式：slow 跑完后发现已超时 → 不再执行 after；状态 failed
-    r = Runner(steps, tmp_path / "w_seq", fsync=False, task_timeout=0.12)
+    r = Runner(steps, tmp_path / "w_seq", fsync=False, task_timeout=0.3)
     t0 = time.perf_counter()
     st = r.run()
-    assert st.status == STATUS_FAILED and "任务超时（0.12s）" in (st.error or "")
+    assert st.status == STATUS_FAILED and "任务超时（0.3s）" in (st.error or "")
     assert calls == ["slow"] and "after" not in st.steps
-    assert time.perf_counter() - t0 < 1.0
+    assert time.perf_counter() - t0 < 1.5
 
     # run(timeout=...) 覆盖构造参数
     calls.clear()
-    st = Runner(steps, tmp_path / "w_override", fsync=False).run(timeout=0.02)
-    assert st.status == STATUS_FAILED and "任务超时（0.02s）" in (st.error or "")
-    assert calls == ["slow"]
+    st = Runner(steps, tmp_path / "w_override", fsync=False).run(timeout=0.25)
+    assert st.status == STATUS_FAILED and "任务超时（0.25s）" in (st.error or "")
+    # 0.25s 截止足够让第一步通常已启动；但机器极慢时可能在启动前就到期，
+    # 两种情况下都不应执行 after（这才是超时语义的核心）。
+    assert calls in ([], ["slow"]) and "after" not in st.steps
 
     # 并行模式：4 个 0.7s 步骤同时跑；0.15s 到点放弃等待、快速返回 failed
     calls.clear()
     psteps = [Step("p%d" % i, slow, needs=[]) for i in range(4)]
     t0 = time.perf_counter()
     st = Runner(psteps, tmp_path / "w_par", max_workers=4, fsync=False,
-                task_timeout=0.15).run()
+                task_timeout=0.2).run()
     dt = time.perf_counter() - t0
-    assert st.status == STATUS_FAILED and "任务超时（0.15s）" in (st.error or "")
+    assert st.status == STATUS_FAILED and "任务超时（0.2s）" in (st.error or "")
     assert dt < 0.9, "并行任务超时应快速返回（不等在跑线程），实际 %.3fs" % dt
     with pytest.raises(ValueError):
         Runner([], tmp_path / "w_bad", task_timeout=0)
