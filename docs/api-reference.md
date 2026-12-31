@@ -81,7 +81,7 @@ Runner(
 | `max_workers` | 在途上限（Python + job）；`None` 时：有 job 步骤且传了 scheduler 用其 `workers`，否则 1 |
 | `scheduler` | `GoScheduler`/`PyScheduler` 或兼容对象；有 job 步骤且为 `None` 时自动创建 `PyScheduler` |
 | `on_event` | 可调用 `fn(name, fields)` 或 `None`；同步回调；异常被吞并写 trace |
-| `cost_budget_si` / `token_budget` | 非负整数或 `None`；步骤落盘后累计超限 → failed |
+| `cost_budget_si` / `token_budget` | 非负整数或 `None`；`run()` 开始前与每步落盘后检查累计值，超限 → failed；已超限时同一预算重跑仍 failed（不执行步骤），新建 Runner 提高预算后可恢复 |
 | `task_timeout` | 正数秒或 `None`；任务级 deadline；`run(timeout=)` 可覆盖 |
 
 初始化异常：`ValueError`/`TypeError`（步骤名/needs/job/回调/预算/超时/context 非法）；`job` 校验发生在 `Step` 构造时。
@@ -91,7 +91,7 @@ Runner(
 | 方法 | 行为 |
 |---|---|
 | `run(timeout=None) -> TaskState` | 获取 workdir 锁、重读状态、执行/继续任务；成功/等待/失败均返回 `TaskState`；锁与文件句柄在结束时释放/关闭。`timeout` 覆盖构造参数 |
-| `approve(note="") -> bool` | 仅 `status == "waiting"` 时返回 True：写 `approved_step`、`waiting_input={"approved": True, "note": note}`、状态改 `running`；否则返回 False。不执行步骤 |
+| `approve(note="") -> bool` | 获取 workdir 锁并重读磁盘状态；仅 `status == "waiting"` 时返回 True：写 `approved_step`、`waiting_input={"approved": True, "note": note}`、状态改 `running`；否则返回 False。不执行步骤。workdir 被占用时抛 `RuntimeError` |
 | `result_of(name)` | 返回该步骤 `data`；不存在返回 `None` |
 | `cost_summary() -> dict` | `{"tokens": int, "cost_si": int, "steps": int, "status": str}` |
 | 属性 `state` | 当前 `TaskState` |
@@ -166,7 +166,7 @@ RunStore(root, fsync=True)
 | 方法 | 行为 |
 |---|---|
 | `load() -> TaskState | None` | 按 [state-and-recovery.md](state-and-recovery.md) §5 恢复；无有效状态返回 `None` |
-| `save(state)` | 原子写 `state.json`；`key_scheme=2` 只写任务级字段（未 journal 的步骤先补写 journal） |
+| `save(state)` | 原子写 `state.json`；`key_scheme=2` 只写任务级字段（未 journal 的步骤先补写 journal），并先把 `tokens`/`cost_si` 从步骤重新汇总后写入 |
 | `append_step(name, entry, data_text=None)` | 追加 `steps.jsonl`；`fsync` 时每行 fsync；写失败抛 `OSError` |
 | `compact(state=None) -> dict` | 按 journal 每步最后一行原子重写 `steps.jsonl`；返回 `steps/before/after/compacted` |
 | `event(kind, **fields)` | 追加 `events.jsonl`（flush） |

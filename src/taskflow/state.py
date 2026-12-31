@@ -381,6 +381,10 @@ class RunStore:
                                json.dumps(state.to_dict(), ensure_ascii=False, indent=2),
                                fsync=self.fsync)
             return
+        # scheme=2 的步骤真源是 journal/内存；state.json 里的 tokens/cost_si 只是任务级汇总，
+        # 每次写盘时从步骤重新合计，避免出现「步骤已记账、state 仍是 0/旧值」。
+        state.tokens = state.total_tokens()
+        state.cost_si = state.total_cost_si()
         # 新格式（scheme=2）：手动构造的、还没进 journal 的步骤先补写（Runner 路径已自行 append_step）
         for name, entry in list((state.steps or {}).items()):
             if isinstance(entry, dict) and not entry.get("_journaled"):

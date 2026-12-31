@@ -118,7 +118,7 @@ Python 保底         无 Go / 不传 scheduler 时自动 PyScheduler：内置�
 Native worker       register_job_kind(name, normalize, argv|worker, mode, env, version)；oneshot argv 一行 JSON 或 daemon 热池（ready/run/result/shutdown，同 PID 复用）；硬超时杀进程树 + 输出上限 + env 注入；source=native:<kind>；缺二进制/超限/非 0 退出/非 JSON → 失败（可重试/降级）
 worker 身份           version 或 worker 二进制 sha256 前 16 位进入 key（native_identity）；换 worker/version → 重跑/缓存失效；未设身份的自定义 kind 与内置 key 不变
 任务超时/取消          task_timeout / run(timeout=)；到点停止提交新步骤 + Go 协议 cancel 取消在途 job；并行/混血在跑 Python 线程软放弃；顺序模式步骤间检查；error=任务超时（Ns）；同一调度器可继续用
-成本预算              token_budget / cost_budget_si；步骤落盘后累计超限 → failed（成本超预算：…），不再提交新步骤；在途 job 不追溯取消
+成本预算              token_budget / cost_budget_si；run 开始前与步骤落盘后检查累计，超限 → failed（成本超预算：…），不再提交新步骤；在途 job 不追溯取消；预算失败粘性，同预算重跑仍 failed
 事件回调              on_event(name, fields) 同步回调；异常被吞并写 trace（event_callback_error）；不改变 task 结果
 运维 CLI              inspect（只读）/ approve（持锁写批准；非 waiting 返回 1）/ events --tail/--follow / trim-events / compact；错误目录返回码 2
 故障恢复              state.json 损坏/删除 → 从 steps.jsonl 重放已完成步骤并按 key 跳过（不重复执行/扣费）；journal 坏行/半行/非法 UTF-8 跳过；写失败 fail-fast 抛 OSError；崩溃 worker 重起；kill Go 后新调度器续跑 native daemon 作业

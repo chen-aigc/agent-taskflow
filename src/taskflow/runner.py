@@ -301,6 +301,20 @@ class Runner:
             if _loaded is not None and not getattr(_loaded, "task_id", ""):
                 _loaded.task_id = self.task_id
             self.state = _loaded or TaskState(task_id=self.task_id)
+            # 预算具有粘性：上一轮已超限时（例如最后一次落盘后超限、再 run），
+            # 不能在重扫时跳过全部步骤并把任务标成 done；预算累计不会因重跑清零。
+            berr = self._budget_error(self.state)
+            if berr is not None:
+                st = self.state
+                st.status = STATUS_FAILED
+                st.error = berr
+                st.waiting_step = ""
+                st.approved_step = ""
+                st.waiting_input = {}
+                self.store.save(st)
+                self._emit("failed", task=st.task_id, error=berr)
+                self.trace.log("step_fail", error=berr)
+                return st
             if self._has_jobs:
                 if self.scheduler is not None:
                     return self._run_hybrid_locked()
@@ -1201,18 +1215,29 @@ class Runner:
     # ---------------- 人工介入 ----------------
     def approve(self, note=""):
         """人工确认：清掉 waiting，让下一次 run() 从该步继续。"""
-        st = self.state
-        if st.status != STATUS_WAITING:
-            return False
-        step_name = st.waiting_step       # 先记住：下面清空后事件/轨迹还要写它
-        st.status = STATUS_RUNNING
-        st.waiting_step = ""
-        st.approved_step = step_name
-        st.waiting_input = {**st.waiting_input, "approved": True, "note": note}
-        self.store.save(st)
-        self._emit("approve", task=st.task_id, step=step_name, note=note)
-        self.trace.log("approve", step=step_name, note=note)
-        return True
+        # 与 CLI approve 一样先拿单写者锁并重读磁盘：调用方手里的 Runner 可能是在
+        # 任务进入 waiting 之前构造的（state 已过期）；外部进程也可能刚更新过状态。
+        self.store.acquire_lock(self.lock_timeout)
+        try:
+            loaded = self.store.load()
+            if loaded is not None and not getattr(loaded, "task_id", ""):
+                loaded.task_id = self.task_id
+            if loaded is not None:
+                self.state = loaded
+            st = self.state
+            if st.status != STATUS_WAITING:
+                return False
+            step_name = st.waiting_step       # 先记住：下面清空后事件/轨迹还要写它
+            st.status = STATUS_RUNNING
+            st.waiting_step = ""
+            st.approved_step = step_name
+            st.waiting_input = {**st.waiting_input, "approved": True, "note": note}
+            self.store.save(st)
+            self._emit("approve", task=st.task_id, step=step_name, note=note)
+            self.trace.log("approve", step=step_name, note=note)
+            return True
+        finally:
+            self.store.release_lock()
 
     # ---------------- 内部 ----------------
     @staticmethod

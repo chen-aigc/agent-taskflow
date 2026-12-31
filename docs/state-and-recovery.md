@@ -47,7 +47,7 @@
 | `waiting_step` | str | 正在等待人工确认的步骤名 |
 | `approved_step` | str | 最近被批准、尚待执行的步骤名（批准只对该步生效） |
 | `waiting_input` | object | 等待/批准时保存的附加输入；`approve()` 写入 `approved=True`、`note` |
-| `tokens` / `cost_si` | int | 任务级累计展示字段；步骤条目中的值才是逐步骤权威记录 |
+| `tokens` / `cost_si` | int | 任务级累计；`RunStore.save()` 在 `key_scheme=2` 时从步骤重新汇总写入（与步骤条目一致）；逐步骤权威记录仍在步骤条目中 |
 | `error` | str | 任务失败/超时/预算错误信息 |
 | `created` / `updated` | float | Unix 时间戳 |
 | `key_scheme` | int | `2` = 当前格式；`1` = 旧格式（步骤数据内联在 state.json） |

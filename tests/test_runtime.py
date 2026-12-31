@@ -130,6 +130,16 @@ def test_runner_human_in_the_loop(tmp_path):
     assert st2.status == STATUS_DONE
     assert st2.steps["confirm"]["data"] == "approved-ok"
 
+    # 在 waiting 之前构造的 Runner，内存状态已过期；approve() 必须重新读盘并持锁，
+    # 不能因为本地 state 还是 pending 而静默返回 False。
+    stale_dir = tmp_path / "stale_approve"
+    waiting_runner = Runner([Step("confirm", needs_approval)], stale_dir)
+    stale_runner = Runner([Step("confirm", needs_approval)], stale_dir)
+    assert waiting_runner.run().status == STATUS_WAITING
+    assert stale_runner.approve("同意") is True
+    st_stale = stale_runner.run()
+    assert st_stale.status == STATUS_DONE and st_stale.steps["confirm"]["data"] == "approved-ok"
+
 
 def test_runner_crash_then_resume(tmp_path):
     """模拟「第一步完成后进程崩溃」：新 Runner 应从第二步继续，不重跑第一步。"""

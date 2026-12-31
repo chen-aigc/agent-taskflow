@@ -2,6 +2,13 @@
 
 本项目遵循「一个版本一个可验证主题」：每个版本都有对应测试、实测数据与边界说明；数字/复现方式见 `README.md`、`docs/performance.md`、`docs/security.md`。
 
+## 未发布（main 内核审查修复）
+
+- **预算失败粘性**：`Runner.run()` 在调度前先检查已累计的 `tokens`/`cost_si`；已超预算时直接 `failed`，不再重扫跳过全部步骤后误标 `done`。同一预算重跑仍失败；新建 Runner 提高预算后可恢复。覆盖顺序与并行模式（`tests/test_control_cli.py` 现有预算测试扩展）。
+- **`Runner.approve()` 并发/过期状态**：改为获取 workdir 单写者锁并重读磁盘状态后再判断/写入；避免在 waiting 之前构造的 Runner 使用旧 state 静默返回 False，或与其他写者竞争覆盖状态。回归断言并入 `test_runtime.py::test_runner_human_in_the_loop`。
+- **`state.json` 汇总字段**：`RunStore.save()` 在 `key_scheme=2` 时把 `tokens`/`cost_si` 从步骤重新汇总后写入，修复任务级字段长期为 0/旧值的问题。
+- 文档同步：architecture / api-reference / state-and-recovery / design / hybrid / security 更新相应语义。
+
 ## v0.15.0（2026-12-31）CUDA C++ worker 真机验证 + ASan/UBSan 补验证
 
 - **CUDA C++ worker 真机通过**：新增 `hybrid/cpp/cuda_worker.cu`（常驻 daemon，int64 `atomicAdd` GPU kernel，`ready` 前最小 kernel 预热）与 `examples/cuda_worker_demo.py`（注册 `cuda_sum_sq`，Go 池 / Python 保底）。Docker Desktop Linux 容器（Docker `--gpus all` 透传 RTX 3060；Debian `nvidia-cuda-toolkit` 12.4.131 + g++-13）编译运行：直接协议 `sum_sq` 正确、坏 mode 后 worker 可复用；经 **PyScheduler 0.546s / Go 池 0.492s**，`g1=333332833333500000`、`g2=333333833333500000`、`backend=cuda-cpp`、`device=NVIDIA GeForce RTX 3060 Laptop GPU`、`source=native:cuda_sum_sq`，幂等复跑提交 0。

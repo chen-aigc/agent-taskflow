@@ -91,6 +91,32 @@ def test_cost_and_token_budget(tmp_path):
     st = Runner([mk("a", 60, 0), mk("b", 40, 0)], tmp_path / "w_ok", fsync=False,
                 token_budget=100).run()
     assert st.status == STATUS_DONE and ran == ["a", "b"]
+    # state.json 的任务级汇总应与步骤合计一致（不是 0 或旧值）
+    saved = json.loads((tmp_path / "w_ok" / "state.json").read_text(encoding="utf-8"))
+    assert saved["tokens"] == 100 and saved["cost_si"] == 0
+
+    # 预算失败具有粘性：同一 Runner 重跑不能把已超限任务跳过成 done
+    wd_sticky = tmp_path / "w_sticky"
+    r_sticky = Runner([mk("only", 60, 0)], wd_sticky, fsync=False, token_budget=50)
+    st1 = r_sticky.run()
+    assert st1.status == STATUS_FAILED and "成本超预算：tokens 60 > 50" in st1.error
+    ran.clear()
+    st2 = r_sticky.run()
+    assert st2.status == STATUS_FAILED and "成本超预算：tokens 60 > 50" in st2.error
+    assert ran == [], "已超预算任务重跑不应执行/跳过步骤后变成 done"
+    # 放宽预算（新建 Runner）后可恢复，已成功步骤按 key 跳过；预算栏位随新上限生效
+    st3 = Runner([mk("only", 60, 0)], wd_sticky, fsync=False, token_budget=100).run()
+    assert st3.status == STATUS_DONE and ran == []
+
+    # 并行模式同样在调度前检查预算（不能先启动一批步骤再说）
+    ran.clear()
+    wd_par = tmp_path / "w_par_budget"
+    r_par = Runner([mk("only", 60, 0)], wd_par, fsync=False, token_budget=50, max_workers=2)
+    assert r_par.run().status == STATUS_FAILED
+    ran.clear()
+    st_par = r_par.run()
+    assert st_par.status == STATUS_FAILED and "成本超预算：tokens 60 > 50" in st_par.error
+    assert ran == []
 
     for bad in (-1, True, 1.5, "10"):
         with pytest.raises(ValueError):

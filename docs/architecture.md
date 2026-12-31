@@ -147,7 +147,7 @@ waiting 必须先 approve() 再 run()；未批准直接 run() 返回 waiting（s
 - `run()` 开始前获取 workdir 独占锁（`.lock`）；`lock_timeout` 控制重试等待；拿锁后重新从磁盘加载最新状态。
 - `run()` 从 `done` 再次调用时清空 cursor/批准状态，从 0 重扫；已完成步骤靠 key 跳过，新增步骤继续执行。
 - `waiting` 状态下未 `approve()` 直接 `run()`：只记录 `still_waiting` trace 并返回原状态，不执行。
-- `approve(note="")`：仅当 `status == waiting` 时生效；将 `waiting_step` 的记录转为 `approved_step`，在 `waiting_input` 写入 `approved=True`、`note`，并把任务状态改回 `running`；不执行步骤，需要下一次 `run()`。
+- `approve(note="")`：先获取 workdir 单写者锁并重读磁盘状态（避免调用方持有的 Runner 状态过期），仅当 `status == waiting` 时生效；将 `waiting_step` 的记录转为 `approved_step`，在 `waiting_input` 写入 `approved=True`、`note`，并把任务状态改回 `running`；不执行步骤，需要下一次 `run()`；返回后释放锁。
 - 批准只对下一步中被批准的那个步骤生效；该步骤完成/失败/再次 WAITING 后清除。
 - CLI `approve` 与 `Runner.approve` 同信任边界（workdir 写权限），只是多了单写者锁和状态检查。
 
@@ -156,7 +156,7 @@ waiting 必须先 approve() 再 run()；未批准直接 run() 返回 waiting（s
 | 机制 | 行为 |
 |---|---|
 | `Runner(task_timeout=秒)` / `run(timeout=秒)` | 到 deadline 后停止提交新步骤；取消在途 job（`scheduler.cancel(job_id)`）；结束状态 `failed`，`error="任务超时（Ns）"`；`run(timeout=)` 覆盖构造参数；同一 scheduler 之后仍可复用 |
-| `token_budget` / `cost_budget_si` | 每步落盘后检查累计值；超限即 `failed`（`成本超预算：...`）并停止提交新步骤；不追溯取消在途步骤 |
+| `token_budget` / `cost_budget_si` | `run()` 开始前与每步落盘后都检查累计值；超限即 `failed`（`成本超预算：...`）并停止提交新步骤；不追溯取消在途步骤。预算失败具有粘性：同一预算再次 `run()` 仍直接 failed，不会把已超限任务跳过步骤后标成 done；只有新建 Runner 提高预算才可继续 |
 | `on_event=fn` | `fn(name, fields)` 同步调用；事件同时追加到 `events.jsonl`；回调异常被吞并写入 trace `event_callback_error`，不影响任务 |
 | `Step(timeout=秒)` | Python：软超时（抛 `TimeoutError`，后台线程可能继续运行）；job：传 `timeout_ms`，调度器硬超时/杀进程树 |
 | 并行任务超时 | 在跑 Python 线程软放弃（`shutdown(wait=False, cancel_futures=True)`）；顺序模式只在步骤之间检查 deadline |
