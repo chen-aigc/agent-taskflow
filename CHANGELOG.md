@@ -2,6 +2,15 @@
 
 本项目遵循「一个版本一个可验证主题」：每个版本都有对应测试、实测数据与边界说明；数字/复现方式见 `README.md`、`docs/performance.md`、`docs/security.md`。
 
+## v0.14.0（2026-12-31）PyTorch CUDA 真机验证 + 全量验证报告
+
+- **PyTorch CUDA 后端真机通过**：独立 GPU venv 安装 `torch 2.9.1+cu126`（`torch.version.cuda == 12.6`；wheel 2584.5MB，SHA-256 `f2f1c68c...` 校验通过）；`torch.cuda.is_available()==True`，设备 RTX 3060 Laptop GPU。直接计算 `sum(x*x)=333332833333500000`、`1024×1024 ones matmul=1073741824.0`；`gpu_worker_demo.py --device cuda --backend torch` → Go 池 **2.259s** / Python 保底 **2.238s**，结果正确、幂等复跑 0 提交。
+- **GPU 测试扩到 5 条**：`tests/test_gpu_worker.py` 增加 PyTorch CUDA 的 Go 池/Python 保底端到端 2 条，并把跳过粒度改为按依赖各自 skip（没装 CuPy 不会连累 PyTorch 用例，反之亦然）。GPU venv 全量 `120 passed + 1 skipped`（5 条 GPU 全过）；主环境 `115 passed + 6 skipped`；CI 无 GPU 时 Linux `116 passed + 5 skipped` / Windows `115 passed + 6 skipped` / macOS `116 passed + 5 skipped`。测试函数总数 **121**；源码仍约 3,643 行。
+- **全量验证报告**：新增 `docs/verification.md`，记录本机所有可执行验证——pytest（主环境 115 passed + 6 skipped；GPU venv 全量 120 passed + 1 skipped）、Go vet/test/race/fuzz（480 作业 race soak 0 race）、C++ fuzz（236 例 bad=0）+ 加固构建（136 例 bad=0）、全部示例、CLI、wheel 全新 venv、bench/hybrid_bench/local_extreme（7/7）、hybrid_stress、security probe、当前代码 2+2 分钟浸泡（主：1,170 周期 / 23,551 步 / 0 失败；chaos：920 周期 / 18,313 步 / 0 失败、30/30 kill Go 恢复）以及 CuPy/PyTorch 两个 GPU 后端。
+- **文档**：`docs/gpu_verification.md` 更新为双后端（CuPy + PyTorch CUDA），README / design / hybrid / performance / security / 两张架构图同步到 v0.14.0。
+- **CI / 发布**：v0.14.0 run `52939769943` 三平台全绿；v0.13.0 main run `52934114429` 全绿；`agent_taskflow-0.14.0-py3-none-any.whl`（72,839 字节）在全新 venv 安装后运行、CLI、inspect 均通过。
+- **本机无法验证（如实）**：ASan/UBSan 二进制（MSYS 工具链缺 libubsan/libasan，Linux CI 覆盖）；nvcc 编译的 `.cu`（本机无 CUDA Toolkit/nvcc）；24 小时长稳未跑。
+
 ## v0.13.0（2026-12-31）GPU 真机验证（CuPy 后端，无需 nvcc）
 
 - **本机 GPU 真机跑通**：NVIDIA RTX 3060 Laptop（驱动 616.56 / CUDA UMD 13.4）上用独立 venv 装 `cupy-cuda12x 14.3.0` + `nvidia-cuda-nvrtc-cu12 12.9.86` + `nvidia-cuda-runtime-cu12 12.9.79` + `nvidia-cublas-cu12 12.9.2.10`（不需要 CUDA Toolkit/nvcc，不替换主环境 CPU 版 torch）。之前只装 `cupy-cuda12x` 时能识别 GPU 但首次 kernel 编译缺 `nvrtc64_120_0.dll`；补 NVRTC/runtime 后逐元素/规约可用，再补 cuBLAS 后 matmul 可用。
