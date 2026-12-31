@@ -8,7 +8,8 @@
 - **成本预算**：`Runner(token_budget=..., cost_budget_si=...)`，步骤落盘后累计超限即 `failed`（`成本超预算：tokens X > Y` / `cost_si X > Y`）并停止提交新步骤；不追溯取消在途 job。
 - **事件回调**：`Runner(on_event=fn)`，`fn(name, fields)` 同步收到 `run_start/step_ok/wait/retry/fallback/done/failed` 等；回调异常被吞并写 trace（`event_callback_error`）。
 - **运维 CLI**：`python -m taskflow` / `taskflow`（console script）：`inspect [--json]`（只读）、`approve --note`（持 workdir 锁）、`events [--tail N] [--follow]`、`trim-events --keep N`、`compact`。不执行步骤代码；错误目录退出码 2、workdir 被占用退出码 3、非 waiting 的 approve 返回 1。
-- 测试 111 条（+5 `tests/test_control_cli.py`）；Go 7 Test（取消用例并入 `TestRunJobTimeouts`）+ 2 Fuzz；源码约 3,609 行；CI 矩阵扩展到 Linux / Windows / macOS（Linux 保留 race/fuzz/sanitizer/fuzz 与 race soak）。
+- 测试 111 条（+5 `tests/test_control_cli.py`）；Go 7 Test（取消用例并入 `TestRunJobTimeouts`）+ 2 Fuzz；源码约 3,609 行；CI 矩阵扩展到 Linux / Windows / macOS（Linux 保留 race/fuzz/sanitizer/fuzz 与 race soak）——run `52925468191` 三平台全绿（Linux 111 passed / Windows 110 passed + 1 skipped / macOS 111 passed；CLI smoke 三平台通过）。
+- 发布验证：`pip wheel .` 构建 `agent_taskflow-0.11.0-py3-none-any.whl`，在全新 venv `pip install --no-index --no-deps` 后 `taskflow --help` / `python -m taskflow --help` / 运行任务 / `taskflow inspect --json` 均通过；修复 Windows 非 UTF-8 代码页下 CLI 打印中文帮助抛 `UnicodeEncodeError`（`reconfigure(errors="replace")` + `examples/cli_smoke.py`）。
 
 ## v0.10.0（2026-12-31）常驻 native worker 热池
 

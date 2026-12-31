@@ -119,9 +119,11 @@
 5. 本地定时/长跑 soak 建议独立于 push CI（当前 8 分钟主 + 2 分钟 chaos 为本地实测；24h 长稳需按目标 OS/真实负载另跑）。
 6. CI 已固定 actions 到 commit SHA；Go/C++ 工具链/本机二进制来自可信来源。
 
-## 五、Linux CI / Go race / fuzz / C++ sanitizer（v0.11.0）
+## 五、CI 矩阵 / Go race / fuzz / C++ sanitizer（v0.11.0）
 
-`ubuntu-latest` CI 步骤：
+**CI 矩阵**（run `52925468191`，2026-12-31）：Linux（全量 111 passed；下表的 race/fuzz/sanitizer/race soak 与标注步骤）、Windows（110 passed + 1 skipped；Go 单测、pytest、CLI smoke）、macOS（111 passed；同 Windows）**三个平台全部通过**；race/fuzz/sanitizer 仅在 Linux 运行（Windows 无 gcc/race 依赖；macOS 无 g++ 时 C++ 参考 worker 用 `c++`/clang 由测试 fixture 编译）。
+
+`ubuntu-latest` 主要步骤：
 
 | 步骤 | 内容 | 结果 |
 |---|---|---|

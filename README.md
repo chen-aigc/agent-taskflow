@@ -336,7 +336,7 @@ python -m pytest tests -q      # Linux 111 passed；Windows 110 passed + 1 skipp
 
 > 期望值对拍：`hash_small=4ce4713a407b2125`、`hash_big=58c16223072b1225`、`primes(1M)=78498`；每次恢复后 `recovered_chaos` 都等于 `chaos_cycles`。
 
-> 说明：以上 Go/soak/极限数字是 `fsync=False`、单机 Windows（16 核、Python 3.12）的快速档结果；`fsync=True` 默认档仍以每步落盘为主。Python 步骤 `timeout` 是软超时；Go 内置 job / native worker 才是硬超时。完整分析/边界见 `docs/performance.md`、`docs/security.md`。CI 的 Linux 结果：Go 单测（`-race`，7 Test + 2 Fuzz）+ FuzzHash/FuzzPrimes 各 5s、随机 race 浸泡（480 作业）、C++ ASan/UBSan + GLIBCXX 加固构建 + 各 200 例参数 fuzz、全量 111 测试；详见 `docs/security.md`。
+> 说明：以上 Go/soak/极限数字是 `fsync=False`、单机 Windows（16 核、Python 3.12）的快速档结果；`fsync=True` 默认档仍以每步落盘为主。Python 步骤 `timeout` 是软超时；Go 内置 job / native worker 才是硬超时。完整分析/边界见 `docs/performance.md`、`docs/security.md`。CI 矩阵（2026-12-31，run `52925468191`）：**Linux**（全量 111 passed；Go `-race` 7 Test + 2 Fuzz + FuzzHash/FuzzPrimes 各 5s + 随机 race 浸泡 480 作业 + C++ ASan/UBSan 与 GLIBCXX 加固构建各 200 例参数 fuzz + CLI smoke）、**Windows**（110 passed + 1 skipped；Go 单测 + pytest + CLI smoke）、**macOS**（111 passed；同 Windows）均通过；详见 `docs/security.md`。
 
 ## 状态机
 
@@ -453,7 +453,8 @@ taskflow/
 
 ## 备注
 
-- 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`。
+- 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`；安装后提供 `taskflow` console script（也支持 `python -m taskflow`）。
+- 发布验证（v0.11.0）：`pip wheel .` 构建 `agent_taskflow-0.11.0-py3-none-any.whl` → 全新 venv 里 `pip install --no-index --no-deps` 安装 → `taskflow --help` / `python -m taskflow --help` / 运行任务 / `taskflow inspect --json` 均通过；CI 矩阵 Linux/Windows/macOS 全绿；更新记录见 [CHANGELOG.md](CHANGELOG.md)。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
 - 状态格式（v0.11.0）：`state.json` 只放任务级字段（`key_scheme: 2`）；步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；旧任务（无 `key_scheme`）保持兼容；Step 支持 `needs/job/timeout/retry_*/version`；job 执行 = Go 内置（`primes/hash/sleep`）+ 代码级注册的 native worker（C++/CUDA/GPU 等；一次性 argv → 一行 JSON 或常驻 daemon JSON Lines 热池；`env`/`version`/二进制指纹进 key；超时杀进程树）+ Python 保底；运行控制：`task_timeout`/`run(timeout)` + 协议 `cancel`、`token_budget`/`cost_budget_si`、`on_event`；运维 CLI：`python -m taskflow inspect/approve/events/trim-events/compact`；Linux CI 含 Go 单测(race)/fuzz/race soak、C++ ASan/UBSan+加固 fuzz 与 111 测试。
 - 许可：MIT。
