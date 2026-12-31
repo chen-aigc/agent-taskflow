@@ -258,6 +258,13 @@ def build_parser():
 
 
 def main(argv=None):
+    # Windows 非中文代码页（如 cp1252）控制台/管道写中文会抛 UnicodeEncodeError；
+    # 让 CLI 的输出永不因编码崩掉（不可编码字符替换为 ?），退出码保持正常。
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
     ap = build_parser()
     args = ap.parse_args(argv)
     return args.func(args)

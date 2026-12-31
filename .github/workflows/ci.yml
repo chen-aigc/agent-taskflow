@@ -94,6 +94,4 @@ jobs:
         if: runner.os != 'Linux'
         run: python -m pytest -q --tb=short
       - name: CLI smoke (installed console script)
-        run: |
-          taskflow --help
-          python -m taskflow --help
+        run: python examples/cli_smoke.py
