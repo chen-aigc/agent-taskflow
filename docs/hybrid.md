@@ -338,6 +338,7 @@ hybrid/go_scheduler/proc_windows.go / proc_unix.go   进程树回收（taskkill 
 hybrid/go_scheduler/main_test.go  7 个单测（含 TestRunJobDaemon）+ 2 个 Fuzz（FuzzHash/FuzzPrimes）
 hybrid/go_scheduler/go.mod
 hybrid/cpp/cpu_worker.cpp         C++ 参考 native worker（一次性 primes/hash/sleep + --daemon 常驻协议；CUDA/GPU 同一契约）
+hybrid/cpp/cuda_worker.cu         CUDA C++ 参考 worker（daemon；nvcc 12.4 编译；int64 GPU kernel sum_sq；ready 前预热）
 hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有 g++ 时；产物 hybrid/bin/，gitignore）
 src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 300 行）
 src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 312 行）
@@ -359,7 +360,7 @@ benchmarks/hybrid_stress.py       压力（吞吐/CPU/大 DAG/超时风暴/长�
 benchmarks/hybrid_race_check.py   Go -race 随机并发浸泡
 benchmarks/hybrid_cpp_fuzz.py     C++ 参考 worker 参数 fuzz（可配 ASan/UBSan）
 benchmarks/hybrid_security_probe.py 信任边界 PoC（审批/journal/cache 伪造、硬链接、锁、超大步骤名）
-benchmarks/hybrid_soak.py         持续浸泡（8 分钟主 + 2 分钟 chaos；结果 JSON 见 docs/）
+benchmarks/hybrid_soak.py         可配置时长持续浸泡（12+2 分钟长稳结果见 docs/hybrid_soak_long_results.json）
 benchmarks/local_extreme.py       本地极限（10 万步/深链/宽 DAG/大结果/Go 高吞吐）
 docs/hybrid_stress_results.json   Go 压力结果
 docs/hybrid_security_results.json 信任边界探针结果

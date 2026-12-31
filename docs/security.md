@@ -199,5 +199,7 @@ hybrid/go_scheduler/daemon.go      native daemon 热池（ready/spawn/复用/丢
 hybrid/go_scheduler/proc_windows.go / proc_unix.go   进程树回收（taskkill /T /F / POSIX 进程组）
 hybrid/go_scheduler/main_test.go   7 个单测（含 TestRunJobDaemon）+ FuzzHash/FuzzPrimes
 hybrid/cpp/cpu_worker.cpp          C++ 参考 native worker（primes/hash；CUDA/GPU 同一契约）
+hybrid/cpp/cuda_worker.cu          CUDA C++ 参考 worker（daemon；nvcc 编译；GPU 真机验证）
+examples/cuda_worker_demo.py       CUDA C++ worker 注册/运行/幂等演示
 .github/workflows/ci.yml           CI 矩阵 Linux/Windows/macOS（Linux：Go vet/单测 race/fuzz/race soak + C++ ASan/UBSan+加固 fuzz；三平台：pytest + CLI smoke；121 测例（5 条 GPU 用例无卡/无依赖时各自 skip）；actions 固定 SHA）
 ```

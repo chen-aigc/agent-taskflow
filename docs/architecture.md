@@ -140,7 +140,8 @@ ctx_fp = fingerprint({"context": context})
 pending --run()--> running --全部步骤完成--> done
                        |-- 步骤失败且无法降级 --> failed --run()--> 重试该步骤
                        |-- 步骤返回 WAITING --> waiting --approve()--> running --run()--> ...
-done/failed/waiting 再次 run()：从 0 重扫，按 key 跳过已完成步骤
+done/failed 再次 run()：从 0 重扫，按 key 跳过已完成步骤
+waiting 必须先 approve() 再 run()；未批准直接 run() 返回 waiting（still_waiting），不执行
 ```
 
 - `run()` 开始前获取 workdir 独占锁（`.lock`）；`lock_timeout` 控制重试等待；拿锁后重新从磁盘加载最新状态。

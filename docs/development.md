@@ -29,7 +29,7 @@ go test -C hybrid/go_scheduler -count=1 ./...
 go test -C hybrid/go_scheduler -race -count=1 ./...
 ```
 
-- 测试临时目录：pytest 使用 `tmp_path`；`pyproject.toml` 设置了 `tmp_path_retention_policy = "none"`，会话结束后清理，不保留 `pytest-of-*`。
+- 测试临时目录：pytest 使用 `tmp_path`；`pyproject.toml` 设置了 `tmp_path_retention_policy = "none"`，会话结束后清理各测试的临时子目录；pytest 可能留下空的 `pytest-of-*` 根目录，可直接删除。
 - 测试矩阵与步骤见 `.github/workflows/ci.yml`：
   - Linux：Go vet / `-race` 单测 / fuzz / race soak / C++ ASan+UBSan + 加固 fuzz / pytest / CLI smoke
   - Windows、macOS：Go vet、Go 单测、pytest、CLI smoke
