@@ -31,9 +31,12 @@ def test_state_atomic_roundtrip(tmp_path):
     loaded = store.load()
     assert loaded.task_id == "t1"
     assert loaded.steps["a"]["data"] == {"x": 1}
-    # 坏文件不应抛异常（当作没有状态）
+    # 坏 state.json 不应抛异常：从 steps.jsonl journal 恢复已完成步骤（不丢结果）
     store.state_path.write_text("{broken", encoding="utf-8")
-    assert store.load() is None
+    recovered = store.load()
+    assert recovered is not None and recovered.key_scheme == 2
+    assert recovered.steps["a"]["data"] == {"x": 1}
+    # 没有 journal 时坏 state 才当作没有状态（见 test_state_wrong_types_do_not_crash_runner 第一轮）
 
 
 def test_runner_runs_steps_in_order(tmp_path):
@@ -262,12 +265,16 @@ def test_approval_clears_after_failure(tmp_path):
 
 def test_state_wrong_types_do_not_crash_runner(tmp_path):
     store = RunStore(tmp_path)
-    for raw in ({"cursor": "abc"}, {"steps": []}, {"status": "weird"}, {"waiting_input": []}):
+    for i, raw in enumerate(({"cursor": "abc"}, {"steps": []}, {"status": "weird"}, {"waiting_input": []})):
         store.state_path.write_text(json.dumps(raw), encoding="utf-8")
-        assert store.load() is None, raw
+        if i == 0:
+            assert store.load() is None, raw          # 没有 journal：坏 state 当无状态
+        else:
+            rec = store.load()                        # 有 journal：从 journal 恢复已完成步骤
+            assert rec is not None and rec.steps["a"]["ok"] is True, raw
         calls = []
         st = Runner([Step("a", lambda p: calls.append(1) or StepResult(data=1))], tmp_path).run()
-        assert st.status == STATUS_DONE and calls == [1]
+        assert st.status == STATUS_DONE and calls == ([] if i > 0 else [1])
 
 
 def test_state_unknown_field_is_ignored_not_reset(tmp_path):

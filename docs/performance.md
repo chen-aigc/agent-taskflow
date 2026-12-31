@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.11.0（上一行全部 + 运行级控制（task_timeout/run(timeout) 取消在途 job、token/cost 预算、on_event 回调）+ 运维 CLI（inspect/approve/events/trim-events/compact）；性能/基准数字沿用 v0.10.0 实测），见 `docs/hybrid.md`、`docs/security.md`）
+> 优化：v0.12.0（上一行全部 + 故障注入与恢复（state.json 丢失从 journal 重放已完成步骤、写失败 fail-fast、worker 崩溃风暴、kill Go 续跑 native daemon）+ 长稳浸泡补充（12 分钟主 + 2 分钟 chaos）；吞吐/基准数字沿用 v0.10.0 实测），见 `docs/hybrid.md`、`docs/security.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 
@@ -188,6 +188,15 @@
 - 期望值对拍：`hash_small=4ce4713a407b2125`、`hash_big=58c16223072b1225`、`primes(1M)=78498`。结果 JSON：`docs/hybrid_soak_results.json`、`docs/hybrid_soak_chaos_results.json`。
 
 限制：单机 Windows、workers=8、作业规模偏小、fsync 仅约 1/20 周期；未覆盖磁盘满/断电/权限错误/Python 被杀/24h 长稳；不是生产级 24h soak。
+
+### 长稳补充（v0.12.0，2026-12-31，本机 16 核；期间同机有少量编辑/构建操作）
+
+| 浸泡 | 周期 | 步 / 作业 | 结果 |
+|---|---|---|---|
+| **12 分钟主浸泡**（workers=8，seed=20261231，gate-every 7，chaos-every 2000，fsync-every 20） | 7,393（normal 7,390 / waiting 1,056 / chaos 3） | 148,892 步 / 118,300 个 Go 作业 | **0 失败**；kill Go 3/3 恢复；缓存命中 7,389；206.78 步/秒；周期 p50 78.0ms / p95 170.6ms / max 858.9ms / avg 95.4ms；Go RSS 6.4→12.1MB（峰 13.2）；Python 25.9→26.1MB（峰 26.7）；线程 4–7 |
+| **2 分钟高频 chaos**（workers=8，seed=99，gate-every 5，chaos-every 30，fsync-every 10） | 933（normal 902 / waiting 155 / chaos 31） | 18,567 步 / 15,052 个 Go 作业 | **0 失败**；**kill Go 31/31 恢复**；缓存命中 901；154.68 步/秒；周期 p50 82.6ms / p95 235.9ms / max 861.6ms / avg 123.9ms；Go RSS 6.3→10.8MB（峰 10.9）；Python 24.3→24.7MB；线程 2–7 |
+
+结果：`docs/hybrid_soak_long_results.json`、`docs/hybrid_soak_long_chaos_results.json`。仍为单机本地长跑（12+2 分钟），不是 24h；断电/磁盘满/权限错误未做长跑故障注入。
 
 ## 五·十、本地极限基准（v0.7.0，2026-12-31，本机 16 核）
 

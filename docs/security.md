@@ -1,4 +1,4 @@
-# 安全测试报告（taskflow 单机版，v0.11.0）
+# 安全测试报告（taskflow 单机版，v0.12.0）
 
 > 日期：2026-12-31 · 范围：`feat/hybrid-go-cpp` 分支（Python 编排 + Go 并发池 + 内置 Go/Python 算子 + **代码级注册的 native worker（C++ / CUDA / GPU / 任意可执行）**）。测试仅在本机对本人仓库进行，未对任何外部系统做探测。
 
@@ -6,7 +6,7 @@
 
 | 项 | 结果 |
 |---|---|
-| 自动化测试 | Python 全量 **111 条**（Linux CI 111 passed；Windows 110 passed + 1 skipped：POSIX 锁边界）；安全回归 `tests/test_hybrid_security.py` **9 条**；本地增强 `tests/test_local_extreme.py` 6 条；Python 保底 `tests/test_py_fallback.py` **8 条**；native worker `tests/test_native_jobs.py` **7 条**；常驻热池 `tests/test_daemon_native.py` **8 条**；运行控制/CLI `tests/test_control_cli.py` **5 条** |
+| 自动化测试 | Python 全量 **116 条**（Linux CI 116 passed；Windows 115 passed + 1 skipped：POSIX 锁边界）；安全回归 `tests/test_hybrid_security.py` **9 条**；本地增强 `tests/test_local_extreme.py` 6 条；Python 保底 `tests/test_py_fallback.py` **8 条**；native worker `tests/test_native_jobs.py` **7 条**；常驻热池 `tests/test_daemon_native.py` **8 条**；运行控制/CLI `tests/test_control_cli.py` **5 条**；故障注入 `tests/test_fault_injection.py` **5 条** |
 | Go 侧 | 7 个单测（含 TestRunJobDaemon）+ 2 个 fuzz（FuzzHash/FuzzPrimes）；`go vet`、`go test -race`、race 随机浸泡（3 轮×160 作业，0 DATA RACE）、Fuzz 各 5s 均通过 |
 | C++ 侧 | `hybrid/cpp/cpu_worker.cpp`（参考 native worker）：本地 `hybrid_cpp_fuzz.py` 96 例（bad=0）；CI 跑 ASan/UBSan 参数 fuzz 200 例 + GLIBCXX 加固构建 fuzz 200 例 |
 | 输入面 | 内置 job 白名单（多余 `bin/args/cmd/shell` 丢弃）、类型/范围校验、分发再校验；自定义 kind 由注册的 `normalize` 校验、`argv` 分发时重新构造、`argv[0]` 必须存在、NUL 拒绝；步骤名协议注入、畸形 Go 协议、非 JSON 结果/协议错误/EOF 全部 fail-closed |
@@ -68,6 +68,11 @@
 | 超时（worker sleep 5s，timeout 150ms） | `ok=false`，`native 超时（150ms）`，进程被杀 | 同左 | `test_native_job_timeout_retry_fallback` / Go `TestRunJobTimeouts` |
 | 缺 argv / 未知 kind / argv 含 NUL / 可执行文件不存在 | `ok=false` 可读错误，调度器不崩 | 同左 | Go `TestRunJobValidation` / `test_native_job_worker_failures_python_engine` |
 | 失败后继续提交合法 job | 正常成功（worker 池不受影响） | 同左 | 同上 |
+| state.json 损坏/删除 | 从 steps.jsonl 重放已完成步骤（按 key 跳过、不重复执行；tokens/cost 从步骤汇总）；无 journal 时当无状态 | 同左 | `test_fault_injection.py::test_corrupt_or_deleted_state_json_recovers_from_journal` |
+| journal 坏行 | 半行/非法 UTF-8/坏 JSON/结构不对只跳过该行；已完成不重跑；DONE compact 清掉坏行 | 同左 | `test_fault_injection.py::test_journal_bad_lines_only_skip_bad_rows` |
+| 写失败（journal 只读） | fail-fast 抛 OSError；恢复权限后续跑只补未完成步骤（不重跑已完成） | 同左 | `test_fault_injection.py::test_write_failure_fail_fast_then_recover` |
+| worker 崩溃风暴 | 每次 attempt 重起都崩 → retries→fallback（attempts=3、source=fallback、trace 2 次 retry）；后续 kind 正常 | 同左 | `test_fault_injection.py::test_worker_crash_storm_retries_then_fallback` |
+| kill Go（native daemon 作业） | 任务 failed（Go 调度器意外退出）；新调度器同 workdir 恢复 done、source=native:slow_d | 同左 | `test_fault_injection.py::test_kill_go_during_native_daemon_and_resume` |
 | C++ 参考 worker 参数 fuzz | 不适用 | 本地 96 例 bad=0；CI ASan/UBSan 200 例 + GLIBCXX 加固 200 例 | `benchmarks/hybrid_cpp_fuzz.py` |
 | 常驻 daemon：复用 / 并行 / env | 顺序 job 同 PID；4 并发 4 个 worker；worker 读到注入的 env（含 CUDA_VISIBLE_DEVICES） | 同左 | `test_daemon_worker_reuse_parallel_and_env` |
 | 常驻 daemon：超时/坏 JSON/崩溃/洪泛 | `native 超时（Nms）` / `native worker 响应不是合法 JSON` / `native worker 退出：…` / `native 输出超过限制…`，坏 worker 丢弃、后续 job 重起（PID 变）；`ok:false` 后复用 | 同左 | `test_daemon_go_engine_errors` / `test_daemon_python_engine_errors` / `test_daemon_timeout_kills_and_respawns` |
@@ -92,7 +97,7 @@
 
 **(a) 伪造人工审批**：`state.json` 无签名。任务停在 `waiting`（gate）后，改成 `status=running, approved_step=gate, waiting_input.approved=true, note=forged`，新 Runner 直接执行并 `done`（`gate` 数据为 `{"approved": true, "note": "forged"}`）。有 workdir 写权限者可绕过 `approve()`。
 
-**(b) 硬链接/符号链接写穿 journal**：预置 `steps.jsonl` 为指向受害者文件的硬链接 → Runner 追加 journal 时写入受害者文件（PoC：`ORIGINAL\n` 后追加，225 字节）；`state.json` 原子替换不写穿。v0.11.0 未实现链接检查（并发下有 TOCTOU；防护靠 workdir 权限）。
+**(b) 硬链接/符号链接写穿 journal**：预置 `steps.jsonl` 为指向受害者文件的硬链接 → Runner 追加 journal 时写入受害者文件（PoC：`ORIGINAL\n` 后追加，225 字节）；`state.json` 原子替换不写穿。v0.12.0 未实现链接检查（并发下有 TOCTOU；防护靠 workdir 权限）。
 
 **(c) 伪造 journal / 缓存**：保留 key 改 journal 的 data → 重跑跳过、下游读到 `FORGED`（calls=0）；改 cache 的 value → 新 workdir 同 key 命中、`source=cache`、业务函数未执行（calls=0）。
 
@@ -108,6 +113,8 @@
 
 **(i) worker 身份不是安全 MAC**：`version`/二进制指纹/`Step.version` 进入幂等 key 只为让「换实现/换 worker」自动重跑，不防篡改（有 workdir 写权限者可改 journal/cache）；worker 二进制本身应来自可信来源。
 
+**(k) 故障恢复边界**：`state.json` 损坏/缺失时只从 `steps.jsonl` 重放步骤结果（任务级 status/waiting/审批字段不恢复；按 key 跳过依赖 context/步骤定义未变；journal 被清空/全坏时重跑）；`RunStore.load()` 对「无 journal 的坏 state」仍返回 None；写失败（只读/磁盘满/权限）fail-fast 抛 OSError，不自动重试；磁盘满/掉电/权限错误未做长跑故障注入（只读文件写失败、state/journal 损坏、worker 崩溃、kill Go 已测）。
+
 **(j) CLI / 运行控制不是安全边界**：`python -m taskflow approve` 与 `Runner.approve()` 同语义（无鉴权、持 workdir 单写者锁；有写权限者可直接改 state.json 伪造批准，见 (a)）；`task_timeout`/`budget`/`cancel` 是最佳努力（并行/混血在跑 Python 线程软放弃；顺序模式在步骤间检查；预算不追溯取消在途 job）；`on_event` 回调在 Runner 线程同步执行，回调抛异常被吞并写 trace；CLI 不执行步骤代码。
 
 ## 四、建议（部署/使用时）
@@ -119,9 +126,9 @@
 5. 本地定时/长跑 soak 建议独立于 push CI（当前 8 分钟主 + 2 分钟 chaos 为本地实测；24h 长稳需按目标 OS/真实负载另跑）。
 6. CI 已固定 actions 到 commit SHA；Go/C++ 工具链/本机二进制来自可信来源。
 
-## 五、CI 矩阵 / Go race / fuzz / C++ sanitizer（v0.11.0）
+## 五、CI 矩阵 / Go race / fuzz / C++ sanitizer（v0.12.0）
 
-**CI 矩阵**（run `52925468191`，2026-12-31）：Linux（全量 111 passed；下表的 race/fuzz/sanitizer/race soak 与标注步骤）、Windows（110 passed + 1 skipped；Go 单测、pytest、CLI smoke）、macOS（111 passed；同 Windows）**三个平台全部通过**；race/fuzz/sanitizer 仅在 Linux 运行（Windows 无 gcc/race 依赖；macOS 无 g++ 时 C++ 参考 worker 用 `c++`/clang 由测试 fixture 编译）。
+**CI 矩阵**（v0.11.0 起三平台；v0.12.0 的 run 见 CHANGELOG/CI）：Linux（全量 116 passed；下表的 race/fuzz/sanitizer/race soak 与标注步骤）、Windows（115 passed + 1 skipped；Go 单测、pytest、CLI smoke）、macOS（116 passed；同 Windows）**三个平台全部通过**；race/fuzz/sanitizer 仅在 Linux 运行（Windows 无 gcc/race 依赖；macOS 无 g++ 时 C++ 参考 worker 用 `c++`/clang 由测试 fixture 编译）。
 
 `ubuntu-latest` 主要步骤：
 
@@ -134,17 +141,17 @@
 | Go race soak | `go build -race` + `benchmarks/hybrid_race_check.py`：3 轮×160 随机作业（sleep/hash/primes），检查 DATA RACE | 通过（本地 0 race_lines） |
 | C++ sanitizers (ASan/UBSan) + arg fuzz | `g++ -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all` 构建 + `hybrid_cpp_fuzz.py --iterations 200` | 通过 |
 | C++ hardened build + arg fuzz | `-O1 -D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG -fstack-protector-strong` + `hybrid_cpp_fuzz.py --iterations 200` | 通过 |
-| Test | 全量 pytest：Linux **111 passed**（Windows 110 + 1 skip）；缺 Go 时 `test_py_fallback.py`/`test_native_jobs.py`/`test_daemon_native.py`/部分控制用例仍运行 | 通过 |
+| Test | 全量 pytest：Linux **116 passed**（Windows 115 + 1 skip）；缺 Go 时 `test_py_fallback.py`/`test_native_jobs.py`/`test_daemon_native.py`/部分控制与故障用例仍运行 | 通过 |
 | 失败诊断 | pytest 失败行通过 workflow command 写 annotations | 已配置 |
 
-**本地验证**：`go vet`、`go test -race`（7 Test + 2 Fuzz，含 TestRunJobDaemon 与取消用例）、`pytest`（Windows 110 passed + 1 skipped，含 `test_py_fallback.py` 8 条、`test_native_jobs.py` 7 条、`test_daemon_native.py` 8 条、`test_control_cli.py` 5 条）、`hybrid_cpp_fuzz.py`（96 例 bad=0）、`examples/native_worker_demo.py`（Go 与 `--no-go` 两条路径）、`examples/gpu_worker_demo.py --device cpu`（通过；`--device cuda` 本机明确报 CUDA 不可用，真机未验证）、`hybrid_stress`/`hybrid_bench`/`local_extreme`/`hybrid_security_probe`/`hybrid_soak` 均通过（结果 JSON 见 docs/）。**无 Go/g++ 环境**（从 PATH 移除 go/g++）下 `test_py_fallback.py` + `test_native_jobs.py` 的非 Go 用例 10 passed + 5 skipped（native worker 由 Python 保底以子进程执行）。
+**本地验证**：`go vet`、`go test -race`（7 Test + 2 Fuzz，含 TestRunJobDaemon 与取消用例）、`pytest`（Windows 115 passed + 1 skipped，含 `test_py_fallback.py` 8 条、`test_native_jobs.py` 7 条、`test_daemon_native.py` 8 条、`test_control_cli.py` 5 条、`test_fault_injection.py` 5 条）、`hybrid_cpp_fuzz.py`（96 例 bad=0）、`examples/native_worker_demo.py`（Go 与 `--no-go` 两条路径）、`examples/gpu_worker_demo.py --device cpu`（通过；`--device cuda` 本机明确报 CUDA 不可用，真机未验证）、`hybrid_stress`/`hybrid_bench`/`local_extreme`/`hybrid_security_probe`/`hybrid_soak` 均通过（结果 JSON 见 docs/）。**无 Go/g++ 环境**（从 PATH 移除 go/g++）下 `test_py_fallback.py` + `test_native_jobs.py` 的非 Go 用例 10 passed + 5 skipped（native worker 由 Python 保底以子进程执行）。
 
 **仍属边界/未做**：native worker 是受信扩展而非沙箱（无 OS 沙箱/降权/文件系统隔离）；进程树回收是尽力而为（worker 故意 detached 的孙进程不保证回收）；**不强制** CPU/内存/磁盘配额；GPU/CUDA 真机未在本机验证（本机无 nvcc/CUDA Toolkit、torch CPU 版；同一 native 契约，`--device cpu` 已 smoke）；常驻 worker 单 job 串行（批处理由 worker 自己实现）；长稳 8+2 分钟 soak 不是 24h；超过 8MB 的步骤名让 Go scanner 退出；`GOMAXPROCS`/内存/并发配额未做多租户隔离；Python 保底内置算子受 GIL 限制；没有 macOS 实测。
 
 ## 六、复现
 
 ```bash
-# Python 测试（Linux 111 passed；Windows 110 passed + 1 skipped）
+# Python 测试（Linux 116 passed；Windows 115 passed + 1 skipped）
 TASKFLOW_GO="$(which go)" python -m pytest -q
 
 # 无 Go/g++ 环境（保底 + native worker 由 Python 子进程执行）
@@ -177,11 +184,13 @@ tests/test_py_fallback.py          8 条 Python 保底（输出/自动回退/并
 tests/test_native_jobs.py          7 条自定义 JobKind / native worker（双引擎/超时/输出上限/C++ worker/并行/幂等缓存）
 tests/test_daemon_native.py         8 条常驻热池（复用/并行/env、超时重起、失败模式、启动超时、身份进 key、进程树回收、C++ daemon）
 tests/test_control_cli.py           5 条运行控制/CLI（on_event、成本预算、任务超时与取消、inspect/approve/events/trim/compact）
+tests/test_fault_injection.py        5 条故障注入（state 损坏/删除、journal 坏行、写失败、worker 崩溃风暴、kill Go 续跑 native daemon）
 benchmarks/hybrid_security_probe.py 信任边界 PoC（审批/journal/cache 伪造、硬链接、锁、超大步骤名）
 benchmarks/hybrid_cpp_fuzz.py      C++ 参考 worker 参数 fuzz（可配 ASan/UBSan）
 docs/hybrid_security_results.json  最近一次探针结果
 src/taskflow/jobs.py               内置 job 校验 + JobKind 注册表（oneshot/daemon normalize/argv/worker/env/version/job_to_wire）
 src/taskflow/cli.py                 运维 CLI（inspect/approve/events/trim-events/compact；持锁/只读边界见三.7.j）
+src/taskflow/state.py                RunStore：state 损坏/缺失时从 steps.jsonl 重放已完成步骤（见三.7.k）
 src/taskflow/hybrid.py             job 协议 / job_to_wire；GoScheduler / open_scheduler
 src/taskflow/py_scheduler.py       PyScheduler（纯 Python 保底；内置算子 + native worker 子进程；无 exec 任意命令）
 src/taskflow/runner.py             timeout/retry_*/version；job 调度（内置/native/保底）
@@ -190,5 +199,5 @@ hybrid/go_scheduler/daemon.go      native daemon 热池（ready/spawn/复用/丢
 hybrid/go_scheduler/proc_windows.go / proc_unix.go   进程树回收（taskkill /T /F / POSIX 进程组）
 hybrid/go_scheduler/main_test.go   7 个单测（含 TestRunJobDaemon）+ FuzzHash/FuzzPrimes
 hybrid/cpp/cpu_worker.cpp          C++ 参考 native worker（primes/hash；CUDA/GPU 同一契约）
-.github/workflows/ci.yml           Linux CI（Go vet/单测 race/fuzz/race soak + C++ ASan/UBSan+加固 fuzz + 111 测试；actions 固定 SHA）
+.github/workflows/ci.yml           CI 矩阵 Linux/Windows/macOS（Linux：Go vet/单测 race/fuzz/race soak + C++ ASan/UBSan+加固 fuzz；三平台：pytest + CLI smoke；116 测试；actions 固定 SHA）
 ```

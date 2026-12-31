@@ -343,14 +343,35 @@ class RunStore:
 
     def load(self):
         if not self.state_path.exists():
-            return None
+            return self._load_from_journal()
         try:
             st = TaskState.from_dict(json.loads(self.state_path.read_text(encoding="utf-8")))
             if st.key_scheme == 2:
                 st.steps = self._replay_steps()
             return st
-        except Exception:  # noqa: BLE001  文件坏了就当没有（上层重新开始）
+        except Exception:  # noqa: BLE001  state.json 坏了/被截断：尽量从 journal 恢复已完成步骤
+            return self._load_from_journal()
+
+    def _load_from_journal(self):
+        """state.json 缺失/损坏时的兜底：从 steps.jsonl 重放出已完成步骤。
+
+        只信任 journal 里每条步骤的 state（坏行/半行跳过）；任务级字段无法恢复，返回
+        key_scheme=2、status=pending 的状态。Runner 重扫时按 key 跳过这些已完成步骤
+        （避免重复执行/重复扣费），再补跑未完成步骤；tokens/cost_si 从步骤条目汇总用于展示。
+        """
+        try:
+            steps = self._replay_steps()
+        except Exception:  # noqa: BLE001
             return None
+        if not steps:
+            return None
+        st = TaskState(task_id="", steps=steps, key_scheme=2)
+        try:
+            st.tokens = sum(int(e.get("tokens") or 0) for e in steps.values() if isinstance(e, dict))
+            st.cost_si = sum(int(e.get("cost_si") or 0) for e in steps.values() if isinstance(e, dict))
+        except Exception:  # noqa: BLE001
+            pass
+        return st
 
     def save(self, state: TaskState):
         state.updated = time.time()

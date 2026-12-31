@@ -279,7 +279,10 @@ class Runner:
             json.dumps(self.context, ensure_ascii=False).encode("utf-8")
         except (TypeError, ValueError, RecursionError) as exc:
             raise ValueError("context 必须可 JSON 序列化且可 UTF-8 编码：%s" % exc) from exc
-        self.state = self.store.load() or TaskState(task_id=task_id)
+        _loaded = self.store.load()
+        if _loaded is not None and not getattr(_loaded, "task_id", ""):
+            _loaded.task_id = task_id
+        self.state = _loaded or TaskState(task_id=task_id)
 
     # ---------------- 主流程 ----------------
     def run(self, timeout=None):
@@ -294,7 +297,10 @@ class Runner:
         try:
             # 等锁期间持有者可能已经完成/推进了任务：拿到锁后必须重新读盘，
             # 否则用 __init__ 时的旧状态会重复执行已完成步骤（lock_timeout>0 时尤其明显）。
-            self.state = self.store.load() or TaskState(task_id=self.task_id)
+            _loaded = self.store.load()
+            if _loaded is not None and not getattr(_loaded, "task_id", ""):
+                _loaded.task_id = self.task_id
+            self.state = _loaded or TaskState(task_id=self.task_id)
             if self._has_jobs:
                 if self.scheduler is not None:
                     return self._run_hybrid_locked()

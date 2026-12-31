@@ -11,7 +11,7 @@
     --ok:#15803d; --warn:#b45309;
   }
   *{box-sizing:border-box;margin:0;padding:0}
-  body{width:2000px;height:1540px;background:var(--bg);color:var(--ink);
+  body{width:2000px;height:1580px;background:var(--bg);color:var(--ink);
        font-family:"Microsoft YaHei","Segoe UI",Arial,sans-serif;padding:44px 52px;
        background-image:radial-gradient(#dcd6c8 1px, transparent 1px);background-size:22px 22px;}
   header{display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:26px;}
@@ -78,11 +78,11 @@
 <header>
   <div>
     <h1>taskflow <span>通用并发</span>：<em>Go 池 + native worker + Python 保底</em></h1>
-    <div class="sub">Python 管 DAG / key / journal / 缓存 / 审批 / 重试退避 / 超时 &nbsp;→&nbsp; Go 常驻 worker 池 · 内置 primes / hash / sleep（Go 原生）+ 自定义 native worker（C++ / CUDA / GPU；一次性 / 常驻热池；worker 身份进 key、env 注入、超时杀进程树）&nbsp;·&nbsp; 无 Go 时自动 PyScheduler 保底 &nbsp;·&nbsp; v0.11.0</div>
+    <div class="sub">Python 管 DAG / key / journal / 缓存 / 审批 / 重试退避 / 超时 &nbsp;→&nbsp; Go 常驻 worker 池 · 内置 primes / hash / sleep（Go 原生）+ 自定义 native worker（C++ / CUDA / GPU；一次性 / 常驻热池；worker 身份进 key、env 注入、超时杀进程树）&nbsp;·&nbsp; 无 Go 时自动 PyScheduler 保底 &nbsp;·&nbsp; v0.12.0</div>
   </div>
   <div class="pills">
     <div class="pill"><b>0</b> 第三方 Python 依赖</div>
-    <div class="pill"><b>111</b> 测试（55 + 13 + 9 + 6 + 8 + 7 + 8 + 5）</div>
+    <div class="pill"><b>116</b> 测试（55+13+9+6+8+7+8+5+5）</div>
     <div class="pill"><b>JSON Lines</b> 协议</div>
     <div class="pill"><b>docs/hybrid.md</b></div>
   </div>
@@ -230,7 +230,7 @@
 </main>
 
 <footer>
-  <div><span class="badge">v0.11.0</span><span class="files">src/taskflow/{runner 1306, hybrid 312, py_scheduler 720, jobs 300, cli 267, __main__ 8, state 432, cache 163, trace 59, __init__ 42} 行 = 3609 行 · hybrid/{go_scheduler/{main,daemon,proc_windows,proc_unix,main_test}.go, cpp/cpu_worker.cpp, build.ps1, build.sh} · tests/test_hybrid.py（13）· test_hybrid_security.py（9）· test_local_extreme.py（6）· test_py_fallback.py（8）· test_native_jobs.py（7）· test_daemon_native.py（8）· test_control_cli.py（5）· benchmarks/{hybrid_stress,hybrid_race_check,hybrid_cpp_fuzz,hybrid_soak,local_extreme}.py</span></div>
+  <div><span class="badge">v0.12.0</span><span class="files">src/taskflow/{runner 1312, hybrid 312, py_scheduler 720, jobs 300, cli 274, __main__ 8, state 453, cache 163, trace 59, __init__ 42} 行 = 3643 行 · hybrid/{go_scheduler/{main,daemon,proc_windows,proc_unix,main_test}.go, cpp/cpu_worker.cpp, build.ps1, build.sh} · tests/test_hybrid.py（13）· test_hybrid_security.py（9）· test_local_extreme.py（6）· test_py_fallback.py（8）· test_native_jobs.py（7）· test_daemon_native.py（8）· test_control_cli.py（5）· test_fault_injection.py（5）· benchmarks/{hybrid_stress,hybrid_race_check,hybrid_cpp_fuzz,hybrid_soak,local_extreme}.py</span></div>
   <div>docs/hybrid.md（协议 / job 规格 / 安全 / 基准 / 边界）　|　github.com/chen-aigc/agent-taskflow</div>
 </footer>
 </body>
