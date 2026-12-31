@@ -15,6 +15,7 @@
 import json
 import os
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -160,6 +161,7 @@ class RunStore:
         self._steps_fh = None
         self._events_fh = None
         self._lock_fh = None
+        self._io_lock = threading.Lock()   # 并行模式下 event/append 可能从不同线程调用
         self.lock_path = self.root / ".lock"
 
     # ---- 单写者锁：同一 workdir 同时只允许一个 Runner 在跑 ----
@@ -266,11 +268,12 @@ class RunStore:
             meta_json = json.dumps(meta, ensure_ascii=False)
             body = meta_json[:-1] + (', "data": ' if len(meta_json) > 2 else '"data": ') + data_text + "}"
             line = '{"name": %s, "state": %s}\n' % (json.dumps(name, ensure_ascii=False), body)
-        fh = self._ensure_steps_fh()
-        fh.write(line)
-        fh.flush()
-        if self.fsync:
-            os.fsync(fh.fileno())
+        with self._io_lock:
+            fh = self._ensure_steps_fh()
+            fh.write(line)
+            fh.flush()
+            if self.fsync:
+                os.fsync(fh.fileno())
         entry["_journaled"] = True
         return None
 
@@ -279,9 +282,14 @@ class RunStore:
         if not self.steps_log_path.exists():
             return {}
         steps = {}
-        with self.steps_log_path.open("r", encoding="utf-8") as fh:
-            for line in fh:            # 逐行流式读，不把整份 journal 读成一个大字符串
-                line = line.strip()
+        # 二进制逐行读 + 每行单独 decode：某行含非法 UTF-8 时只跳过该行，
+        # 而不是让整份 journal 读取失败（否则一条坏字节就会让全部已完成步骤重跑）。
+        with self.steps_log_path.open("rb") as fh:
+            for raw in fh:             # 逐行流式读，不把整份 journal 读成一个大字符串
+                try:
+                    line = raw.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    continue
                 if not line:
                     continue
                 try:
@@ -370,18 +378,22 @@ class RunStore:
 
     def event(self, kind: str, **fields):
         row = {"ts": round(time.time(), 3), "event": kind, **fields}
-        fh = self._ensure_events_fh()
-        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-        fh.flush()
+        with self._io_lock:
+            fh = self._ensure_events_fh()
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            fh.flush()
         return row
 
     def events(self):
         if not self.events_path.exists():
             return []
         out = []
-        with self.events_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
+        with self.events_path.open("rb") as fh:
+            for raw in fh:
+                try:
+                    line = raw.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    continue
                 if not line:
                     continue
                 try:
@@ -404,9 +416,12 @@ class RunStore:
 
         kept = deque(maxlen=keep_last) if keep_last > 0 else deque(maxlen=0)
         total = 0
-        with self.events_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
+        with self.events_path.open("rb") as fh:
+            for raw in fh:
+                try:
+                    line = raw.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    continue       # 非法 UTF-8 行按坏行丢弃
                 if not line:
                     continue
                 total += 1

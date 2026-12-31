@@ -62,9 +62,13 @@ class Cache:
     def _load(self):
         if not self.path.exists():
             return
-        with self.path.open("r", encoding="utf-8") as fh:   # 逐行流式读，避免整份缓存进内存
-            for line in fh:
-                line = line.strip()
+        # 二进制逐行 + 每行单独 decode：坏 UTF-8 行只跳过该行，不使整份缓存加载失败
+        with self.path.open("rb") as fh:                   # 逐行流式读，避免整份缓存进内存
+            for raw in fh:
+                try:
+                    line = raw.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    continue
                 if not line:
                     continue
                 try:

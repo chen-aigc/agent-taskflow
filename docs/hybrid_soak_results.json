@@ -1,0 +1,743 @@
+{
+  "minutes_requested": 8.0,
+  "elapsed_sec": 480.0,
+  "workers": 8,
+  "seed": 20261231,
+  "cycles": 4878,
+  "normal_cycles": 4875,
+  "waiting_cycles": 696,
+  "chaos_cycles": 3,
+  "restarts": 3,
+  "recovered_chaos": 3,
+  "total_steps": 98232,
+  "total_expected_steps": 98196,
+  "total_jobs_submitted": 78060,
+  "cache_hits": 4874,
+  "steps_per_sec": 204.65,
+  "cycle_ms": {
+    "p50": 78.3,
+    "p95": 170.6,
+    "max": 856.6,
+    "avg": 95.8,
+    "count": 4878
+  },
+  "go_rss_mb": {
+    "samples": 96,
+    "start": 6.3,
+    "end": 12.3,
+    "min": 6.3,
+    "max": 13.1
+  },
+  "py_rss_mb": {
+    "samples": 96,
+    "start": 25.2,
+    "end": 26.1,
+    "min": 25.2,
+    "max": 26.1
+  },
+  "threads_min": 4,
+  "threads_max": 7,
+  "samples": [
+    {
+      "t": 0.0,
+      "go_rss_mb": 6.3,
+      "py_rss_mb": 25.2,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 5.0,
+      "go_rss_mb": 11.4,
+      "py_rss_mb": 25.5,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 10.0,
+      "go_rss_mb": 12.0,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 15.0,
+      "go_rss_mb": 12.1,
+      "py_rss_mb": 25.5,
+      "threads": 7,
+      "pumps": 1
+    },
+    {
+      "t": 20.0,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 25.4,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 25.0,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 25.5,
+      "threads": 5,
+      "pumps": 0
+    },
+    {
+      "t": 30.0,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 35.1,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 40.1,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 45.1,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 50.1,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 55.1,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 60.1,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 25.4,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 65.1,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 25.4,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 70.1,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 75.1,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 80.1,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 85.1,
+      "go_rss_mb": 12.5,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 90.1,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 95.2,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 25.6,
+      "threads": 7,
+      "pumps": 1
+    },
+    {
+      "t": 100.2,
+      "go_rss_mb": 12.1,
+      "py_rss_mb": 25.6,
+      "threads": 7,
+      "pumps": 1
+    },
+    {
+      "t": 105.2,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 110.2,
+      "go_rss_mb": 12.0,
+      "py_rss_mb": 25.5,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 115.2,
+      "go_rss_mb": 12.1,
+      "py_rss_mb": 25.5,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 120.2,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 125.2,
+      "go_rss_mb": 12.6,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 130.2,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 25.5,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 135.2,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 140.2,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 25.5,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 145.2,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 150.2,
+      "go_rss_mb": 7.7,
+      "py_rss_mb": 25.5,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 155.2,
+      "go_rss_mb": 12.1,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 160.2,
+      "go_rss_mb": 12.1,
+      "py_rss_mb": 25.5,
+      "threads": 5,
+      "pumps": 0
+    },
+    {
+      "t": 165.3,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 25.5,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 170.3,
+      "go_rss_mb": 12.8,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 175.3,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 180.3,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 25.5,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 185.3,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 25.5,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 190.3,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 25.5,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 195.3,
+      "go_rss_mb": 12.5,
+      "py_rss_mb": 25.5,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 200.3,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 25.6,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 205.3,
+      "go_rss_mb": 12.1,
+      "py_rss_mb": 25.6,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 210.3,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 25.6,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 215.3,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 25.6,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 220.3,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 25.6,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 225.3,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 25.6,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 230.3,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 25.5,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 235.3,
+      "go_rss_mb": 12.7,
+      "py_rss_mb": 25.6,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 240.4,
+      "go_rss_mb": 12.1,
+      "py_rss_mb": 25.6,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 245.4,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 25.6,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 250.4,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 25.6,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 255.4,
+      "go_rss_mb": 12.8,
+      "py_rss_mb": 26.0,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 260.4,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 26.0,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 265.4,
+      "go_rss_mb": 12.5,
+      "py_rss_mb": 26.0,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 270.4,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 26.0,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 275.4,
+      "go_rss_mb": 12.6,
+      "py_rss_mb": 26.0,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 280.4,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 26.0,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 285.4,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 26.0,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 290.4,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 26.0,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 295.4,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 26.0,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 300.4,
+      "go_rss_mb": 10.7,
+      "py_rss_mb": 26.1,
+      "threads": 7,
+      "pumps": 1
+    },
+    {
+      "t": 305.4,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 26.1,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 310.5,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 315.5,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 320.5,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 325.5,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 26.1,
+      "threads": 7,
+      "pumps": 1
+    },
+    {
+      "t": 330.5,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 335.5,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 340.5,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 345.5,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 26.1,
+      "threads": 5,
+      "pumps": 0
+    },
+    {
+      "t": 350.5,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 26.1,
+      "threads": 7,
+      "pumps": 1
+    },
+    {
+      "t": 355.5,
+      "go_rss_mb": 12.1,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 360.5,
+      "go_rss_mb": 13.1,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 365.5,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 26.0,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 370.6,
+      "go_rss_mb": 12.1,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 375.6,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 26.0,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 380.6,
+      "go_rss_mb": 12.7,
+      "py_rss_mb": 26.1,
+      "threads": 7,
+      "pumps": 1
+    },
+    {
+      "t": 385.6,
+      "go_rss_mb": 12.5,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 390.6,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 26.0,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 395.6,
+      "go_rss_mb": 12.6,
+      "py_rss_mb": 26.1,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 400.6,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 405.6,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 26.1,
+      "threads": 7,
+      "pumps": 1
+    },
+    {
+      "t": 410.6,
+      "go_rss_mb": 12.6,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 415.6,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 26.1,
+      "threads": 5,
+      "pumps": 0
+    },
+    {
+      "t": 420.6,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 0
+    },
+    {
+      "t": 425.6,
+      "go_rss_mb": 12.7,
+      "py_rss_mb": 26.0,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 430.7,
+      "go_rss_mb": 12.6,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 435.7,
+      "go_rss_mb": 12.4,
+      "py_rss_mb": 26.0,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 440.7,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 445.7,
+      "go_rss_mb": 9.2,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 450.7,
+      "go_rss_mb": 12.0,
+      "py_rss_mb": 26.1,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 455.7,
+      "go_rss_mb": 12.1,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 460.7,
+      "go_rss_mb": 12.7,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 465.7,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 470.7,
+      "go_rss_mb": 12.2,
+      "py_rss_mb": 26.0,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 475.7,
+      "go_rss_mb": 12.3,
+      "py_rss_mb": 26.1,
+      "threads": 6,
+      "pumps": 1
+    }
+  ],
+  "chaos_records": [
+    {
+      "cycle": 1500,
+      "sec": 0.839,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 3000,
+      "sec": 0.857,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 4500,
+      "sec": 0.856,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    }
+  ],
+  "expected": {
+    "hash_small": "4ce4713a407b2125",
+    "hash_big": "58c16223072b1225",
+    "primes": 78498
+  },
+  "failures": []
+}

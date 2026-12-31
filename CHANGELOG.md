@@ -1,0 +1,43 @@
+# 更新日志（CHANGELOG）
+
+本项目遵循「一个版本一个可验证主题」：每个版本都有对应测试、实测数据与边界说明；数字/复现方式见 `README.md`、`docs/performance.md`、`docs/security.md`。
+
+## v0.11.0（2026-12-31）运行级控制 + 运维 CLI
+
+- **任务级超时/取消**：`Runner(..., task_timeout=秒)` / `r.run(timeout=秒)`。到点停止提交新步骤并取消在途 job：Go 调度器新增 `cancel` 协议（`GoScheduler.cancel(job_id)`），PyScheduler 每 job 取消事件；内置算子协作检查、native oneshot 杀进程树、daemon 取消当前 job 并丢弃重起；结果 `已取消`；并行/混血在跑 Python 线程软放弃；顺序模式步骤间检查；任务 `failed`，error=`任务超时（Ns）`；同一调度器仍可复用。
+- **成本预算**：`Runner(token_budget=..., cost_budget_si=...)`，步骤落盘后累计超限即 `failed`（`成本超预算：tokens X > Y` / `cost_si X > Y`）并停止提交新步骤；不追溯取消在途 job。
+- **事件回调**：`Runner(on_event=fn)`，`fn(name, fields)` 同步收到 `run_start/step_ok/wait/retry/fallback/done/failed` 等；回调异常被吞并写 trace（`event_callback_error`）。
+- **运维 CLI**：`python -m taskflow` / `taskflow`（console script）：`inspect [--json]`（只读）、`approve --note`（持 workdir 锁）、`events [--tail N] [--follow]`、`trim-events --keep N`、`compact`。不执行步骤代码；错误目录退出码 2、workdir 被占用退出码 3、非 waiting 的 approve 返回 1。
+- 测试 111 条（+5 `tests/test_control_cli.py`）；Go 7 Test（取消用例并入 `TestRunJobTimeouts`）+ 2 Fuzz；源码约 3,609 行；CI 矩阵扩展到 Linux / Windows / macOS（Linux 保留 race/fuzz/sanitizer/fuzz 与 race soak）——run `52925468191` 三平台全绿（Linux 111 passed / Windows 110 passed + 1 skipped / macOS 111 passed；CLI smoke 三平台通过）。
+- 发布验证：`pip wheel .` 构建 `agent_taskflow-0.11.0-py3-none-any.whl`，在全新 venv `pip install --no-index --no-deps` 后 `taskflow --help` / `python -m taskflow --help` / 运行任务 / `taskflow inspect --json` 均通过；修复 Windows 非 UTF-8 代码页下 CLI 打印中文帮助抛 `UnicodeEncodeError`（`reconfigure(errors="replace")` + `examples/cli_smoke.py`）。
+
+## v0.10.0（2026-12-31）常驻 native worker 热池
+
+- **daemon 热池**：`register_job_kind(..., worker=..., worker_args=..., mode="daemon", env=..., version=..., startup_timeout_ms=...)`；worker 只启动一次（`{"op":"ready"}` → 每 job `{"op":"run","id","spec"}` → `{"op":"result","id","ok","data|error"}` → `shutdown`），同 PID 复用；`ok:false` 后复用；超时/坏 JSON/崩溃/洪泛丢弃重起；Go 池与 Python 保底都实现；热池 vs 一次性：200 × primes(1000) w=1 2.969s → 0.160s（18.6×），w=4 1.047s → 0.127s（8.3×）。
+- **进程树回收**：超时/丢弃时 Windows `taskkill /T /F`（+`CREATE_NEW_PROCESS_GROUP`）、POSIX `Setpgid`/`start_new_session` + `kill(-pgid, SIGKILL)`；Go/Python 双引擎；心跳文件测试验证孙进程停止。
+- **worker 身份进 key**：`version` 或 `worker` 二进制/命令前缀文件 sha256 前 16 位自动进入 key（`native_identity`）；换 worker 重跑/缓存失效；`Step.version` 可叠加。
+- **env / GPU 注入**：`env={...}` 合并注入（含 `CUDA_VISIBLE_DEVICES`）；新增 `examples/gpu_worker_torch.py`（PyTorch 常驻 worker 模板）与 `examples/gpu_worker_demo.py`；本机 RTX 3060 但无 CUDA Toolkit/nvcc、torch 为 CPU 版 → `--device cpu` smoke 通过，`--device cuda` 本机明确报 CUDA 不可用（真机未验证）。
+- C++ 参考 worker 新增 `--daemon`（轻量 JSON 解析、primes/hash/sleep）；测试 106 条（+8 `tests/test_daemon_native.py`）；Go 7 Test。
+
+## v0.9.0（2026-12-31）通用 native worker 层
+
+- 恢复 `hybrid/cpp/cpu_worker.cpp` 与 C++ 构建/参数 fuzz/CI ASan+UBSan+GLIBCXX 加固。
+- 新增 `register_job_kind(name, normalize, argv|worker, ...)` 代码级注册自定义 job kind；native worker 契约：argv 直接 exec（不经 shell）、硬超时、stdout ≤ max_output（默认 1MiB）/stderr ≤ 64KiB、一行 JSON；`source=native:<kind>`；Go 池与 Python 保底双引擎执行。
+- 测试 98 条（+7 `tests/test_native_jobs.py`）；C++ 参考 worker 本地 fuzz 96 例 bad=0。
+
+## v0.8.0（2026-12-31）Python 保底执行器
+
+- `PyScheduler`（`src/taskflow/py_scheduler.py`）：无 Go 二进制/工具链时执行内置 `primes/hash/sleep`（同校验/输出/超时文案）；`Runner` 不传 scheduler 时自动使用；`open_scheduler()` 在 Go 缺失/启动失败时回退；`source=python:<kind>`。
+- 测试 91 条（+8 `tests/test_py_fallback.py`）。
+
+## v0.7.0（2026-12-31）Go 原生固定内置并发
+
+- 内置 `primes/hash/sleep` 改为 Go 原生实现，移除 C++ worker/cpp_bin/exec 与 C++ CI；Go 池只做固定内置计算（后在 v0.9.0 重新引入通用 native worker 层）。
+
+## v0.6.0（2026-12-31）本地极致增强
+
+- `Step.timeout`（job 硬超时 / Python 软超时）、`retry_delay/retry_backoff/retry_max_delay/retry_jitter`、`Step.version` 参与 key；`benchmarks/local_extreme.py` 本地极限基准（10 万步、2 万 Go sleep 作业等）；测试 85 条。
+
+## 更早（v0.1.1–v0.5.6）
+
+- v0.1.1 基线（state.json 内联、O(N²) 写盘）→ v0.2.x `key_scheme=2`（原子 state + steps.jsonl journal + 增量指纹链 + DONE compact + fsync 可选）→ v0.3.x `Step(needs)`/单写者锁/缓存上限/events trim → v0.4.1 单机并行 DAG（有界在途、O(N+E) 就绪队列）→ v0.5.x 混血执行（Python 编排 + Go 并发 + C++ CPU worker + 压力/安全/浸泡/CI）。详见 `docs/performance.md`、`docs/hybrid.md`、`docs/security.md`。

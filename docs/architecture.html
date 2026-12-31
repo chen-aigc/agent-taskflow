@@ -44,10 +44,10 @@
 <body>
 
 <h1>agent-taskflow · 系统架构</h1>
-<div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 1,100 行 · 一个目录就是数据库 · 重试 / 降级 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
+<div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 3,600 行 + Go 原生内置 + native worker（一次性/热池）+ Python 保底 + 运行控制/CLI · 一个目录就是数据库 · 顺序 / 并行 / DAG · 重试/退避 / 降级 / 超时 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
 <div class="meta">
   <div><b>github.com/chen-aigc/agent-taskflow</b> · Python ≥ 3.9 · MIT</div>
-  <div><b>0 第三方依赖</b> · 4 个模块 · 44 个测试（pytest）· 状态机 5 态</div>
+  <div><b>0 第三方依赖</b> · 10 个模块 · 111 个测试（pytest）· 状态机 5 态</div>
 </div>
 
 <!-- ① 调用方 -->
@@ -57,7 +57,7 @@
   <div class="card sm" style="left:24px;top:54px;width:660px;height:122px;--ac:var(--ac-call);">
     <h3>业务代码（调用方）</h3>
     <div class="l"><span class="k">from taskflow import Runner, Step, StepResult, WAITING</span></div>
-    <div class="l">· 把多步任务写成顺序的 <span class="k">steps = [Step(name, fn, retries, fallback), ...]</span></div>
+  <div class="l">· 把多步任务写成 <span class="k">steps = [Step(name, fn, retries, fallback, needs, timeout, version, job), ...]</span></div>
     <div class="l">· <span class="k">fn(payload)</span> 返回 <span class="k">StepResult(data, tokens=…, cost_si=…)</span> 或 <span class="k">WAITING</span>（暂停等人工）</div>
     <div class="l">· <span class="k">Runner(steps, workdir, cache_dir=?, trace_path=?, context=?).run()</span></div>
   </div>
@@ -77,21 +77,21 @@
 
 <!-- ② API -->
 <div class="layer" style="left:64px;top:350px;width:1872px;height:190px;--tint:#f6f3ff;--tint-b:#ddd3f5;--layer-ac:var(--ac-api);">
-  <div class="lt"><span class="no">②</span>对外 API — src/taskflow/__init__.py（26 行）</div>
+  <div class="lt"><span class="no">②</span>对外 API — src/taskflow/__init__.py（42 行）</div>
   <div class="ln">四个核心概念：Runner / Step / StepResult / WAITING</div>
   <div class="card sm" style="left:24px;top:54px;width:560px;height:122px;--ac:var(--ac-api);">
     <h3>Runner <small>调度与容错</small></h3>
-    <div class="l"><span class="k">Runner(steps, workdir, cache_dir=None, trace_path=None, context=None, fsync=True)</span></div>
+    <div class="l"><span class="k">Runner(steps, workdir, cache_dir=None, trace_path=None, context=None, fsync=True, max_workers=None, scheduler=None)</span></div>
     <div class="l">· <span class="k">run()</span> → 执行到完成 / 失败 / 等待人工；返回 TaskState</div>
     <div class="l">· <span class="k">approve(note)</span> → 清 waiting + 写入批准标记；下次 run() 从该步继续</div>
     <div class="l">· <span class="k">result_of(name)</span> · <span class="k">cost_summary()</span>（tokens / cost_si / steps / status）</div>
   </div>
   <div class="card sm" style="left:604px;top:54px;width:520px;height:122px;--ac:var(--ac-api);">
     <h3>Step <small>一个步骤</small></h3>
-    <div class="l"><span class="k">Step(name, fn, retries=1, fallback=None, description="", cache=False, needs=None)</span></div>
-    <div class="l">· 一个步骤 = 一个函数 <span class="k">fn(payload)</span> → StepResult / WAITING / 任意 data</div>
-    <div class="l">· 异常按 <span class="k">retries</span> 重试；仍失败走 <span class="k">fallback(payload)</span>；都没有 → 任务 failed</div>
-    <div class="l">· fallback 也抛异常 → failed；WAITING 不消耗重试</div>
+    <div class="l"><span class="k">Step(name, fn=None, retries=1, fallback=None, needs=None, timeout=None, version=None, job=None)</span>　job 交给 Go 原生池（固定内置 primes/hash/sleep）</div>
+    <div class="l">· <span class="k">fn(payload)</span> → StepResult / WAITING / 任意 data；WAITING 不消耗重试</div>
+    <div class="l">· 异常按 <span class="k">retries</span> 重试（可退避）；仍失败走 <span class="k">fallback(payload)</span>；无则 failed</div>
+    <div class="l">· <span class="k">timeout</span>（job 硬超时 / Python 软超时）；<span class="k">version</span> 失效幂等/缓存</div>
   </div>
   <div class="card sm" style="left:1144px;top:54px;width:360px;height:122px;--ac:var(--ac-api);">
     <h3>StepResult <small>产出 + 成本</small></h3>
@@ -109,8 +109,8 @@
 
 <!-- ③ 主循环 -->
 <div class="layer" style="left:64px;top:570px;width:1872px;height:310px;--tint:#fff4e6;--tint-b:#f3d9b5;--layer-ac:var(--ac-run);">
-<div class="lt"><span class="no">③</span>Runner 主循环 — runner.py（427 行）</div>
-  <div class="ln">顺序执行 · 输入指纹幂等 · 重试 / 降级 · WAITING / approve · 每步落盘</div>
+<div class="lt"><span class="no">③</span>Runner 主循环 — runner.py（1,306 行）</div>
+  <div class="ln">顺序/并行/Go 内置 + native worker（热池）+ Python 保底 · 指纹/worker 身份幂等 · 重试/退避/降级/超时 · WAITING/approve · task_timeout/取消 · 预算 · on_event · CLI · 每步落盘</div>
   <div class="card sm" style="left:24px;top:90px;width:360px;height:146px;--ac:var(--ac-run);">
     <h3>1 · 取输入 + 指纹</h3>
     <div class="l"><span class="k">_step_input()</span>：context + 前面步骤结果 + 人工确认标记</div>
@@ -146,31 +146,31 @@
 
 <!-- ④ 模块 -->
 <div class="layer" style="left:64px;top:910px;width:1096px;height:410px;--tint:#eef8fc;--tint-b:#c9e5f2;--layer-ac:var(--ac-mod);">
-  <div class="lt"><span class="no">④</span>四个模块 · 全部纯标准库</div>
-<div class="ln">src/taskflow/ — 5 个文件 1088 行（含注释）</div>
+  <div class="lt"><span class="no">④</span>核心四模块 + 执行层（jobs / hybrid / py_scheduler）</div>
+<div class="ln">src/taskflow/ — 10 个文件 3,609 行（hybrid 312、py_scheduler 720、cli 267；Go/C++ 在 hybrid/）</div>
   <div class="card sm" style="left:24px;top:62px;width:520px;height:150px;--ac:var(--ac-mod);">
-<h3>runner.py <small>427 行 · 核心</small></h3>
-    <div class="l">· Step / StepResult / Runner：顺序执行、幂等 key、重试 / 降级、WAITING / approve</div>
+<h3>runner.py <small>1,306 行 · 核心</small></h3>
+    <div class="l">· 顺序/并行/job 调度（内置/native 热池/保底）、幂等 key（含 worker 身份）、重试/降级</div>
     <div class="l">· <span class="k">run() / approve(note) / result_of(name) / cost_summary()</span></div>
     <div class="l">· 成本汇总：<span class="k">total_tokens() / total_cost_si()</span>（整数微元）</div>
     <div class="l">· scheme=2：每步 append_step（journal）+ event/trace；state.json 只在状态切换时 save</div>
   </div>
   <div class="card sm" style="left:564px;top:62px;width:508px;height:150px;--ac:var(--ac-mod);">
-<h3>state.py <small>417 行 · 状态与落盘</small></h3>
+<h3>state.py <small>432 行 · 状态与落盘</small></h3>
     <div class="l">· StepState / TaskState / RunStore（workdir 目录）</div>
     <div class="l">· <span class="k">_atomic_write_text</span>：临时文件 + fsync + 原子替换</div>
     <div class="l">· state.json（任务级）+ steps.jsonl（追加 journal）+ events.jsonl</div>
-    <div class="l">· 每步 append_step 追加一行；fsync 可选（默认开/快速档关）；DONE 自动 compact（无重复行跳过）</div>
+    <div class="l">· 每步 append_step 追加一行；fsync 可选（默认开/快速档关）；DONE 自动 compact</div>
   </div>
   <div class="card sm" style="left:24px;top:224px;width:520px;height:150px;--ac:var(--ac-mod);">
-<h3>cache.py <small>159 行 · 幂等缓存</small></h3>
+<h3>cache.py <small>163 行 · 幂等缓存</small></h3>
     <div class="l">· <span class="k">fingerprint(value)</span>：输入指纹（稳定、与顺序无关）</div>
     <div class="l">· Cache：按输入指纹缓存贵调用；<span class="k">Step(cache=True)</span> 时 Runner 自动 get/put</div>
     <div class="l">· 兼容旧格式 <span class="k">{"h": 指纹, "r": 结果}</span>；<span class="k">cache_dir=None</span> 时不启用</div>
     <div class="l">· 默认关闭；fallback 不缓存；命中记 tokens=0 / source=cache</div>
   </div>
   <div class="card sm" style="left:564px;top:224px;width:508px;height:150px;--ac:var(--ac-mod);">
-    <h3>trace.py <small>56 行 · 轨迹</small></h3>
+<h3>trace.py <small>59 行 · 轨迹</small></h3>
     <div class="l">· Trace：JSONL 轨迹；<span class="k">log(event, **fields)</span> / <span class="k">summary()</span></div>
     <div class="l">· 记录：skip_done / retry / fallback / wait / approve / step_ok / cache_hit / done</div>
     <div class="l">· 与 events.jsonl 的区别：events 是给业务/审计的事件流，trace 是调试细节</div>
@@ -197,7 +197,7 @@
     <h3>cache/ <small>输入指纹 → 结果（可选）</small></h3>
     <div class="l"><span class="dimtxt" style="font-family:var(--sans);">贵调用缓存（结果 + tokens）；runs/demo/ 是 examples/demo.py 的真实产物</span></div>
   </div>
-  <div class="note" style="left:24px;top:376px;">边界：单机顺序执行 · 不做跨机器调度 / 单步超时 · workdir 单写者锁（并发抛 RuntimeError）· 旧任务 scheme=1 兼容</div>
+<div class="note" style="left:24px;top:376px;">边界：单机 · 顺序/并行/Go 内置 + native worker（一次性/热池；C++/CUDA/GPU）+ Python 保底 · 不做跨机器/抢占/多用户 · 硬超时杀进程树、Python 软超时 · 单写者锁</div>
 </div>
 
 <!-- ⑥ 状态机 -->
@@ -212,15 +212,15 @@
     <div class="l">done ──再次 run()──▶ running（cursor 归零；已完成按输入指纹跳过，新增步骤照跑）</div>
   </div>
   <div class="card sm" style="left:1044px;top:54px;width:804px;height:120px;--ac:var(--ac-fsm);font-size:12px;">
-    <h3>行为保证（tests/test_runtime.py，44 个用例）</h3>
+    <h3>行为保证（111 个用例：55 + 13 + 9 + 6 + 8 + 7 + 8 + 5；含 native/daemon 热池/任务超时/CLI）</h3>
     <div class="l">· 同输入重跑：已完成步骤跳过（幂等），不重复扣费；输入变了：自动重跑</div>
-    <div class="l">· 步骤抛异常：按 retries 重试 → fallback → failed；返回 WAITING：落盘并退出，approve() 后继续</div>
+    <div class="l">· 步骤抛异常：按 retries 重试（可退避）→ fallback → failed；返回 WAITING：落盘并退出，approve() 后继续</div>
     <div class="l">· 进程被杀：重放 journal 恢复（尾部半行跳过；正在执行的一步最多重跑一次）；state.json 损坏当无状态</div>
     <div class="l">· 崩溃在写一半：state.json 原子写；步骤结果每步一行追加</div>
   </div>
 </div>
 
-<div class="ft">依据 2026-12-30 代码（v0.3.1，分支 feat/needs-and-lock）：src/taskflow/{runner,state,cache,trace}.py · tests/test_runtime.py · examples/demo.py · docs/design.md · docs/performance.md　|　github.com/chen-aigc/agent-taskflow　|　44 个测试全过</div>
+<div class="ft">v0.11.0（2026-12-31）：src/taskflow/{runner,hybrid,py_scheduler,jobs,cli,state,cache,trace}.py · tests/{test_runtime,test_hybrid,test_hybrid_security,test_local_extreme,test_py_fallback,test_native_jobs,test_daemon_native,test_control_cli}.py · github.com/chen-aigc/agent-taskflow　|　111 个测试（Linux CI 全过）</div>
 
 <!-- ============================ 连线 ============================ -->
 <svg class="wires" viewBox="0 0 2000 1600" xmlns="http://www.w3.org/2000/svg">

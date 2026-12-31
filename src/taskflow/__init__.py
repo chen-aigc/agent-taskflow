@@ -13,12 +13,24 @@
     · 每一步都落盘：宁可多写几个 KB，也不要重启后从头再跑
 """
 from .cache import Cache
+from .hybrid import GoScheduler, open_scheduler
+from .jobs import (
+    JobKind, get_job_kind, list_job_kinds, register_job_kind, unregister_job_kind,
+)
+from .py_scheduler import PyScheduler
 from .runner import Runner, Step, StepResult, WAITING
 from .state import RunStore, TaskState
 from .trace import Trace
 
 __all__ = [
     "Cache",
+    "GoScheduler",
+    "JobKind",
+    "PyScheduler",
+    "get_job_kind",
+    "list_job_kinds",
+    "open_scheduler",
+    "register_job_kind",
     "Runner",
     "RunStore",
     "Step",
@@ -26,4 +38,5 @@ __all__ = [
     "TaskState",
     "Trace",
     "WAITING",
+    "unregister_job_kind",
 ]

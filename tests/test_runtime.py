@@ -611,7 +611,10 @@ def test_scheme2_skip_does_not_build_payload(tmp_path, monkeypatch):
 
 
 def test_deep_nested_json_fails_gracefully(tmp_path):
-    """超深嵌套（JSON 递归溢出）不应让 run() 崩溃，按步骤失败处理；context 则初始化报错。"""
+    """超深嵌套：若解释器 json 抛 RecursionError → 步骤 failed / context 初始化 ValueError；
+    若当前解释器能序列化（不同 Python 版本/平台行为可能不同）→ 任务正常完成、不崩溃。
+    这里只测库对 RecursionError 的兜底，不假设某个固定深度必然触发。
+    """
     def deep(n):
         root = []
         cur = root
@@ -622,6 +625,20 @@ def test_deep_nested_json_fails_gracefully(tmp_path):
         return root
 
     d = deep(3000)
+    try:
+        json.dumps(d)
+        serializable = True
+    except RecursionError:
+        serializable = False
+    if serializable:
+        st = Runner([Step("deep", lambda p: StepResult(data=d))], tmp_path / "data",
+                    fsync=False).run()
+        assert st.status == STATUS_DONE
+        st2 = Runner([Step("a", lambda p: StepResult(data=1))], tmp_path / "ctx",
+                     context={"deep": d}, fsync=False).run()
+        assert st2.status == STATUS_DONE
+        return
+
     st = Runner([Step("deep", lambda p: StepResult(data=d))], tmp_path / "data").run()
     assert st.status == STATUS_FAILED
     assert "JSON" in st.error
@@ -863,3 +880,306 @@ def test_lock_timeout_waits_until_released(tmp_path):
     finally:
         release.set()
         t.join(5)
+
+
+# --------------------------------------------------------------------------
+# 2026-12-30 分支 feat/parallel-dag：单机并行 DAG（ThreadPoolExecutor）
+# --------------------------------------------------------------------------
+def test_parallel_runs_concurrently_with_limit(tmp_path):
+    import threading
+    import time
+
+    lock = threading.Lock()
+    stat = {"active": 0, "max": 0}
+
+    def mk(i):
+        def fn(payload):
+            with lock:
+                stat["active"] += 1
+                stat["max"] = max(stat["max"], stat["active"])
+            time.sleep(0.12)
+            with lock:
+                stat["active"] -= 1
+            return StepResult(data=i)
+        return fn
+
+    steps = [Step("s%d" % i, mk(i), needs=[]) for i in range(6)]
+    t0 = time.perf_counter()
+    st = Runner(steps, tmp_path, max_workers=3).run()
+    dt = time.perf_counter() - t0
+    assert st.status == STATUS_DONE
+    assert 2 <= stat["max"] <= 3, "应真的并行，且不超过 max_workers=3"
+    assert dt < 0.6, "6×0.12s 串行需 0.72s；3 并发应明显更快"
+
+
+def test_parallel_dag_dependencies_and_join(tmp_path):
+    import time
+
+    seen = {}
+
+    def mk(tag, sleep=0):
+        def fn(payload):
+            if sleep:
+                time.sleep(sleep)
+            seen[tag] = sorted((payload.get("prior") or {}).keys())
+            return StepResult(data=tag)
+        return fn
+
+    steps = [
+        Step("a", mk("a", 0.05), needs=[]),
+        Step("b", mk("b", 0.05), needs=[]),
+        Step("c", mk("c", 0.05), needs=[]),
+        Step("d", mk("d"), needs=["a", "b", "c"]),   # join：等三个都完成
+        Step("e", mk("e"), needs=["d"]),
+    ]
+    st = Runner(steps, tmp_path, max_workers=3).run()
+    assert st.status == STATUS_DONE
+    assert seen == {"a": [], "b": [], "c": [], "d": ["a", "b", "c"], "e": ["d"]}
+    assert st.steps["d"]["data"] == "d" and st.steps["e"]["data"] == "e"
+
+
+def test_parallel_and_sequential_keys_interchangeable(tmp_path):
+    calls = []
+
+    def mk(tag):
+        def fn(payload):
+            calls.append(tag)
+            return StepResult(data=tag + str(payload["context"].get("v", "")))
+        return fn
+
+    steps = [
+        Step("a", mk("a"), needs=[]),
+        Step("b", mk("b"), needs=[]),
+        Step("c", mk("c"), needs=["a", "b"]),
+        Step("d", mk("d")),                    # needs=None：依赖全部前序（在并行模式下仍串行）
+    ]
+    ctx = {"v": 1}
+    st = Runner(steps, tmp_path / "p", context=ctx, max_workers=3).run()
+    assert st.status == STATUS_DONE
+    calls.clear()
+    st2 = Runner(steps, tmp_path / "p", context=ctx, max_workers=1).run()
+    assert st2.status == STATUS_DONE and calls == [], "并行跑完后顺序续跑应全部跳过（key 一致）"
+
+    st3 = Runner(steps, tmp_path / "s", context=ctx, max_workers=1).run()
+    assert st3.status == STATUS_DONE
+    calls.clear()
+    st4 = Runner(steps, tmp_path / "s", context=ctx, max_workers=3).run()
+    assert st4.status == STATUS_DONE and calls == [], "顺序跑完后并行重跑应全部跳过（key 一致）"
+
+
+def test_parallel_failure_then_resume(tmp_path):
+    import time
+
+    fail = {"on": True}
+    calls = []
+
+    def mk(tag, sleep=0):
+        def fn(payload):
+            calls.append(tag)
+            if tag == "a" and sleep:
+                time.sleep(sleep)
+            if tag == "b" and fail["on"]:
+                raise RuntimeError("b boom")
+            return StepResult(data=tag)
+        return fn
+
+    steps = [
+        Step("a", mk("a", 0.08), needs=[]),
+        Step("b", mk("b"), needs=[]),
+        Step("c", mk("c"), needs=["a"]),
+        Step("d", mk("d"), needs=["b"]),
+    ]
+    d = tmp_path / "fail"
+    st = Runner(steps, d, max_workers=2).run()
+    assert st.status == STATUS_FAILED
+    assert "b boom" in st.error
+    assert "d" not in st.steps, "依赖失败步骤的 d 不应被执行"
+
+    calls.clear()
+    fail["on"] = False
+    st2 = Runner(steps, d, max_workers=2).run()
+    assert st2.status == STATUS_DONE
+    assert "a" not in calls, "已完成的 a 应幂等跳过"
+    assert set(calls) == {"b", "c", "d"}, "只重跑失败 b 与未执行 c、d"
+
+
+def test_parallel_waiting_then_approve(tmp_path):
+    calls = {}
+
+    def mk(tag, gate=False):
+        def fn(payload):
+            calls[tag] = calls.get(tag, 0) + 1
+            if gate and not payload.get("approved"):
+                return WAITING
+            return StepResult(data=[tag, payload.get("note") or ""])
+        return fn
+
+    steps = [
+        Step("a", mk("a"), needs=[]),
+        Step("g", mk("g", True), needs=[]),
+        Step("b", mk("b"), needs=[]),
+    ]
+    d = tmp_path / "wait"
+    r = Runner(steps, d, max_workers=2)
+    st = r.run()
+    assert st.status == STATUS_WAITING and st.waiting_step == "g"
+
+    r2 = Runner(steps, d, max_workers=2)
+    assert r2.approve("同意") is True
+    st2 = r2.run()
+    assert st2.status == STATUS_DONE
+    assert st2.steps["g"]["data"] == ["g", "同意"]
+    assert calls["g"] == 2 and calls["a"] == 1 and calls["b"] == 1, "非 gate 步骤只执行一次"
+
+
+def test_parallel_default_needs_remain_sequential(tmp_path):
+    import threading
+    import time
+
+    order = []
+    lock = threading.Lock()
+
+    def mk(tag):
+        def fn(payload):
+            with lock:
+                order.append(("start", tag))
+            time.sleep(0.03)
+            with lock:
+                order.append(("end", tag))
+            return StepResult(data=tag)
+        return fn
+
+    steps = [Step("a", mk("a"), needs=[]), Step("b", mk("b")), Step("c", mk("c"))]
+    st = Runner(steps, tmp_path, max_workers=4).run()
+    assert st.status == STATUS_DONE
+    assert order == [("start", "a"), ("end", "a"), ("start", "b"), ("end", "b"),
+                     ("start", "c"), ("end", "c")], "needs=None 依赖全部前序，仍应串行"
+
+
+def test_parallel_trace_and_events_thread_safe(tmp_path):
+    import json as _json
+
+    calls = {"n": 0}
+
+    def flaky(payload):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise RuntimeError("retry me")
+        return StepResult(data=1)
+
+    def mk(i):
+        def fn(payload):
+            return StepResult(data=payload["context"]["n"] + i)
+        return fn
+
+    steps = [Step("a", flaky, retries=3, needs=[]),
+             Step("b", mk(1), needs=[]),
+             Step("c", mk(2), needs=[])]
+    tp = tmp_path / "trace.jsonl"
+    st = Runner(steps, tmp_path, context={"n": 1}, max_workers=3, trace_path=str(tp)).run()
+    assert st.status == STATUS_DONE and st.steps["a"]["attempts"] == 3
+    rows = [_json.loads(l) for l in tp.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert any(r.get("event") == "retry" for r in rows)
+    ev = RunStore(tmp_path).events()
+    assert all("event" in e for e in ev)
+
+
+def test_parallel_requires_scheme2_and_valid_workers(tmp_path):
+    with pytest.raises(ValueError):
+        Runner([Step("a", lambda p: StepResult(data=1))], tmp_path / "v", max_workers=0)
+    d = tmp_path / "legacy"
+    d.mkdir()
+    (d / "state.json").write_text(json.dumps(
+        {"task_id": "legacy", "status": "pending", "cursor": 0, "steps": {}}), encoding="utf-8")
+    r = Runner([Step("a", lambda p: StepResult(data=1))], d, max_workers=2)
+    with pytest.raises(ValueError):
+        r.run()
+
+
+def test_parallel_cache_hits_across_workdirs(tmp_path):
+    calls = []
+
+    def mk(tag):
+        def fn(payload):
+            calls.append(tag)
+            return StepResult(data=tag, tokens=5)
+        return fn
+
+    steps = [
+        Step("a", mk("a"), needs=[], cache=True),
+        Step("b", mk("b"), needs=[], cache=True),
+        Step("c", mk("c"), needs=["a", "b"], cache=True),
+    ]
+    cache = str(tmp_path / "cache.jsonl")
+    st1 = Runner(steps, tmp_path / "w1", cache_dir=cache, max_workers=3).run()
+    assert st1.status == STATUS_DONE and sorted(calls) == ["a", "b", "c"]
+    calls.clear()
+    st2 = Runner(steps, tmp_path / "w2", cache_dir=cache, max_workers=3).run()
+    assert st2.status == STATUS_DONE and calls == [], "并发 DAG 下同输入应全部命中缓存"
+    assert st2.total_tokens() == 0
+
+
+def test_parallel_failure_stops_queued_steps(tmp_path):
+    """有界在途：一个步骤失败后，未开始排队的步骤不应被执行（最多 max_workers 个在途）。"""
+    import threading
+    import time
+
+    calls = []
+    lock = threading.Lock()
+    fail = {"on": True}
+
+    def mk(i):
+        def fn(payload):
+            with lock:
+                calls.append(i)
+            if i == 0 and fail["on"]:
+                raise RuntimeError("boom")
+            time.sleep(0.03)
+            return StepResult(data=i)
+        return fn
+
+    steps = [Step("s%02d" % i, mk(i), needs=[], retries=0) for i in range(50)]
+    d = tmp_path / "bounded"
+    st = Runner(steps, d, max_workers=4, fsync=False).run()
+    assert st.status == STATUS_FAILED and "boom" in st.error
+    assert len(calls) <= 4, "未开始的排队步骤不应执行：实际调用 %s" % sorted(calls)
+    first = set(calls)
+
+    calls.clear()
+    fail["on"] = False
+    st2 = Runner(steps, d, max_workers=4, fsync=False).run()
+    assert st2.status == STATUS_DONE and len(st2.steps) == 50
+    assert set(calls) == set(range(50)) - (first - {0}), "只补跑失败步骤与未开始步骤"
+
+
+def test_parallel_waiting_stops_queued_steps(tmp_path):
+    import threading
+    import time
+
+    calls = []
+    lock = threading.Lock()
+
+    def mk(i):
+        def fn(payload):
+            with lock:
+                calls.append(i)
+            if i == 0 and not payload.get("approved"):
+                return WAITING
+            time.sleep(0.02)
+            return StepResult(data=i)
+        return fn
+
+    steps = [Step("s%02d" % i, mk(i), needs=[]) for i in range(50)]
+    d = tmp_path / "waitq"
+    r = Runner(steps, d, max_workers=4, fsync=False)
+    st = r.run()
+    assert st.status == STATUS_WAITING and st.waiting_step == "s00"
+    assert len(calls) <= 4, "WAITING 后未开始排队的步骤不应执行"
+    first = set(calls)
+
+    calls.clear()
+    r2 = Runner(steps, d, max_workers=4, fsync=False)
+    r2.approve("ok")
+    st2 = r2.run()
+    assert st2.status == STATUS_DONE and len(st2.steps) == 50
+    assert set(calls) == set(range(50)) - (first - {0})
