@@ -76,16 +76,34 @@ class Cache:
                     row = json.loads(line)
                 except Exception:  # noqa: BLE001  崩溃时的半行，跳过
                     continue
+                # 合法 JSON 但不是对象（123/null/数组/字符串）或 key 不可哈希：按坏行跳过，
+                # 否则缓存加载会抛 TypeError，让「缓存只是优化」的承诺失效。
+                if not isinstance(row, dict):
+                    continue
                 # 兼容旧格式（{"h": 指纹, "r": 结果}）：早期狼人杀缓存就是这么存的，
                 # 不兼容的话升级后旧缓存全失效，重放会白花钱。
                 if "k" in row:
+                    key = row.get("k")
+                    if key is None:
+                        continue
+                    try:
+                        hash(key)
+                    except TypeError:          # list/dict 等不可哈希 key 无法进内存表
+                        continue
                     if row.get("d"):
-                        self.data.pop(row["k"], None)     # 墓碑：该 key 已被淘汰
+                        self.data.pop(key, None)     # 墓碑：该 key 已被淘汰
                     else:
-                        self.data[row["k"]] = row
+                        self.data[key] = row
                 elif "h" in row:
-                    self.data[row["h"]] = {"k": row["h"], "v": row.get("r", ""),
-                                           "t": row.get("t", 0), "ts": row.get("ts", 0)}
+                    key = row.get("h")
+                    if key is None:
+                        continue
+                    try:
+                        hash(key)
+                    except TypeError:
+                        continue
+                    self.data[key] = {"k": key, "v": row.get("r", ""),
+                                      "t": row.get("t", 0), "ts": row.get("ts", 0)}
 
     def get(self, key):
         """命中返回缓存值（可能是任何 JSON 值），未命中返回 None。"""

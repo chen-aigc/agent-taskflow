@@ -86,8 +86,8 @@
 | 输入 | 行为 |
 |---|---|
 | `steps.jsonl` 混入非法 UTF-8 行 | 只跳过坏行；其余步骤仍是已完成，重跑零调用；DONE compact 清掉坏行 |
-| `events.jsonl` 混入非法 UTF-8 | `events()`/`trim_events()` 跳过坏行；好事件可读、trim 正常 |
-| `cache` 混入非法 UTF-8 | 跳过坏行，旧好 key 仍命中；Runner 带 `cache_dir` 不崩 |
+| `events.jsonl` 混入非法 UTF-8/坏 JSON/非对象行 | `events()`/`trim_events()` 跳过坏行；好事件可读、trim 正常（只保留合法事件对象） |
+| `cache` 混入非法 UTF-8/非对象行/不可哈希 key | 跳过坏行，旧好 key 仍命中；Runner 带 `cache_dir` 不崩（缓存损坏只导致未命中） |
 | 步骤名/needs/task_id/context 含未配对代理项（`\ud800`） | Runner 初始化即 `ValueError`（不在 `run()` 中途崩溃）；正常中文/emoji 可用 |
 | 步骤 data 含代理项 | 记 `failed`（不崩溃、不留在 running） |
 

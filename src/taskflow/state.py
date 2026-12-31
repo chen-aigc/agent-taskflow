@@ -111,13 +111,25 @@ class TaskState:
                 raise ValueError("%s 必须是数字" % key)
         return cls(**d)
 
+    def _sum_step_field(self, field):
+        """汇总步骤成本字段；损坏条目的非数值按 0 跳过（不能因一条坏记录让任务收尾崩溃）。"""
+        total = 0
+        for entry in (self.steps or {}).values():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                total += int(entry.get(field) or 0)
+            except (TypeError, ValueError):
+                continue
+        return total
+
     def total_tokens(self) -> int:
         """汇总各步骤记录的 tokens（步骤字段是成本权威记录）。"""
-        return sum(int((s or {}).get("tokens") or 0) for s in self.steps.values())
+        return self._sum_step_field("tokens")
 
     def total_cost_si(self) -> int:
         """汇总各步骤记录的 cost_si（单位 10^-6 元）。"""
-        return sum(int((s or {}).get("cost_si") or 0) for s in self.steps.values())
+        return self._sum_step_field("cost_si")
 
 
 def _atomic_write_lines(path: Path, lines, fsync: bool = True) -> None:
@@ -444,9 +456,11 @@ class RunStore:
                 if not line:
                     continue
                 try:
-                    out.append(json.loads(line))
+                    obj = json.loads(line)
                 except Exception:  # noqa: BLE001
                     continue
+                if isinstance(obj, dict):
+                    out.append(obj)
         return out
 
     def trim_events(self, keep_last=1000):
@@ -470,6 +484,12 @@ class RunStore:
                 except UnicodeDecodeError:
                     continue       # 非法 UTF-8 行按坏行丢弃
                 if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:  # noqa: BLE001  半行/坏 JSON 不是事件
+                    continue
+                if not isinstance(obj, dict):
                     continue
                 total += 1
                 kept.append(line)        # 滑动窗口，内存 O(keep_last)

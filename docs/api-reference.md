@@ -91,7 +91,7 @@ Runner(
 | 方法 | 行为 |
 |---|---|
 | `run(timeout=None) -> TaskState` | 获取 workdir 锁、重读状态、执行/继续任务；成功/等待/失败均返回 `TaskState`；锁与文件句柄在结束时释放/关闭。`timeout` 覆盖构造参数 |
-| `approve(note="") -> bool` | 获取 workdir 锁并重读磁盘状态；仅 `status == "waiting"` 时返回 True：写 `approved_step`、`waiting_input={"approved": True, "note": note}`、状态改 `running`；否则返回 False。不执行步骤。workdir 被占用时抛 `RuntimeError` |
+| `approve(note="") -> bool` | 获取 workdir 锁并重读磁盘状态；仅磁盘上的 `status == "waiting"` 时返回 True：写 `approved_step`、`waiting_input={"approved": True, "note": note}`、状态改 `running`；否则返回 False（磁盘状态不存在时也不凭内存旧状态批准）。不执行步骤。workdir 被占用时抛 `RuntimeError` |
 | `result_of(name)` | 返回该步骤 `data`；不存在返回 `None` |
 | `cost_summary() -> dict` | `{"tokens": int, "cost_si": int, "steps": int, "status": str}` |
 | 属性 `state` | 当前 `TaskState` |
@@ -170,8 +170,8 @@ RunStore(root, fsync=True)
 | `append_step(name, entry, data_text=None)` | 追加 `steps.jsonl`；`fsync` 时每行 fsync；写失败抛 `OSError` |
 | `compact(state=None) -> dict` | 按 journal 每步最后一行原子重写 `steps.jsonl`；返回 `steps/before/after/compacted` |
 | `event(kind, **fields)` | 追加 `events.jsonl`（flush） |
-| `events() -> list[dict]` | 读取合法事件行（坏行跳过） |
-| `trim_events(keep_last=1000) -> dict` | 原子重写只保留最近 N 条；返回 `kept/removed/before/after` |
+| `events() -> list[dict]` | 读取合法事件对象行（坏 UTF-8/坏 JSON/非对象行跳过） |
+| `trim_events(keep_last=1000) -> dict` | 只统计/保留合法事件对象，原子重写只保留最近 N 条；返回 `kept/removed/before/after` |
 | `acquire_lock(timeout=0.0)` / `release_lock()` | 单写者文件锁；占用超时抛 `RuntimeError` |
 | `close()` | 关闭 journal/events 句柄并释放锁 |
 
@@ -186,7 +186,7 @@ Cache(path, max_entries=None)
 ```
 
 - `get(key)`（未命中返回 `None`）、`has(key)`、`put(key, value, tokens=0)`、`compact() -> dict`、`close()`、`stats() -> dict`。
-- JSONL 格式、FIFO 淘汰、墓碑、坏行跳过见 [state-and-recovery.md](state-and-recovery.md) §4。
+- JSONL 格式、FIFO 淘汰、墓碑、坏行跳过（含合法 JSON 但非对象/不可哈希 key 的行）见 [state-and-recovery.md](state-and-recovery.md) §4。
 - 只有在 `Runner(cache_dir=<file>)` 且 `Step(cache=True)` 时才自动参与 Runner。
 
 ### `Trace`

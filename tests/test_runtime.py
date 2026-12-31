@@ -37,6 +37,18 @@ def test_state_atomic_roundtrip(tmp_path):
     assert recovered is not None and recovered.key_scheme == 2
     assert recovered.steps["a"]["data"] == {"x": 1}
     # 没有 journal 时坏 state 才当作没有状态（见 test_state_wrong_types_do_not_crash_runner 第一轮）
+    # journal 条目结构合法但成本字段类型损坏：汇总按 0 跳过，不让任务收尾/预算/CLI 崩掉
+    bad_wd = tmp_path / "w_bad_tokens"
+    bad_wd.mkdir()
+    (bad_wd / "steps.jsonl").write_text(
+        '{"name": "ghost", "state": {"ok": true, "tokens": "oops", "cost_si": "bad"}}\n'
+        '{"name": "good", "state": {"ok": true, "tokens": 3, "cost_si": 4}}\n',
+        encoding="utf-8")
+    bad_store = RunStore(bad_wd)
+    loaded_bad = bad_store.load()
+    bad_store.close()
+    assert loaded_bad is not None
+    assert loaded_bad.total_tokens() == 3 and loaded_bad.total_cost_si() == 4
 
 
 def test_runner_runs_steps_in_order(tmp_path):
@@ -152,6 +164,14 @@ def test_runner_human_in_the_loop(tmp_path):
     finally:
         holder.store.release_lock()
     assert Runner([Step("confirm", needs_approval)], busy_dir).approve("同意") is True
+
+    # 磁盘状态被删除/清空后，不能凭内存里的旧 waiting 状态批准并重建 state.json
+    gone_dir = tmp_path / "gone_approve"
+    gone_runner = Runner([Step("confirm", needs_approval)], gone_dir)
+    assert gone_runner.run().status == STATUS_WAITING
+    (gone_dir / "state.json").unlink()
+    assert gone_runner.approve("同意") is False
+    assert not (gone_dir / "state.json").exists()
 
 
 def test_runner_crash_then_resume(tmp_path):

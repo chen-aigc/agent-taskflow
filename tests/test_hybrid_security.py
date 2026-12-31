@@ -278,6 +278,16 @@ def test_security_invalid_utf8_events_and_cache_are_skipped(tmp_path):
     evs2 = store2.events()
     store2.close()
     assert len(evs2) == 2 and all(isinstance(e, dict) for e in evs2)
+    # 合法 JSON 但不是事件对象/是坏 JSON 的行：读取跳过，trim 也不计入保留事件
+    with open(wd / "events.jsonl", "a", encoding="utf-8") as fh:
+        fh.write("123\n\"not-an-object\"\n[1, 2]\n{broken\n")
+        fh.write('{"ts": 1, "event": "tail"}\n')
+    store3 = RunStore(wd)
+    evs3 = store3.events()
+    assert all(isinstance(e, dict) for e in evs3) and evs3[-1]["event"] == "tail"
+    info3 = store3.trim_events(keep_last=1)
+    assert info3["kept"] == 1 and store3.events() == [{"ts": 1, "event": "tail"}]
+    store3.close()
 
     cache_path = tmp_path / "cache.jsonl"
     c = Cache(cache_path)
@@ -288,6 +298,14 @@ def test_security_invalid_utf8_events_and_cache_are_skipped(tmp_path):
     c2 = Cache(cache_path)
     assert c2.get("k1") == {"v": 1}, "坏 UTF-8 行应跳过，好行仍可读"
     c2.close()
+    # 合法 JSON 但不是对象/不可哈希 key 的行同样跳过，不能让缓存加载崩掉
+    with open(cache_path, "a", encoding="utf-8") as fh:
+        fh.write("123\nnull\n[1, 2]\n\"text\"\n")
+        fh.write('{"k": ["unhashable"], "v": 1}\n')
+        fh.write('{"k": "k2", "v": {"v": 3}}\n')
+    c3 = Cache(cache_path)
+    assert c3.get("k1") == {"v": 1} and c3.get("k2") == {"v": 3}
+    c3.close()
     st = Runner([Step("a", lambda p: StepResult(data={"v": 2}), needs=[], cache=True)],
                 tmp_path / "w2", cache_dir=cache_path, fsync=False).run()
     assert st.status == STATUS_DONE

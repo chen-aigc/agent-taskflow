@@ -147,7 +147,7 @@ waiting 必须先 approve() 再 run()；未批准直接 run() 返回 waiting（s
 - `run()` 开始前获取 workdir 独占锁（`.lock`）；`lock_timeout` 控制重试等待；拿锁后重新从磁盘加载最新状态。
 - `run()` 从 `done` 再次调用时清空 cursor/批准状态，从 0 重扫；已完成步骤靠 key 跳过，新增步骤继续执行。
 - `waiting` 状态下未 `approve()` 直接 `run()`：只记录 `still_waiting` trace 并返回原状态，不执行。
-- `approve(note="")`：先获取 workdir 单写者锁并重读磁盘状态（避免调用方持有的 Runner 状态过期），仅当 `status == waiting` 时生效；将 `waiting_step` 的记录转为 `approved_step`，在 `waiting_input` 写入 `approved=True`、`note`，并把任务状态改回 `running`；不执行步骤，需要下一次 `run()`；返回后释放锁。
+- `approve(note="")`：先获取 workdir 单写者锁并重读磁盘状态（避免调用方持有的 Runner 状态过期），仅当磁盘上的 `status == waiting` 时生效；磁盘状态已被删除/清空时不凭内存旧状态批准（返回 `False`）。批准时把 `waiting_step` 的记录转为 `approved_step`，在 `waiting_input` 写入 `approved=True`、`note`，并把任务状态改回 `running`；不执行步骤，需要下一次 `run()`；返回后释放锁。
 - 批准只对下一步中被批准的那个步骤生效；该步骤完成/失败/再次 WAITING 后清除。
 - CLI `approve` 与 `Runner.approve` 同信任边界（workdir 写权限），只是多了单写者锁和状态检查。
 

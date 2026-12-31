@@ -1241,10 +1241,13 @@ class Runner:
         self.store.acquire_lock(self.lock_timeout)
         try:
             loaded = self.store.load()
-            if loaded is not None and not getattr(loaded, "task_id", ""):
-                loaded.task_id = self.task_id
             if loaded is not None:
+                if not getattr(loaded, "task_id", ""):
+                    loaded.task_id = self.task_id
                 self.state = loaded
+            elif self.state.status == STATUS_WAITING:
+                # 磁盘状态已不存在（被删除/清空）：不能凭内存里的旧 waiting 状态批准并重建
+                return False
             st = self.state
             if st.status != STATUS_WAITING:
                 return False

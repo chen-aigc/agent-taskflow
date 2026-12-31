@@ -47,7 +47,7 @@
 | `waiting_step` | str | 正在等待人工确认的步骤名 |
 | `approved_step` | str | 最近被批准、尚待执行的步骤名（批准只对该步生效） |
 | `waiting_input` | object | 等待/批准时保存的附加输入；`approve()` 写入 `approved=True`、`note` |
-| `tokens` / `cost_si` | int | 任务级累计；`RunStore.save()` 在 `key_scheme=2` 时从步骤重新汇总写入（与步骤条目一致）；逐步骤权威记录仍在步骤条目中 |
+| `tokens` / `cost_si` | int | 任务级累计；`RunStore.save()` 在 `key_scheme=2` 时从步骤重新汇总写入（与步骤条目一致）；逐步骤权威记录仍在步骤条目中；汇总时损坏的非数值字段按 0 跳过（不会因一条坏记录让收尾/预算检查崩溃） |
 | `error` | str | 任务失败/超时/预算错误信息 |
 | `created` / `updated` | float | Unix 时间戳 |
 | `key_scheme` | int | `2` = 当前格式；`1` = 旧格式（步骤数据内联在 state.json） |
@@ -103,7 +103,7 @@
 - `event` 名称来自 Runner 的 `_emit`：`run_start`、`step_ok`、`wait`、`approve`、`done`、`failed`（不同事件携带字段以实际写入为准）。
 - `Runner(on_event=fn)` 收到与 `events.jsonl` 同名的 `name` 和 `fields`；回调异常只写 trace，不影响任务。
 - `events.jsonl` 使用 append + flush（不额外 fsync）；不是恢复的权威数据源。
-- 读取时跳过坏 UTF-8/坏 JSON 行；`RunStore.trim_events(keep_last=N)` 原子重写只保留最近 N 条；CLI 命令 `events` / `trim-events`。
+- 读取时跳过坏 UTF-8/坏 JSON/非对象行（`events()` 只返回 dict）；`RunStore.trim_events(keep_last=N)` 同样只统计并保留合法事件对象、原子重写只保留最近 N 条；CLI 命令 `events` / `trim-events`。
 - 长期运行任务可按需 trim，避免事件文件无限增长。
 
 ### 动作缓存（`cache_dir` 指定的 JSONL 文件）
@@ -119,7 +119,7 @@
 - 命中：返回 `v`；Runner 把结果作为 `source="cache"` 的步骤落盘，`tokens=cost_si=0`，不重新执行。
 - 写入：`Step.cache=True`、`StepResult.ok=True` 且 `source != "fallback"`。先序列化/写盘成功，再更新内存。
 - `max_entries`：达到上限后按插入顺序淘汰最旧 key（FIFO，不是 LRU），写墓碑；墓碑数 > `max(64, len(data))` 时自动 `compact()`。
-- 读取兼容旧格式 `{"h": key, "r": value, ...}`；坏行/坏 UTF-8 逐行跳过。
+- 读取兼容旧格式 `{"h": key, "r": value, ...}`；坏行/坏 UTF-8/合法 JSON 但非对象/不可哈希 key 的行逐行跳过（缓存损坏只导致未命中，不崩）。
 - `Cache.compact()`：关闭句柄 → 原子重写只保留活跃条目；`Cache.close()` 关闭文件句柄。
 - 缓存是**优化**：损坏/缺失只导致未命中，不破坏任务正确性；缓存无签名，受 workdir/文件写权限边界保护。
 
