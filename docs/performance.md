@@ -1,6 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
+> 优化：v0.13.0（上一行全部 + CuPy GPU worker 真机验证：本机 RTX 3060，Go 池 0.723s / Python 保底 0.704s，6 job×2 workers 0.698s，幂等复跑 0 提交；详见 `docs/gpu_verification.md`）
 > 优化：v0.12.0（上一行全部 + 故障注入与恢复（state.json 丢失从 journal 重放已完成步骤、写失败 fail-fast、worker 崩溃风暴、kill Go 续跑 native daemon）+ 长稳浸泡补充（12 分钟主 + 2 分钟 chaos）；吞吐/基准数字沿用 v0.10.0 实测），见 `docs/hybrid.md`、`docs/security.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
@@ -136,7 +137,8 @@
 | `examples/native_worker_demo.py`（primes 2M/3M + hash 5M×4，3 jobs） | — | Go 池 0.106s（复跑 0.079s，提交 0）/ Python 保底 0.110s（复跑 0.072s，提交 0） | 输出一致，source=native:* |
 | 200 × primes(1000) 一次性，w=1 / w=4 | — | 2.969s / 1.047s | 每 job 起进程 |
 | 200 × primes(1000) 常驻 daemon，w=1 / w=4 | — | **0.160s / 0.127s** | 热池复用：**18.6× / 8.3×** |
-| `examples/gpu_worker_demo.py --device cpu`（PyTorch CPU，2 jobs） | — | Go 池 3.226s（含 torch 导入与 worker 启动）；幂等复跑提交 0 | GPU 真机未验证（本机无 CUDA Toolkit/nvcc、torch CPU 版） |
+| `examples/gpu_worker_demo.py --device cuda --backend cupy`（CuPy，2 jobs，本机 RTX 3060） | — | **Go 池 0.723s / Python 保底 0.704s**；幂等复跑提交 0；6 job×2 workers 0.698s | **GPU 真机已验证**（结果与 CPU 公式一致；含 CuPy 导入/启动/NVRTC 首次编译；见 gpu_verification.md） |
+| `examples/gpu_worker_demo.py --device cpu`（PyTorch CPU，2 jobs） | — | Go 池 3.226s（含 torch 导入与 worker 启动）；幂等复跑提交 0 | 无 GPU 协议 smoke；PyTorch CUDA 路径未在本机验证 |
 
 > 结论：内置轻量算子用 Go 原生最省（无子进程）；行业重活/GPU 用 native worker（C++/CUDA/GPU 同一 argv → 一行 JSON 契约）。worker 是受信代码，参数校验/白名单由注册的 `normalize` 负责。
 
@@ -242,8 +244,12 @@ python examples/native_worker_demo.py
 python examples/native_worker_demo.py --no-go
 python benchmarks/hybrid_cpp_fuzz.py --bin hybrid/bin/cpu_worker --iterations 200 --seed 20261231
 
-# GPU 常驻 worker 模板（本机 --device cpu smoke；GPU 机器用 --device cuda，需 CUDA 版 torch）
-python examples/gpu_worker_demo.py --device cpu
+# GPU 常驻 worker（本机 RTX 3060 已验证；需 pip install cupy-cuda12x nvidia-cuda-nvrtc-cu12 nvidia-cuda-runtime-cu12 nvidia-cublas-cu12）
+python examples/gpu_worker_demo.py --device cuda --backend cupy
+# 无 GPU 时的协议 smoke（PyTorch CPU 版）
+python examples/gpu_worker_demo.py --device cpu --backend torch
+# GPU 自动化测试（无 cupy/GPU 自动 skip）
+python -m pytest tests/test_gpu_worker.py -q
 
 # Linux race 检查
 go build -C hybrid/go_scheduler -race -o /tmp/go_scheduler_race .

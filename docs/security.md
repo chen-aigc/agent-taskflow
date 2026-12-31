@@ -1,4 +1,4 @@
-# 安全测试报告（taskflow 单机版，v0.12.0）
+# 安全测试报告（taskflow 单机版，v0.13.0）
 
 > 日期：2026-12-31 · 范围：`feat/hybrid-go-cpp` 分支（Python 编排 + Go 并发池 + 内置 Go/Python 算子 + **代码级注册的 native worker（C++ / CUDA / GPU / 任意可执行）**）。测试仅在本机对本人仓库进行，未对任何外部系统做探测。
 
@@ -6,7 +6,7 @@
 
 | 项 | 结果 |
 |---|---|
-| 自动化测试 | Python 全量 **116 条**（Linux CI 116 passed；Windows 115 passed + 1 skipped：POSIX 锁边界）；安全回归 `tests/test_hybrid_security.py` **9 条**；本地增强 `tests/test_local_extreme.py` 6 条；Python 保底 `tests/test_py_fallback.py` **8 条**；native worker `tests/test_native_jobs.py` **7 条**；常驻热池 `tests/test_daemon_native.py` **8 条**；运行控制/CLI `tests/test_control_cli.py` **5 条**；故障注入 `tests/test_fault_injection.py` **5 条** |
+| 自动化测试 | Python 全量 **119 条函数**（Linux CI 116 passed + 1 skipped；Windows 115 passed + 2 skipped：POSIX 锁边界 + 无 GPU 时 GPU 测试模块整体 skip；带 CuPy+GPU 的独立 venv 里 `tests/test_gpu_worker.py` **3 passed**）；安全回归 `tests/test_hybrid_security.py` **9 条**；本地增强 `tests/test_local_extreme.py` 6 条；Python 保底 `tests/test_py_fallback.py` **8 条**；native worker `tests/test_native_jobs.py` **7 条**；常驻热池 `tests/test_daemon_native.py` **8 条**；运行控制/CLI `tests/test_control_cli.py` **5 条**；故障注入 `tests/test_fault_injection.py` **5 条**；CuPy GPU 真机 `tests/test_gpu_worker.py` **3 条**（无 GPU 自动 skip） |
 | Go 侧 | 7 个单测（含 TestRunJobDaemon）+ 2 个 fuzz（FuzzHash/FuzzPrimes）；`go vet`、`go test -race`、race 随机浸泡（3 轮×160 作业，0 DATA RACE）、Fuzz 各 5s 均通过 |
 | C++ 侧 | `hybrid/cpp/cpu_worker.cpp`（参考 native worker）：本地 `hybrid_cpp_fuzz.py` 96 例（bad=0）；CI 跑 ASan/UBSan 参数 fuzz 200 例 + GLIBCXX 加固构建 fuzz 200 例 |
 | 输入面 | 内置 job 白名单（多余 `bin/args/cmd/shell` 丢弃）、类型/范围校验、分发再校验；自定义 kind 由注册的 `normalize` 校验、`argv` 分发时重新构造、`argv[0]` 必须存在、NUL 拒绝；步骤名协议注入、畸形 Go 协议、非 JSON 结果/协议错误/EOF 全部 fail-closed |
@@ -14,7 +14,7 @@
 | 常驻热池（daemon） | worker 只启动一次（ready 握手 ≤ startup_timeout_ms，默认 30s，可配到 3600s）；按 (spawn, env, max_output) 分池复用；`ok:false` 后复用；超时/坏 JSON/崩溃/洪泛丢弃并重起；空闲 ≤ workers；env 注入（如 CUDA_VISIBLE_DEVICES）；关停先 shutdown 1s 未退再杀进程树 |
 | 运行控制/CLI | 任务级 `task_timeout`/`run(timeout)`：到点停止提交并按协议 `cancel` 取消在途 job（内置算子协作检查、oneshot 杀进程树、daemon 丢弃）；`token_budget`/`cost_budget_si` 超限即 failed 并停止提交新步骤；`on_event` 在 Runner 线程同步回调（异常被吞并写 trace）；CLI `inspect` 只读、`approve/trim-events/compact` 持 workdir 单写者锁、错误目录退出码 2；不执行步骤代码 |
 | 静态检查 | 无 `shell=True`/`os.system`/`eval`/`exec`/`pickle`；Go `os/exec` 仅用于执行受信 argv/spawn（参数数组、不经 shell；进程树回收用 `taskkill`）；`go vet` 通过；无密钥/凭据命中；CI：`permissions: contents: read`、actions 固定 commit SHA、pytest 失败写 annotations |
-| 接受的信任边界 | workdir 状态/审批/journal/缓存无签名（可伪造 approval/结果/缓存、硬链接写穿 journal）；POSIX 删除 `.lock` 可绕过单写者锁（Linux CI 实测）；`GoScheduler.submit()`/Go stdin/`PyScheduler.submit()` 是低层提交原语（可传任意 argv/kind，绕过 Python 校验）；`register_job_kind` 的 `normalize`/`argv`/`worker`/`env` 与业务代码同级受信；Python 步骤 timeout 是软超时（线程不可强杀）；**不强制** CPU/内存/磁盘配额；进程树回收是尽力而为（worker 故意 detached 的进程不保证回收）；GPU 真机未在本机验证 |
+| 接受的信任边界 | workdir 状态/审批/journal/缓存无签名（可伪造 approval/结果/缓存、硬链接写穿 journal）；POSIX 删除 `.lock` 可绕过单写者锁（Linux CI 实测）；`GoScheduler.submit()`/Go stdin/`PyScheduler.submit()` 是低层提交原语（可传任意 argv/kind，绕过 Python 校验）；`register_job_kind` 的 `normalize`/`argv`/`worker`/`env` 与业务代码同级受信；Python 步骤 timeout 是软超时（线程不可强杀）；**不强制** CPU/内存/磁盘配额；进程树回收是尽力而为（worker 故意 detached 的进程不保证回收）；CuPy GPU 真机已验证（RTX 3060；PyTorch CUDA 与 nvcc 的 .cu 未在本机验证） |
 
 ## 二、威胁模型
 
@@ -97,7 +97,7 @@
 
 **(a) 伪造人工审批**：`state.json` 无签名。任务停在 `waiting`（gate）后，改成 `status=running, approved_step=gate, waiting_input.approved=true, note=forged`，新 Runner 直接执行并 `done`（`gate` 数据为 `{"approved": true, "note": "forged"}`）。有 workdir 写权限者可绕过 `approve()`。
 
-**(b) 硬链接/符号链接写穿 journal**：预置 `steps.jsonl` 为指向受害者文件的硬链接 → Runner 追加 journal 时写入受害者文件（PoC：`ORIGINAL\n` 后追加，225 字节）；`state.json` 原子替换不写穿。v0.12.0 未实现链接检查（并发下有 TOCTOU；防护靠 workdir 权限）。
+**(b) 硬链接/符号链接写穿 journal**：预置 `steps.jsonl` 为指向受害者文件的硬链接 → Runner 追加 journal 时写入受害者文件（PoC：`ORIGINAL\n` 后追加，225 字节）；`state.json` 原子替换不写穿。v0.13.0 未实现链接检查（并发下有 TOCTOU；防护靠 workdir 权限）。
 
 **(c) 伪造 journal / 缓存**：保留 key 改 journal 的 data → 重跑跳过、下游读到 `FORGED`（calls=0）；改 cache 的 value → 新 workdir 同 key 命中、`source=cache`、业务函数未执行（calls=0）。
 
@@ -107,7 +107,7 @@
 
 **(f) `Step.version` 是主动失效**：不升 version 时改实现仍命中旧结果/缓存；key 用截断 SHA-1，只用于幂等/缓存，不是 MAC。
 
-**(g) native worker 是受信代码**：worker 可执行文件及其内部行为（读写文件、GPU、网络）由注册方负责；taskflow 不做沙箱/降权/文件系统隔离；`Step.job` 的不可信输入必须经注册的 `normalize` 校验后才能进入 `argv`/常驻 `request`；`env` 由注册方给出（可能含凭据/设备可见性配置，按业务敏感信息对待）；超时/丢弃时杀进程树是尽力而为（Windows `taskkill /T /F`、POSIX 进程组；worker 故意 detached/新会话的孙进程不保证回收）；**不强制** CPU/内存/磁盘配额（用容器/cgroup 或 worker 自限）；worker 输出必须有界（1MiB/64KiB 上限）且结果应确定；GPU 真机未在本机验证。
+**(g) native worker 是受信代码**：worker 可执行文件及其内部行为（读写文件、GPU、网络）由注册方负责；taskflow 不做沙箱/降权/文件系统隔离；`Step.job` 的不可信输入必须经注册的 `normalize` 校验后才能进入 `argv`/常驻 `request`；`env` 由注册方给出（可能含凭据/设备可见性配置，按业务敏感信息对待）；超时/丢弃时杀进程树是尽力而为（Windows `taskkill /T /F`、POSIX 进程组；worker 故意 detached/新会话的孙进程不保证回收）；**不强制** CPU/内存/磁盘配额（用容器/cgroup 或 worker 自限）；worker 输出必须有界（1MiB/64KiB 上限）且结果应确定；CuPy GPU 真机已验证（RTX 3060），PyTorch CUDA 与 nvcc 的 .cu 未在本机验证。
 
 **(h) 进程树回收为尽力而为**：`test_process_tree_kill_on_timeout` 验证常规子进程会被回收；若 worker 主动 `setsid`/创建新进程组/Windows 脱离作业，或 `taskkill` 不可用，孙进程可能残留——worker 自己仍需实现超时/清理。
 
@@ -126,9 +126,9 @@
 5. 本地定时/长跑 soak 建议独立于 push CI（当前 8 分钟主 + 2 分钟 chaos 为本地实测；24h 长稳需按目标 OS/真实负载另跑）。
 6. CI 已固定 actions 到 commit SHA；Go/C++ 工具链/本机二进制来自可信来源。
 
-## 五、CI 矩阵 / Go race / fuzz / C++ sanitizer（v0.12.0）
+## 五、CI 矩阵 / Go race / fuzz / C++ sanitizer（v0.13.0）
 
-**CI 矩阵**（v0.11.0 起三平台；v0.12.0 的 run 见 CHANGELOG/CI）：Linux（全量 116 passed；下表的 race/fuzz/sanitizer/race soak 与标注步骤）、Windows（115 passed + 1 skipped；Go 单测、pytest、CLI smoke）、macOS（116 passed；同 Windows）**三个平台全部通过**；race/fuzz/sanitizer 仅在 Linux 运行（Windows 无 gcc/race 依赖；macOS 无 g++ 时 C++ 参考 worker 用 `c++`/clang 由测试 fixture 编译）。
+**CI 矩阵**（v0.11.0 起三平台）：Linux（116 passed + 1 skipped；下表的 race/fuzz/sanitizer/race soak 与标注步骤）、Windows（115 passed + 2 skipped；Go 单测、pytest、CLI smoke）、macOS（116 passed + 1 skipped；同 Windows）**三个平台全部通过**；无 GPU 时 `test_gpu_worker.py` 模块整体 skip，不影响普通 CI；race/fuzz/sanitizer 仅在 Linux 运行（Windows 无 gcc/race 依赖；macOS 无 g++ 时 C++ 参考 worker 用 `c++`/clang 由测试 fixture 编译）。
 
 `ubuntu-latest` 主要步骤：
 
@@ -141,17 +141,17 @@
 | Go race soak | `go build -race` + `benchmarks/hybrid_race_check.py`：3 轮×160 随机作业（sleep/hash/primes），检查 DATA RACE | 通过（本地 0 race_lines） |
 | C++ sanitizers (ASan/UBSan) + arg fuzz | `g++ -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all` 构建 + `hybrid_cpp_fuzz.py --iterations 200` | 通过 |
 | C++ hardened build + arg fuzz | `-O1 -D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG -fstack-protector-strong` + `hybrid_cpp_fuzz.py --iterations 200` | 通过 |
-| Test | 全量 pytest：Linux **116 passed**（Windows 115 + 1 skip）；缺 Go 时 `test_py_fallback.py`/`test_native_jobs.py`/`test_daemon_native.py`/部分控制与故障用例仍运行 | 通过 |
+| Test | 全量 pytest：Linux **116 passed + 1 skip**（Windows 115 + 2 skip；GPU 模块无卡自动 skip）；缺 Go 时 `test_py_fallback.py`/`test_native_jobs.py`/`test_daemon_native.py`/部分控制与故障用例仍运行 | 通过 |
 | 失败诊断 | pytest 失败行通过 workflow command 写 annotations | 已配置 |
 
-**本地验证**：`go vet`、`go test -race`（7 Test + 2 Fuzz，含 TestRunJobDaemon 与取消用例）、`pytest`（Windows 115 passed + 1 skipped，含 `test_py_fallback.py` 8 条、`test_native_jobs.py` 7 条、`test_daemon_native.py` 8 条、`test_control_cli.py` 5 条、`test_fault_injection.py` 5 条）、`hybrid_cpp_fuzz.py`（96 例 bad=0）、`examples/native_worker_demo.py`（Go 与 `--no-go` 两条路径）、`examples/gpu_worker_demo.py --device cpu`（通过；`--device cuda` 本机明确报 CUDA 不可用，真机未验证）、`hybrid_stress`/`hybrid_bench`/`local_extreme`/`hybrid_security_probe`/`hybrid_soak` 均通过（结果 JSON 见 docs/）。**无 Go/g++ 环境**（从 PATH 移除 go/g++）下 `test_py_fallback.py` + `test_native_jobs.py` 的非 Go 用例 10 passed + 5 skipped（native worker 由 Python 保底以子进程执行）。
+**本地验证**：`go vet`、`go test -race`（7 Test + 2 Fuzz，含 TestRunJobDaemon 与取消用例）、`pytest`（Windows 115 passed + 2 skipped：POSIX 锁 + 无 GPU 时 GPU 模块 skip；含 `test_py_fallback.py` 8 条、`test_native_jobs.py` 7 条、`test_daemon_native.py` 8 条、`test_control_cli.py` 5 条、`test_fault_injection.py` 5 条）、`hybrid_cpp_fuzz.py`（96 例 bad=0）、`examples/native_worker_demo.py`（Go 与 `--no-go` 两条路径）、`examples/gpu_worker_demo.py --device cuda --backend cupy`（**本机 RTX 3060 真机通过**：Go 池 0.723s / Python 保底 0.704s、幂等复跑提交 0；`tests/test_gpu_worker.py` 3 passed；见 docs/gpu_verification.md）与 `--device cpu --backend torch`（CPU 协议 smoke）、`hybrid_stress`/`hybrid_bench`/`local_extreme`/`hybrid_security_probe`/`hybrid_soak` 均通过（结果 JSON 见 docs/）。**无 Go/g++ 环境**（从 PATH 移除 go/g++）下 `test_py_fallback.py` + `test_native_jobs.py` 的非 Go 用例 10 passed + 5 skipped（native worker 由 Python 保底以子进程执行）。
 
-**仍属边界/未做**：native worker 是受信扩展而非沙箱（无 OS 沙箱/降权/文件系统隔离）；进程树回收是尽力而为（worker 故意 detached 的孙进程不保证回收）；**不强制** CPU/内存/磁盘配额；GPU/CUDA 真机未在本机验证（本机无 nvcc/CUDA Toolkit、torch CPU 版；同一 native 契约，`--device cpu` 已 smoke）；常驻 worker 单 job 串行（批处理由 worker 自己实现）；长稳 8+2 分钟 soak 不是 24h；超过 8MB 的步骤名让 Go scanner 退出；`GOMAXPROCS`/内存/并发配额未做多租户隔离；Python 保底内置算子受 GIL 限制；没有 macOS 实测。
+**仍属边界/未做**：native worker 是受信扩展而非沙箱（无 OS 沙箱/降权/文件系统隔离）；进程树回收是尽力而为（worker 故意 detached 的孙进程不保证回收）；**不强制** CPU/内存/磁盘配额；**CuPy GPU 真机已在本机验证**（RTX 3060；不需要 nvcc，见 docs/gpu_verification.md），**PyTorch CUDA 后端与 nvcc 编译的 .cu 未在本机验证**；GPU 显存/多卡配额调度仍未做；常驻 worker 单 job 串行（批处理由 worker 自己实现）；长稳 8+2 分钟 soak 不是 24h；超过 8MB 的步骤名让 Go scanner 退出；`GOMAXPROCS`/内存/并发配额未做多租户隔离；Python 保底内置算子受 GIL 限制；没有 macOS 实测。
 
 ## 六、复现
 
 ```bash
-# Python 测试（Linux 116 passed；Windows 115 passed + 1 skipped）
+# Python 测试（Linux 116 passed + 1 skipped；Windows 115 passed + 2 skipped；GPU 测试另用 CuPy+GPU 环境跑）
 TASKFLOW_GO="$(which go)" python -m pytest -q
 
 # 无 Go/g++ 环境（保底 + native worker 由 Python 子进程执行）
@@ -199,5 +199,5 @@ hybrid/go_scheduler/daemon.go      native daemon 热池（ready/spawn/复用/丢
 hybrid/go_scheduler/proc_windows.go / proc_unix.go   进程树回收（taskkill /T /F / POSIX 进程组）
 hybrid/go_scheduler/main_test.go   7 个单测（含 TestRunJobDaemon）+ FuzzHash/FuzzPrimes
 hybrid/cpp/cpu_worker.cpp          C++ 参考 native worker（primes/hash；CUDA/GPU 同一契约）
-.github/workflows/ci.yml           CI 矩阵 Linux/Windows/macOS（Linux：Go vet/单测 race/fuzz/race soak + C++ ASan/UBSan+加固 fuzz；三平台：pytest + CLI smoke；116 测试；actions 固定 SHA）
+.github/workflows/ci.yml           CI 矩阵 Linux/Windows/macOS（Linux：Go vet/单测 race/fuzz/race soak + C++ ASan/UBSan+加固 fuzz；三平台：pytest + CLI smoke；119 测例（GPU 模块无卡自动 skip）；actions 固定 SHA）
 ```
