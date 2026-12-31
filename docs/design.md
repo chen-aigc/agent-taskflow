@@ -1,6 +1,6 @@
-# taskflow 设计说明（单机版，v0.12.0）
+# taskflow 设计说明（单机版，v0.13.0）
 
-> 代码在 `src/taskflow/`；运维 CLI：`python -m taskflow inspect/approve/events/trim-events/compact <workdir>`；普通演示 `python examples/demo.py`；Go 内置 job 演示 `python examples/hybrid_demo.py`；C++ worker 注册成 job kind 的演示 `python examples/native_worker_demo.py`（`--no-go` 走 Python 保底）；GPU 常驻 worker 模板演示 `python examples/gpu_worker_demo.py --device cpu`（`--device cuda` 需 CUDA 版 torch + GPU）；没有 Go 时 job 步骤自动走纯 Python 保底（`PyScheduler`）。
+> 代码在 `src/taskflow/`；运维 CLI：`python -m taskflow inspect/approve/events/trim-events/compact <workdir>`；普通演示 `python examples/demo.py`；Go 内置 job 演示 `python examples/hybrid_demo.py`；C++ worker 注册成 job kind 的演示 `python examples/native_worker_demo.py`（`--no-go` 走 Python 保底）；GPU 常驻 worker 演示 `python examples/gpu_worker_demo.py --device cuda --backend cupy`（本机 RTX 3060 已验证；需 CuPy + NVIDIA 驱动；无 GPU 可 `--device cpu --backend torch`）；没有 Go 时 job 步骤自动走纯 Python 保底（`PyScheduler`）。
 > 定位：**本地优先的单机运行时**，不做多用户/多机/UI/平台能力。
 
 ## 一、要解决的问题
@@ -147,7 +147,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 · 本地单机：不做多用户/多租户/RBAC/UI/HTTP/跨机/高可用；Go 池由调用方管理、同时只服务一个 Runner
 · 计算后端 = 内置 primes/hash/sleep（Go 原生/Python 保底）+ 代码级注册的 native worker（C++/CUDA/GPU/任意可执行）；worker 的 normalize/argv 是受信业务代码（与业务同级信任），不是运行期不受信插件；低层 submit/stdin 可传任意 argv，只对可信调用方开放
 · native worker 边界：argv/spawn 直接 exec 不经 shell；硬超时杀进程树（Windows taskkill /T /F；POSIX 杀进程组；worker 故意 detached 的进程不保证回收）；stdout/常驻响应 ≤ max_output（默认 1MiB/≤64MiB）、stderr ≤64KiB，超限失败；不强制 CPU/内存/磁盘配额（容器/cgroup 或 worker 自限）；不可信输入必须经 normalize 校验后才能进 argv/request
-· daemon 热池：worker 只启动一次（ready 握手 ≤ startup_timeout_ms，默认 30s）；按 (spawn, env, max_output) 分池；空闲 ≤ workers；ok=false 复用，超时/崩溃/坏响应/洪泛丢弃重起；GPU 真机未在本机验证（无 CUDA Toolkit/nvcc、torch CPU 版；--device cpu smoke 已过）
+· daemon 热池：worker 只启动一次（ready 握手 ≤ startup_timeout_ms，默认 30s）；按 (spawn, env, max_output) 分池；空闲 ≤ workers；ok=false 复用，超时/崩溃/坏响应/洪泛丢弃重起；GPU 真机已在本机验证（CuPy 后端在 RTX 3060 上真实执行；见 docs/gpu_verification.md）；PyTorch CUDA 与 nvcc 编译的 .cu 路径未在本机验证；--device cpu smoke 已过
 · Python 步骤 timeout 是软超时（线程不可强杀）；要硬超时请用 job（内置 Go 算子检查 context；native worker 到点杀进程，v0.11 起杀进程树）
 · 任务级超时/取消是尽力而为：并行/混血在跑 Python 线程软放弃（后台可能继续跑完）；顺序模式只在步骤间检查；取消 job 后结果标记「已取消」并丢弃；预算超限不追溯取消在途 job
 · 运维 CLI 的 approve 与 Runner.approve 同语义（无鉴权，受信本地；持 workdir 单写者锁）；cancel/budget/on_event 不是安全边界
@@ -197,6 +197,6 @@ benchmarks/hybrid_security_probe.py  信任边界 PoC（审批/journal/cache 伪
 benchmarks/hybrid_soak.py            持续浸泡（8 分钟主 + 2 分钟 chaos）
 benchmarks/local_extreme.py          本地极限（10 万步/深链/宽 DAG/大结果/Go 高吞吐）
 docs/performance.md · docs/hybrid.md · docs/security.md · docs/architecture.*
-examples/demo.py · examples/hybrid_demo.py · examples/native_worker_demo.py · examples/gpu_worker_torch.py · examples/gpu_worker_demo.py
+examples/demo.py · examples/hybrid_demo.py · examples/native_worker_demo.py · examples/gpu_worker_cupy.py · examples/gpu_worker_torch.py · examples/gpu_worker_demo.py
 hybrid/                              Go 并发执行池 + C++ 参考 worker + 构建脚本（产物 hybrid/bin/ 不入库）
 ```

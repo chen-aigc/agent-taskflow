@@ -1,11 +1,18 @@
 # -*- coding: utf-8 -*-
-"""GPU worker 演示：把 gpu_worker_torch.py 注册成常驻 job kind，由 Python 保底（或 Go 池）执行。
+"""GPU worker 演示：把 GPU 常驻 worker 注册成 job kind，由 Python 保底（或 Go 池）执行。
 
-默认 --device cuda：需要 CUDA 版 PyTorch + 可用 GPU（本机若只有 CPU 版 torch 会给出明确报错）。
-本机无 CUDA 时可以先验证协议/调度链路：
-    python examples\\gpu_worker_demo.py --device cpu
+后端：
+  --backend cupy   CuPy（不需要 CUDA Toolkit/nvcc；pip 安装 cupy-cuda12x + nvidia-* 运行库即可）
+  --backend torch   PyTorch（需要 CUDA 版 torch）
+  --backend auto   自动：能导入 CuPy 且用 cuda 时选 CuPy，否则选 PyTorch（默认）
+
+真机 GPU（本机 RTX 3060 已实测）：
+    python examples\\gpu_worker_demo.py --device cuda --backend cupy
+无 GPU 时先用 PyTorch CPU 版验证协议/调度链路：
+    python examples\\gpu_worker_demo.py --device cpu --backend torch
 """
 import argparse
+import importlib.util
 import os
 import shutil
 import sys
@@ -26,19 +33,39 @@ def _norm(job):
     return {"mode": "sum_sq", "n": n}
 
 
+def _pick_backend(requested, device):
+    if requested != "auto":
+        return requested
+    if device.startswith("cuda") and importlib.util.find_spec("cupy") is not None:
+        return "cupy"
+    return "torch"
+
+
 def main():
+    # 演示脚本的输出统一 UTF-8（被 subprocess 捕获时 Windows 默认是 GBK，跨平台解析会乱码）
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="cuda", help="cuda / cuda:0 / cpu")
+    ap.add_argument("--backend", choices=("auto", "torch", "cupy"), default="auto",
+                    help="GPU worker 后端：auto（cupy 优先）/ torch / cupy")
     ap.add_argument("--go-bin", default=str(ROOT / "hybrid" / "bin" / ("go_scheduler" + (".exe" if os.name == "nt" else ""))))
     ap.add_argument("--workdir", default=str(ROOT / "runs" / "gpu-demo"))
     args = ap.parse_args()
-    worker = ROOT / "examples" / "gpu_worker_torch.py"
-    env = {"CUDA_VISIBLE_DEVICES": "0"} if args.device.startswith("cuda") else None
+    backend = _pick_backend(args.backend, args.device)
+    worker_name = "gpu_worker_cupy.py" if backend == "cupy" else "gpu_worker_torch.py"
+    worker = ROOT / "examples" / worker_name
+    env = None
+    if args.device.startswith("cuda"):
+        env = {"CUDA_VISIBLE_DEVICES": args.device.split(":", 1)[1] if ":" in args.device else "0"}
     register_job_kind(
         "gpu_sum_sq", _norm,
         worker=[sys.executable, str(worker), "--device", args.device],
         worker_args=("--daemon",), mode="daemon", env=env,
-        startup_timeout_ms=20000,
+        startup_timeout_ms=30000,
     )
     workdir = Path(args.workdir)
     if workdir.exists():
@@ -58,9 +85,10 @@ def main():
         if st.status != "done":
             print("失败：%s" % (st.error or st.status))
             if args.device.startswith("cuda"):
-                print("提示：本机需要 CUDA 版 torch + 可用 GPU；没有 GPU 时可先用 --device cpu 验证协议链路。")
+                print("提示：需要 CUDA 版 torch 或 CuPy + 可用 GPU；没有 GPU 时可先用 --device cpu --backend torch 验证协议链路。")
             return 2
-        print("状态=%s 耗时=%.3fs（%s 引擎，config=%s）" % (st.status, dt, "Go 池" if use_go else "Python 保底", args.device))
+        print("状态=%s 耗时=%.3fs（%s 引擎，backend=%s，device=%s）" % (
+            st.status, dt, "Go 池" if use_go else "Python 保底", backend, args.device))
         for name in ("g1", "g2"):
             d = r.result_of(name)
             print("  %s: sum=%s device=%s source=%s" % (name, d.get("sum"), d.get("device"), st.steps[name]["source"]))

@@ -2,6 +2,16 @@
 
 本项目遵循「一个版本一个可验证主题」：每个版本都有对应测试、实测数据与边界说明；数字/复现方式见 `README.md`、`docs/performance.md`、`docs/security.md`。
 
+## v0.13.0（2026-12-31）GPU 真机验证（CuPy 后端，无需 nvcc）
+
+- **本机 GPU 真机跑通**：NVIDIA RTX 3060 Laptop（驱动 616.56 / CUDA UMD 13.4）上用独立 venv 装 `cupy-cuda12x 14.3.0` + `nvidia-cuda-nvrtc-cu12 12.9.86` + `nvidia-cuda-runtime-cu12 12.9.79` + `nvidia-cublas-cu12 12.9.2.10`（不需要 CUDA Toolkit/nvcc，不替换主环境 CPU 版 torch）。之前只装 `cupy-cuda12x` 时能识别 GPU 但首次 kernel 编译缺 `nvrtc64_120_0.dll`；补 NVRTC/runtime 后逐元素/规约可用，再补 cuBLAS 后 matmul 可用。
+- **新增 CuPy worker + 演示**：`examples/gpu_worker_cupy.py`（daemon 协议，ready 前最小 kernel 预热，int64 `sum_sq`，`ok:false` 后复用）；`examples/gpu_worker_demo.py` 新增 `--backend auto|torch|cupy`（auto 在 cuda 且可导入 CuPy 时选 CuPy）、启动超时 30s、输出统一 UTF-8（修复子进程捕获中文乱码）。
+- **实测**：Go 池 `0.723s` / Python 保底 `0.704s`（2 个 job，均 done）；`g1=333332833333500000`、`g2=333333833333500000`；`device=NVIDIA GeForce RTX 3060 Laptop GPU`、`source=native:gpu_sum_sq`；幂等复跑提交 0；6 个 GPU job、2 workers `0.698s` 全对；直接 CuPy 校验 `sum(x*x)=333332833333500000`、`1024×1024 ones matmul=1073741824.0`（空闲显存约 5110/6143.5 MB）。
+- **测试**：新增 `tests/test_gpu_worker.py` 3 条（worker 协议/上限/错误后复用、Python 保底端到端、Go 池端到端）；GPU venv 里 **3 passed**；无 CuPy/GPU 的普通环境自动模块 skip（本地 115 passed + 2 skipped；CI 116 passed + 1 skipped）。测试函数总数 **119**；源码行数仍约 3,643 行。
+- 文档：新增 `docs/gpu_verification.md`（环境、复现、结果、边界）；README / design / hybrid / performance / security / 两张架构图同步到 v0.13.0。
+- CI：三平台矩阵（run `52932644538`）全绿；无 GPU 的 CI 自动 skip `tests/test_gpu_worker.py`，Linux 116 passed + 1 skipped / Windows 115 passed + 2 skipped / macOS 116 passed + 1 skipped；wheel `agent_taskflow-0.13.0-py3-none-any.whl`（约 73KB）在全新 venv 安装后运行、CLI、inspect 均通过。
+- 边界：验证的是 **CuPy 后端**；`examples/gpu_worker_torch.py --device cuda`（需 CUDA 版 torch）与 nvcc 编译的 `.cu` 仍未在本机验证；CI 无 GPU；不做显存/多卡配额调度。
+
 ## v0.12.0（2026-12-31）故障注入 + state 丢失兜底
 
 - **state.json 损坏/删除恢复**：`RunStore.load()` 在 `state.json` 缺失/损坏时从 `steps.jsonl` 重放已完成步骤（`key_scheme=2`、`status=pending`；tokens/cost_si 从步骤汇总；task_id 由 Runner 补回）；Runner 重扫按 key 跳过已完成步骤、只补未完成步骤（不再整任务重跑/重复扣费）；无有效 journal 行时仍当无状态；只有坏 `state.json` 且无 journal 时 `load()` 仍返回 None。
