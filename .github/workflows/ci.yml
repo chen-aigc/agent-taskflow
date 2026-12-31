@@ -9,8 +9,13 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
@@ -24,22 +29,33 @@ jobs:
           cache: false
       - name: Install
         run: python -m pip install -e .[dev]
-      - name: Build hybrid components (Go + C++ reference worker)
+      - name: Build hybrid components (Linux/macOS)
+        if: runner.os != 'Windows'
         run: sh hybrid/build.sh
+      - name: Build hybrid components (Windows)
+        if: runner.os == 'Windows'
+        run: powershell -ExecutionPolicy Bypass -File hybrid\build.ps1
       - name: Go vet
         run: go vet -C hybrid/go_scheduler ./...
-      - name: Go unit tests (race)
+      - name: Go unit tests (race, Linux)
+        if: runner.os == 'Linux'
         run: (cd hybrid/go_scheduler && go test -race -count=1 ./...)
-      - name: Go fuzz (10s)
+      - name: Go unit tests (Windows/macOS)
+        if: runner.os != 'Linux'
+        run: go test -C hybrid/go_scheduler -count=1 ./...
+      - name: Go fuzz (10s, Linux)
+        if: runner.os == 'Linux'
         run: |
           (cd hybrid/go_scheduler && go test -run '^$' -fuzz=FuzzHash -fuzztime=5s)
           (cd hybrid/go_scheduler && go test -run '^$' -fuzz=FuzzPrimes -fuzztime=5s)
-      - name: Go race soak (randomized)
+      - name: Go race soak (randomized, Linux)
+        if: runner.os == 'Linux'
         run: |
           go build -C hybrid/go_scheduler -race -o /tmp/go_scheduler_race .
           python benchmarks/hybrid_race_check.py --go-bin /tmp/go_scheduler_race \
             --rounds 3 --jobs-per-round 160 --seed 20261231
-      - name: C++ worker sanitizers (ASan/UBSan) + arg fuzz
+      - name: C++ worker sanitizers (ASan/UBSan) + arg fuzz (Linux)
+        if: runner.os == 'Linux'
         run: |
           set +e
           {
@@ -55,12 +71,14 @@ jobs:
             echo "::error::C++ sanitizer fuzz step failed with exit code $rc"
           fi
           exit "$rc"
-      - name: C++ worker hardened build + arg fuzz
+      - name: C++ worker hardened build + arg fuzz (Linux)
+        if: runner.os == 'Linux'
         run: |
           g++ -O1 -std=c++17 -D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG -fstack-protector-strong \
             -o /tmp/cpu_worker_hardened hybrid/cpp/cpu_worker.cpp
           python benchmarks/hybrid_cpp_fuzz.py --bin /tmp/cpu_worker_hardened --iterations 200 --seed 20261231
-      - name: Test
+      - name: Test (Linux, with annotations)
+        if: runner.os == 'Linux'
         run: |
           set +e
           python -m pytest -q --tb=short > "$RUNNER_TEMP/pytest.log" 2>&1
@@ -72,3 +90,10 @@ jobs:
             echo "::error::pytest failed with exit code $rc"
           fi
           exit "$rc"
+      - name: Test (Windows/macOS)
+        if: runner.os != 'Linux'
+        run: python -m pytest -q --tb=short
+      - name: CLI smoke (installed console script)
+        run: |
+          taskflow --help
+          python -m taskflow --help
