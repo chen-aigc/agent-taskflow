@@ -9,6 +9,8 @@
     python -m taskflow trim-events runs/task-1 --keep 500
     python -m taskflow compact runs/task-1
 也可以安装后直接用 `taskflow ...`（pyproject 的 console script）。
+
+退出码：0 成功；1 approve 时任务不在 waiting；2 workdir/状态/参数错误；3 workdir 被其他写者占用。
 """
 import argparse
 import json
@@ -20,10 +22,12 @@ from .state import STATUS_WAITING, RunStore
 
 
 def _err(msg):
+    """把带前缀的错误信息写到 stderr。"""
     print("错误：" + msg, file=sys.stderr)
 
 
 def _need_workdir(workdir):
+    """校验 workdir 存在且是 taskflow 任务目录；否则抛 FileNotFoundError。"""
     wd = Path(workdir)
     if not wd.is_dir():
         raise FileNotFoundError("workdir 不存在：%s" % wd)
@@ -33,6 +37,7 @@ def _need_workdir(workdir):
 
 
 def _load_state(wd):
+    """只读加载任务状态（不持锁）；RunStore 用完即关闭。"""
     store = RunStore(wd)
     try:
         st = store.load()
@@ -42,6 +47,7 @@ def _load_state(wd):
 
 
 def cmd_inspect(args):
+    """inspect：只读输出任务状态、步骤与成本（文本或 JSON）。"""
     try:
         wd = _need_workdir(args.workdir)
     except FileNotFoundError as exc:
@@ -101,6 +107,7 @@ def cmd_inspect(args):
 
 
 def cmd_approve(args):
+    """approve：持 workdir 锁把 waiting 步骤标记为已批准；不执行步骤。"""
     try:
         wd = _need_workdir(args.workdir)
     except FileNotFoundError as exc:
@@ -134,6 +141,7 @@ def cmd_approve(args):
 
 
 def _event_lines(path, tail):
+    """读取 events.jsonl 的可解码非空行；tail>0 时只取末尾 N 行。"""
     if not path.exists():
         return []
     out = []
@@ -151,6 +159,7 @@ def _event_lines(path, tail):
 
 
 def cmd_events(args):
+    """events：打印事件；--follow 轮询追加，trim 重写（文件变小）时从头读。"""
     try:
         wd = _need_workdir(args.workdir)
     except FileNotFoundError as exc:
@@ -191,6 +200,7 @@ def cmd_events(args):
 
 
 def cmd_trim_events(args):
+    """trim-events：持锁只保留最近 N 条事件并输出 JSON 统计。"""
     try:
         wd = _need_workdir(args.workdir)
     except FileNotFoundError as exc:
@@ -211,6 +221,7 @@ def cmd_trim_events(args):
 
 
 def cmd_compact(args):
+    """compact：持锁把 steps.jsonl 压缩为每步最后一行，并输出 JSON 统计。"""
     try:
         wd = _need_workdir(args.workdir)
     except FileNotFoundError as exc:
@@ -232,6 +243,7 @@ def cmd_compact(args):
 
 
 def build_parser():
+    """构建 argparse 子命令解析器。"""
     ap = argparse.ArgumentParser(prog="taskflow", description="taskflow 运维 CLI（inspect / approve / events / trim-events / compact）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("inspect", help="查看任务状态、步骤、成本（read-only）")
@@ -258,6 +270,7 @@ def build_parser():
 
 
 def main(argv=None):
+    """CLI 入口：修复控制台编码兼容后分派子命令，返回退出码。"""
     # Windows 非中文代码页（如 cp1252）控制台/管道写中文会抛 UnicodeEncodeError；
     # 让 CLI 的输出永不因编码崩掉（不可编码字符替换为 ?），退出码保持正常。
     for _stream in (sys.stdout, sys.stderr):

@@ -335,6 +335,7 @@ class Runner:
 
     # ---------------- 运行级控制（事件回调 / 预算 / 任务超时） ----------------
     def _emit(self, name, **fields):
+        """追加 events.jsonl 并同步调用 on_event；回调异常只写 trace，不影响调度。"""
         self.store.event(name, **fields)
         cb = self._on_event
         if cb is not None:
@@ -347,12 +348,15 @@ class Runner:
                     pass
 
     def _deadline_hit(self):
+        """任务级 deadline 是否已到期（由 run()/run(timeout=) 设置）。"""
         return self._deadline is not None and time.monotonic() >= self._deadline
 
     def _timeout_error(self):
+        """任务级超时的统一错误文案（%g 保留必要精度）。"""
         return "任务超时（%gs）" % (self._run_timeout_value or 0.0)
 
     def _budget_error(self, st):
+        """检查累计 tokens/cost_si 是否超过配置预算；超限返回错误文案，否则 None。"""
         if self._token_budget is not None and st.total_tokens() > self._token_budget:
             return "成本超预算：tokens %d > %d" % (st.total_tokens(), self._token_budget)
         if self._cost_budget_si is not None and st.total_cost_si() > self._cost_budget_si:
@@ -361,6 +365,7 @@ class Runner:
 
     @staticmethod
     def _cancel_pending_jobs(scheduler, pending_go):
+        """尽力取消调度器中的在途 job ID；取消失败不阻塞任务超时收尾。"""
         cancel = getattr(scheduler, "cancel", None)
         if not callable(cancel):
             return
@@ -372,12 +377,14 @@ class Runner:
 
     # ---------------- 单机并行 DAG（max_workers > 1，scheme=2） ----------------
     def _deps_of(self, idx):
+        """返回步骤 idx 的依赖下标：needs=None 为全部前序，否则为显式 needs。"""
         step = self.steps[idx]
         if step.needs is None:
             return list(range(idx))          # 旧语义：依赖全部前序步骤（串行）
         return [self._index[n] for n in step.needs]
 
     def _parallel_payload(self, st, idx):
+        """并行/混血步骤 payload：context + 依赖 prior，以及仅当前步的 approved/note。"""
         step = self.steps[idx]
         prior = {}
         if step.needs is None:
@@ -392,6 +399,7 @@ class Runner:
         return {"context": self.context, "prior": prior, "approved": approved, "note": note}
 
     def _parallel_key(self, st, idx, ctx_fp):
+        """显式 needs 的 scheme=2 key：ctx + (依赖名, data_fp) 列表；不含引擎/路径。"""
         step = self.steps[idx]
         needed = []
         for n in step.needs:
@@ -1249,6 +1257,7 @@ class Runner:
 
     @staticmethod
     def _entry_data_fp(entry):
+        """已有步骤条目的结果指纹：优先 data_fp，缺省时对 data 重新 fingerprint。"""
         fp = (entry or {}).get("data_fp")
         return fp if fp else fingerprint((entry or {}).get("data"))
 
@@ -1322,6 +1331,7 @@ class Runner:
                 raise
 
     def _close(self):
+        """关闭 cache/trace/store 句柄并释放 workdir 锁（可重复调用；外部 scheduler 不关闭）。"""
         if self.cache is not None:
             self.cache.close()
         self.trace.close()
@@ -1329,9 +1339,11 @@ class Runner:
 
     # ---------------- 查询 ----------------
     def result_of(self, name):
+        """返回指定步骤的 data；步骤不存在或未产生结果时返回 None。"""
         return (self.state.steps.get(name) or {}).get("data")
 
     def cost_summary(self):
+        """返回任务级成本/步数/状态汇总（tokens/cost_si 从步骤实时合计）。"""
         st = self.state
         return {"tokens": st.total_tokens(), "cost_si": st.total_cost_si(),
                 "steps": len(st.steps), "status": st.status}

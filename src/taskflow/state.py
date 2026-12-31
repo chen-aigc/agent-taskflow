@@ -62,6 +62,7 @@ class TaskState:
     updated: float = field(default_factory=time.time)
 
     def to_dict(self):
+        """转为可 JSON 序列化的 dict（用于旧格式/内联步骤状态）。"""
         return asdict(self)
 
     @classmethod
@@ -111,9 +112,11 @@ class TaskState:
         return cls(**d)
 
     def total_tokens(self) -> int:
+        """汇总各步骤记录的 tokens（步骤字段是成本权威记录）。"""
         return sum(int((s or {}).get("tokens") or 0) for s in self.steps.values())
 
     def total_cost_si(self) -> int:
+        """汇总各步骤记录的 cost_si（单位 10^-6 元）。"""
         return sum(int((s or {}).get("cost_si") or 0) for s in self.steps.values())
 
 
@@ -195,6 +198,7 @@ class RunStore:
                 time.sleep(0.05)
 
     def release_lock(self):
+        """释放 workdir 独占锁并关闭锁句柄（幂等；进程崩溃时由 OS 释放）。"""
         fh = self._lock_fh
         if fh is None:
             return
@@ -217,18 +221,21 @@ class RunStore:
 
     # ---- 文件句柄复用（每个 Runner 生命周期内只 open 一次，减少每步 open/close 开销）----
     def _ensure_steps_fh(self):
+        """惰性打开并复用 steps.jsonl 追加句柄。"""
         if self._steps_fh is None:
             self.root.mkdir(parents=True, exist_ok=True)
             self._steps_fh = self.steps_log_path.open("a", encoding="utf-8")
         return self._steps_fh
 
     def _ensure_events_fh(self):
+        """惰性打开并复用 events.jsonl 追加句柄。"""
         if self._events_fh is None:
             self.root.mkdir(parents=True, exist_ok=True)
             self._events_fh = self.events_path.open("a", encoding="utf-8")
         return self._events_fh
 
     def _close_steps_fh(self):
+        """关闭 journal 句柄并重置缓存引用（可重复调用）。"""
         if self._steps_fh is not None:
             try:
                 self._steps_fh.close()
@@ -236,6 +243,7 @@ class RunStore:
                 self._steps_fh = None
 
     def _close_events_fh(self):
+        """关闭 events 句柄并重置缓存引用（可重复调用）。"""
         if self._events_fh is not None:
             try:
                 self._events_fh.close()
@@ -342,6 +350,12 @@ class RunStore:
         return {"steps": len(entries), "before": before, "after": after, "compacted": True}
 
     def load(self):
+        """恢复 TaskState。
+
+        - state.json 合法：读取任务级字段；key_scheme=2 时用 steps.jsonl 重放出的步骤覆盖 steps。
+        - state.json 缺失/损坏/类型非法：尝试从 journal 重放（只恢复步骤；任务级字段不恢复）。
+        - 既无合法 state 也无有效 journal 行：返回 None（Runner 当作新任务）。
+        """
         if not self.state_path.exists():
             return self._load_from_journal()
         try:
@@ -374,6 +388,12 @@ class RunStore:
         return st
 
     def save(self, state: TaskState):
+        """保存任务级状态。
+
+        key_scheme=2：先把未落 journal 的步骤补写 journal，再把 tokens/cost_si 从步骤汇总后
+        原子写 state.json（只含任务级字段，不含步骤 data）。写失败抛 OSError。
+        key_scheme=1：保持旧格式（state.json 内联 steps）以兼容旧任务。
+        """
         state.updated = time.time()
         if getattr(state, "key_scheme", 1) != 2:
             # 旧任务（key_scheme=1）保持原格式：内联数据、旧 key 算法，升级不强制重跑
@@ -402,6 +422,7 @@ class RunStore:
                            fsync=self.fsync)
 
     def event(self, kind: str, **fields):
+        """追加一条事件到 events.jsonl（只 flush，不 fsync；线程内用 _io_lock 串行化）。"""
         row = {"ts": round(time.time(), 3), "event": kind, **fields}
         with self._io_lock:
             fh = self._ensure_events_fh()
@@ -410,6 +431,7 @@ class RunStore:
         return row
 
     def events(self):
+        """读取 events.jsonl 中的合法 JSON 行；坏行/非法 UTF-8 跳过。"""
         if not self.events_path.exists():
             return []
         out = []

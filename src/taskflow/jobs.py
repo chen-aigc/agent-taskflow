@@ -46,6 +46,7 @@ NATIVE_MODES = ("oneshot", "daemon")
 
 
 def _int_field(job, name, lo, hi):
+    """校验 job 的整数字段：拒绝 bool、非整数、越界并返回 int。"""
     if name not in job:
         raise ValueError("job 缺少字段 %r" % name)
     value = job[name]
@@ -194,16 +195,19 @@ def register_job_kind(name, normalize, argv=None, max_output=NATIVE_MAX_OUTPUT_D
 
 
 def unregister_job_kind(name):
+    """注销自定义 job kind；返回之前是否存在。"""
     with _lock:
         return _registry.pop(name, None) is not None
 
 
 def get_job_kind(name):
+    """按名称返回已注册的自定义 JobKind；不存在返回 None（内置不走注册表）。"""
     with _lock:
         return _registry.get(name)
 
 
 def list_job_kinds():
+    """返回已注册自定义 job kind 的排序名称列表。"""
     with _lock:
         return sorted(_registry)
 

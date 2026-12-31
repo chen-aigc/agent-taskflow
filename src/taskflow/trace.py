@@ -22,6 +22,7 @@ class Trace:
         self._lock = threading.Lock()      # 并行模式下多个 worker 会同时 log（retry/fallback）
 
     def log(self, event: str, **fields):
+        """记录一条轨迹：追加内存 rows，有 path 时同时写 JSONL；线程安全。"""
         row = {"ts": round(time.time(), 3), "event": event, **fields}
         with self._lock:
             self.rows.append(row)
@@ -34,6 +35,7 @@ class Trace:
         return row
 
     def close(self):
+        """关闭轨迹文件句柄（可重复调用）。"""
         if self._fh is not None:
             self._fh.close()
             self._fh = None

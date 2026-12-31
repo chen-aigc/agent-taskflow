@@ -7,6 +7,7 @@
 - **预算失败粘性**：`Runner.run()` 在调度前先检查已累计的 `tokens`/`cost_si`；已超预算时直接 `failed`，不再重扫跳过全部步骤后误标 `done`。同一预算重跑仍失败；新建 Runner 提高预算后可恢复。覆盖顺序与并行模式（`tests/test_control_cli.py` 现有预算测试扩展）。
 - **`Runner.approve()` 并发/过期状态**：改为获取 workdir 单写者锁并重读磁盘状态后再判断/写入；避免在 waiting 之前构造的 Runner 使用旧 state 静默返回 False，或与其他写者竞争覆盖状态。回归断言并入 `test_runtime.py::test_runner_human_in_the_loop`。
 - **`state.json` 汇总字段**：`RunStore.save()` 在 `key_scheme=2` 时把 `tokens`/`cost_si` 从步骤重新汇总后写入，修复任务级字段长期为 0/旧值的问题。
+- **内核代码注释**：为 CLI 子命令、Cache/Trace/JobKind 公共方法、Runner 运行控制/并行 key/查询方法、RunStore 存储与恢复方法、GoScheduler/PyScheduler 关键方法补充 docstring；`docs/development.md` 增加注释与 docstring 约定。
 - 文档同步：architecture / api-reference / state-and-recovery / design / hybrid / security 更新相应语义。
 
 ## v0.15.0（2026-12-31）CUDA C++ worker 真机验证 + ASan/UBSan 补验证

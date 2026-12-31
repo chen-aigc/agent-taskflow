@@ -124,6 +124,7 @@ def _popen_group_kwargs():
 
 
 def _merged_env(extra):
+    """返回子进程环境：extra 为空返回 None（继承 os.environ）；否则复制并合并额外键值。"""
     if not extra:
         return None
     env = dict(os.environ)
@@ -382,6 +383,7 @@ class _DaemonPool:
         self._forget(w)
 
     def _acquire_idle(self, key):
+        """从空闲表取同池 key 的存活 worker；已退出的进程顺便清理。"""
         dead = []
         with self._lock:
             lst = self._idle.get(key)
@@ -395,6 +397,7 @@ class _DaemonPool:
         return None
 
     def _release(self, key, w):
+        """正常完成后把仍存活的 worker 放回空闲表供后续 job 复用。"""
         with self._lock:
             if w in self._live:
                 self._idle.setdefault(key, []).append(w)
@@ -414,6 +417,7 @@ class _DaemonPool:
             return None
 
     def _spawn(self, key, spawn, env, max_out, startup_ms):
+        """启动一个 daemon worker 并等待 ready 握手；失败/超时丢弃进程并返回错误。"""
         try:
             proc = subprocess.Popen(spawn, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, env=_merged_env(env),
@@ -486,6 +490,10 @@ class _DaemonPool:
 
     # ---------------- 执行一个 job ----------------
     def run(self, job_id, spec, tms, cancel=None):
+        """执行一个 daemon job：复用/启动 worker，发 run 等 result。
+
+        成功或业务 ok:false 归还 worker；超时、取消、崩溃、坏响应或输出超限则丢弃并杀进程树。
+        """
         if cancel is not None and cancel.is_set():
             return None, "已取消"
         spawn = spec.get("spawn")
@@ -687,12 +695,14 @@ class PyScheduler:
             return None
 
     def ping(self, timeout=5.0):
+        """返回与 GoScheduler 对齐的 pong 事件（PyScheduler 是本地对象，无需 IPC）。"""
         if self._closed:
             raise RuntimeError("PyScheduler 已关闭")
         return {"op": "pong", "workers": self.workers}
 
     @property
     def alive(self):
+        """调度器未关闭且仍有工作线程存活。"""
         return not self._closed and any(t.is_alive() for t in self._threads)
 
     def close(self, timeout=5.0):

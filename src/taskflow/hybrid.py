@@ -78,6 +78,7 @@ class GoScheduler:
 
     # ---------------- 生命周期 ----------------
     def _start(self):
+        """启动 Go 进程、启动 stdout/stderr 读取线程，并完成 ping/pong 握手。"""
         run_env = None
         if self.env is not None:
             run_env = dict(os.environ)
@@ -122,6 +123,7 @@ class GoScheduler:
                 raise RuntimeError("Go 调度器启动失败：%s" % (tail or msg))
 
     def _read_stdout(self):
+        """读取 Go stdout：解析 JSON 行放入事件队列；坏行标记 protocol_error，结束时发 eof。"""
         proc = self._proc
         try:
             for line in proc.stdout:
@@ -141,6 +143,7 @@ class GoScheduler:
             self._events.put({"op": "eof", "returncode": proc.poll()})
 
     def _read_stderr(self):
+        """持续读取 Go stderr，只保留尾部 200 行用于错误诊断。"""
         proc = self._proc
         try:
             for line in proc.stderr:
@@ -152,11 +155,13 @@ class GoScheduler:
             pass
 
     def stderr_tail(self, limit=10):
+        """返回 Go stderr 最近 limit 行（默认 10，最多保留 200 行）。"""
         with self._stderr_lock:
             lines = list(self._stderr_tail)[-limit:]
         return "\n".join(lines)
 
     def _write(self, obj):
+        """向 Go stdin 写一行 JSON 并 flush；调用方必须持有 _send_lock。"""
         proc = self._proc
         if proc is None or proc.poll() is not None or proc.stdin is None:
             raise RuntimeError("Go 调度器未运行：%s" % (self.stderr_tail() or "进程已退出"))
@@ -266,6 +271,7 @@ class GoScheduler:
 
     @property
     def alive(self):
+        """Go 进程是否仍在运行且客户端尚未 close。"""
         return self._proc is not None and self._proc.poll() is None and not self._closed
 
     def __enter__(self):

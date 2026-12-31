@@ -60,6 +60,7 @@ class Cache:
         self._load()
 
     def _load(self):
+        """从 JSONL 加载缓存：坏行/非法 UTF-8 跳过，兼容旧 {"h","r"} 格式与墓碑。"""
         if not self.path.exists():
             return
         # 二进制逐行 + 每行单独 decode：坏 UTF-8 行只跳过该行，不使整份缓存加载失败
@@ -96,9 +97,15 @@ class Cache:
         return row.get("v")
 
     def has(self, key) -> bool:
+        """key 是否在活跃缓存中（不改变命中/未命中统计）。"""
         return key in self.data
 
     def put(self, key, value, tokens: int = 0):
+        """写入 key→value：已存在则直接返回；序列化/落盘成功后才更新内存。
+
+        配置 max_entries 时按插入顺序（FIFO）淘汰最旧 key 并写墓碑；
+        墓碑过多时自动 compact。
+        """
         if key in self.data:
             return
         row = {"k": key, "v": value, "t": int(tokens or 0), "ts": int(time.time())}
@@ -124,6 +131,7 @@ class Cache:
             self.compact()
 
     def _write_line(self, line):
+        """追加一行并 flush；第一次写入时惰性打开文件。"""
         if self._fh is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._fh = self.path.open("a", encoding="utf-8")
@@ -151,11 +159,13 @@ class Cache:
         return {"entries": len(self.data), "bytes": self.path.stat().st_size if self.path.exists() else 0}
 
     def close(self):
+        """关闭缓存文件句柄（可重复调用）。"""
         if self._fh is not None:
             self._fh.close()
             self._fh = None
 
     def stats(self):
+        """返回缓存统计：entries / hits / misses / evictions / hit_rate。"""
         total = self.hits + self.misses
         return {"entries": len(self.data), "hits": self.hits,
                 "misses": self.misses,
