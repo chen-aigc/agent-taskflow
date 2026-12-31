@@ -135,6 +135,41 @@ func TestRunJobTimeouts(t *testing.T) {
 	if r.OK || !strings.Contains(r.Error, "native 超时（200ms）") {
 		t.Fatalf("native timeout: ok=%v err=%q", r.OK, r.Error)
 	}
+	// 取消：父 context cancel → 内置 sleep 与 daemon 作业都尽快返回 “已取消”
+	cctx, ccancel := context.WithCancel(context.Background())
+	done := make(chan result, 1)
+	go func() {
+		done <- runJob(job{ID: "cx", Kind: "sleep",
+			Spec: json.RawMessage(`{"ms":5000,"timeout_ms":60000}`), Ctx: cctx})
+	}()
+	time.Sleep(80 * time.Millisecond)
+	ccancel()
+	select {
+	case r = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("cancel sleep: did not return")
+	}
+	if r.OK || r.Error != "已取消" {
+		t.Fatalf("cancel sleep: ok=%v err=%q", r.OK, r.Error)
+	}
+	dcancelCtx, dcancel := context.WithCancel(context.Background())
+	done2 := make(chan result, 1)
+	go func() {
+		done2 <- runJob(job{ID: "cn", Kind: "custom_daemon",
+			Spec: daemonSpecForTest(map[string]any{"mode": "calc", "sleep_ms": 5000}, 60000, 5000, 1<<20),
+			Ctx:  dcancelCtx})
+	}()
+	time.Sleep(300 * time.Millisecond)
+	dcancel()
+	select {
+	case r = <-done2:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("cancel daemon: did not return")
+	}
+	if r.OK || r.Error != "已取消" {
+		t.Fatalf("cancel daemon: ok=%v err=%q", r.OK, r.Error)
+	}
+	closeAllDaemons()
 }
 
 // TestNativeHelperProcess 是 native worker 的测试替身：由 runNative 以子进程方式再次启动本测试二进制。

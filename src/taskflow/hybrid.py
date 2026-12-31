@@ -193,6 +193,15 @@ class GoScheduler:
         except queue.Empty:
             return None
 
+    def cancel(self, job_id):
+        """请求取消一个排队/在途 job（Go 侧 context cancel；不产生额外协议响应）。"""
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("job_id 必须是非空字符串")
+        with self._send_lock:
+            if self._closed or self._proc is None or self._proc.poll() is not None:
+                raise RuntimeError("Go 调度器未运行")
+            self._write({"op": "cancel", "id": job_id})
+
     def ping(self, timeout=5.0):
         """同步 ping（测试用）；期间若收到 result 消息会放回队列尾部（可能乱序）。"""
         with self._send_lock:

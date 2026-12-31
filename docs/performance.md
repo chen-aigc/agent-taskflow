@@ -1,7 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
-> 优化：v0.10.0（上一行全部 + 常驻 native worker 热池（ready/JSON Lines 复用/失败重起）、worker 身份进 key（version 或二进制指纹）、进程树回收、env/GPU 注入 + 通用 native worker 层 + Go 原生内置 + Python 保底 + 本地极致增强，见 `docs/hybrid.md`、`docs/security.md`）
+> 优化：v0.11.0（上一行全部 + 运行级控制（task_timeout/run(timeout) 取消在途 job、token/cost 预算、on_event 回调）+ 运维 CLI（inspect/approve/events/trim-events/compact）；性能/基准数字沿用 v0.10.0 实测），见 `docs/hybrid.md`、`docs/security.md`）
 > 环境：Windows 11 / Python 3.12 / 本地 SSD / 单进程；同一台机器、同一份基准脚本（`benchmarks/bench.py`）跑。
 > 时间绝对值随机器变化；看同一行的倍数即可。
 

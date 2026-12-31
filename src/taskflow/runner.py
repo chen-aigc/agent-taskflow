@@ -106,6 +106,27 @@ def _data_fp_and_text(data):
     return fingerprint(data), json.dumps(data, ensure_ascii=False)
 
 
+class _AbandonablePool:
+    """ThreadPoolExecutor 包装：任务级超时放弃在跑线程（Python 线程不可强杀，软放弃）。"""
+
+    def __init__(self, max_workers):
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="taskflow")
+        self.abandon = False
+
+    def submit(self, *args, **kwargs):
+        return self._pool.submit(*args, **kwargs)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self._pool.shutdown(wait=not self.abandon, cancel_futures=self.abandon)
+        except TypeError:  # 兼容没有 cancel_futures 的解释器
+            self._pool.shutdown(wait=not self.abandon)
+        return False
+
+
 class StepResult:
     """步骤的标准返回值：业务数据 + 成本信息。
 
@@ -193,7 +214,8 @@ class Runner:
 
     def __init__(self, steps, workdir, task_id="task", cache_dir=None, trace_path=None,
                  context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0,
-                 max_workers=None, scheduler=None):
+                 max_workers=None, scheduler=None, on_event=None, cost_budget_si=None,
+                 token_budget=None, task_timeout=None):
         self.steps = list(steps)
         seen = set()
         for s in self.steps:
@@ -227,6 +249,21 @@ class Runner:
         self.lock_timeout = max(0.0, float(lock_timeout or 0.0))
         self.scheduler = scheduler
         self._auto_scheduler = None
+        if on_event is not None and not callable(on_event):
+            raise ValueError("on_event 必须是可调用对象或 None：%r" % (on_event,))
+        self._on_event = on_event
+        for _name, _val in (("cost_budget_si", cost_budget_si), ("token_budget", token_budget)):
+            if _val is not None and (isinstance(_val, bool) or not isinstance(_val, int) or _val < 0):
+                raise ValueError("%s 必须是非负整数或 None：%r" % (_name, _val))
+        self._cost_budget_si = cost_budget_si
+        self._token_budget = token_budget
+        if task_timeout is not None and (isinstance(task_timeout, bool)
+                                         or not isinstance(task_timeout, (int, float))
+                                         or task_timeout <= 0):
+            raise ValueError("task_timeout 必须是正数（秒）或 None：%r" % (task_timeout,))
+        self._task_timeout = float(task_timeout) if task_timeout is not None else None
+        self._deadline = None
+        self._run_timeout_value = None
         self._has_jobs = any(getattr(s, "job", None) is not None for s in self.steps)
         if max_workers is None:
             # 有 job 步骤时：传了 scheduler 就用它的 workers；没传则默认 1（Python 保底顺序执行）
@@ -245,8 +282,14 @@ class Runner:
         self.state = self.store.load() or TaskState(task_id=task_id)
 
     # ---------------- 主流程 ----------------
-    def run(self):
+    def run(self, timeout=None):
         """获取 workdir 独占锁（并发直接 RuntimeError），跑完/暂停/失败后释放。"""
+        if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                                    or timeout <= 0):
+            raise ValueError("run(timeout=) 必须是正数（秒）或 None：%r" % (timeout,))
+        eff = float(timeout) if timeout is not None else self._task_timeout
+        self._deadline = (time.monotonic() + eff) if eff is not None else None
+        self._run_timeout_value = eff
         self.store.acquire_lock(self.lock_timeout)
         try:
             # 等锁期间持有者可能已经完成/推进了任务：拿到锁后必须重新读盘，
@@ -266,7 +309,46 @@ class Runner:
                 return self._run_parallel_locked()
             return self._run_locked()
         finally:
+            self._deadline = None
+            self._run_timeout_value = None
             self._close()
+
+    # ---------------- 运行级控制（事件回调 / 预算 / 任务超时） ----------------
+    def _emit(self, name, **fields):
+        self.store.event(name, **fields)
+        cb = self._on_event
+        if cb is not None:
+            try:
+                cb(name, dict(fields))
+            except Exception as exc:  # noqa: BLE001  回调异常不影响任务
+                try:
+                    self.trace.log("event_callback_error", event_name=name, error=str(exc)[:200])
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _deadline_hit(self):
+        return self._deadline is not None and time.monotonic() >= self._deadline
+
+    def _timeout_error(self):
+        return "任务超时（%gs）" % (self._run_timeout_value or 0.0)
+
+    def _budget_error(self, st):
+        if self._token_budget is not None and st.total_tokens() > self._token_budget:
+            return "成本超预算：tokens %d > %d" % (st.total_tokens(), self._token_budget)
+        if self._cost_budget_si is not None and st.total_cost_si() > self._cost_budget_si:
+            return "成本超预算：cost_si %d > %d" % (st.total_cost_si(), self._cost_budget_si)
+        return None
+
+    @staticmethod
+    def _cancel_pending_jobs(scheduler, pending_go):
+        cancel = getattr(scheduler, "cancel", None)
+        if not callable(cancel):
+            return
+        for job_id in list(pending_go):
+            try:
+                cancel(job_id)
+            except Exception:  # noqa: BLE001  取消失败不阻塞任务超时收尾
+                pass
 
     # ---------------- 单机并行 DAG（max_workers > 1，scheme=2） ----------------
     def _deps_of(self, idx):
@@ -325,7 +407,7 @@ class Runner:
         st.status = STATUS_RUNNING
         st.error = ""
         self.store.save(st)
-        self.store.event("run_start", task=st.task_id, cursor=0, parallel=self.max_workers)
+        self._emit("run_start", task=st.task_id, cursor=0, parallel=self.max_workers)
         ctx_fp = fingerprint({"context": self.context})
         deps = [self._deps_of(i) for i in range(n)]
         dependents = [[] for _ in range(n)]
@@ -365,7 +447,7 @@ class Runner:
             if result is WAITING:
                 if waiting is None:
                     waiting = (idx, payload)
-                    self.store.event("wait", task=st.task_id, step=step.name)
+                    self._emit("wait", task=st.task_id, step=step.name)
                     trace.log("wait", step=step.name)
                 return None
             sr = result if isinstance(result, StepResult) else StepResult(data=result)
@@ -385,9 +467,12 @@ class Runner:
                     self.cache.put(key, sr.data, tokens=sr.tokens)
                 except Exception as exc:  # noqa: BLE001  缓存只是优化
                     trace.log("cache_error", step=step.name, error=str(exc)[:200])
-            self.store.event("step_ok", task=st.task_id, step=step.name,
+            self._emit("step_ok", task=st.task_id, step=step.name,
                              tokens=sr.tokens, cost_si=sr.cost_si, source=sr.source)
             trace.log("step_ok", step=step.name, tokens=sr.tokens, source=sr.source)
+            berr = self._budget_error(st)
+            if berr is not None:
+                return berr
             return None
 
         def inline_ready(idx, pool):
@@ -415,7 +500,7 @@ class Runner:
                 self.store.append_step(step.name, entry, data_text=data_text)
                 st.steps[step.name] = entry
                 self._clear_approval(st, step.name)
-                self.store.event("step_ok", task=st.task_id, step=step.name,
+                self._emit("step_ok", task=st.task_id, step=step.name,
                                  tokens=0, cost_si=0, source="cache")
                 trace.log("cache_hit", step=step.name, key=key)
                 mark_done(idx)
@@ -423,13 +508,17 @@ class Runner:
             pending[pool.submit(self._execute, step, payload, key)] = (idx, key, payload)
             return False
 
-        with ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="taskflow") as pool:
+        with _AbandonablePool(self.max_workers) as pool:
             while True:
                 # 1) 有界提交：就绪队列最多把空位填满；能跳过/缓存命中的直接内联处理（不占 worker）
                 while (failed_error is None and waiting is None and ready
-                       and len(pending) < self.max_workers):
+                       and len(pending) < self.max_workers and not self._deadline_hit()):
                     idx = ready.popleft()
                     inline_ready(idx, pool)
+                if (failed_error is None and waiting is None and self._deadline_hit()):
+                    failed_error = self._timeout_error()
+                    pool.abandon = True
+                    break
                 # 2) 没有在跑任务：完成 / 暂停 / 失败 / 死锁
                 if not pending:
                     if failed_error is not None or waiting is not None or len(done_idx) == n:
@@ -439,7 +528,18 @@ class Runner:
                     failed_error = "并行调度无可执行步骤（依赖未满足）"
                     break
                 # 3) 等至少一个完成
-                finished, _ = wait(list(pending.keys()), return_when=FIRST_COMPLETED)
+                if self._deadline is not None:
+                    remaining = self._deadline - time.monotonic()
+                    if remaining <= 0:
+                        failed_error = self._timeout_error()
+                        pool.abandon = True
+                        break
+                    finished, _ = wait(list(pending.keys()), timeout=min(0.05, remaining),
+                                       return_when=FIRST_COMPLETED)
+                    if not finished:
+                        continue
+                else:
+                    finished, _ = wait(list(pending.keys()), return_when=FIRST_COMPLETED)
                 for fut in finished:
                     idx, key, payload = pending.pop(fut)
                     step = steps[idx]
@@ -471,7 +571,7 @@ class Runner:
             st.approved_step = ""
             st.waiting_input = {}
             self.store.save(st)
-            self.store.event("failed", task=st.task_id, error=st.error)
+            self._emit("failed", task=st.task_id, error=st.error)
             return st
         if waiting is not None:
             widx, wpayload = waiting
@@ -494,7 +594,7 @@ class Runner:
                            before=info.get("before"), after=info.get("after"))
         except Exception as exc:  # noqa: BLE001
             self.trace.log("compact_error", error=str(exc)[:200])
-        self.store.event("done", task=st.task_id,
+        self._emit("done", task=st.task_id,
                          tokens=st.total_tokens(), cost_si=st.total_cost_si())
         self.trace.log("done", tokens=st.total_tokens(), cost_si=st.total_cost_si())
         return st
@@ -532,7 +632,7 @@ class Runner:
         st.status = STATUS_RUNNING
         st.error = ""
         self.store.save(st)
-        self.store.event("run_start", task=st.task_id, cursor=0,
+        self._emit("run_start", task=st.task_id, cursor=0,
                          parallel=self.max_workers, hybrid=True)
         ctx_fp = fingerprint({"context": self.context})
         deps = [self._deps_of(i) for i in range(n)]
@@ -615,7 +715,7 @@ class Runner:
             if result is WAITING:
                 if waiting is None:
                     waiting = (idx, payload)
-                    self.store.event("wait", task=st.task_id, step=step.name)
+                    self._emit("wait", task=st.task_id, step=step.name)
                     trace.log("wait", step=step.name)
                 return None
             sr = result if isinstance(result, StepResult) else StepResult(data=result)
@@ -635,9 +735,12 @@ class Runner:
                     self.cache.put(key, sr.data, tokens=sr.tokens)
                 except Exception as exc:  # noqa: BLE001  缓存只是优化
                     trace.log("cache_error", step=step.name, error=str(exc)[:200])
-            self.store.event("step_ok", task=st.task_id, step=step.name,
+            self._emit("step_ok", task=st.task_id, step=step.name,
                              tokens=sr.tokens, cost_si=sr.cost_si, source=sr.source)
             trace.log("step_ok", step=step.name, tokens=sr.tokens, source=sr.source)
+            berr = self._budget_error(st)
+            if berr is not None:
+                return berr
             return None
 
         def record_job_success(idx, key, payload, sr):
@@ -722,7 +825,7 @@ class Runner:
                 self.store.append_step(step.name, entry, data_text=data_text)
                 st.steps[step.name] = entry
                 self._clear_approval(st, step.name)
-                self.store.event("step_ok", task=st.task_id, step=step.name,
+                self._emit("step_ok", task=st.task_id, step=step.name,
                                  tokens=0, cost_si=0, source="cache")
                 trace.log("cache_hit", step=step.name, key=key)
                 mark_done(idx)
@@ -741,14 +844,22 @@ class Runner:
 
             pool.submit(run_py)
 
-        with ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="taskflow") as pool:
+        with _AbandonablePool(self.max_workers) as pool:
             pump_thread = threading.Thread(target=pump, name="taskflow-go-pump", daemon=True)
             pump_thread.start()
             try:
                 while True:
+                    if (self._deadline_hit() and failed_error is None and waiting is None):
+                        failed_error = self._timeout_error()
+                        self._cancel_pending_jobs(scheduler, pending_go)
+                        pending_go.clear()
+                        delayed_go.clear()
+                        pool.abandon = True
+                        break
                     # 1) 有界提交：Python 步骤 + Go 作业合计最多 max_workers 个在途
                     while (failed_error is None and waiting is None and ready
-                           and (len(pending_py) + len(pending_go) + len(delayed_go)) < self.max_workers):
+                           and (len(pending_py) + len(pending_go) + len(delayed_go)) < self.max_workers
+                           and not self._deadline_hit()):
                         schedule_ready(ready.popleft(), pool)
                     # 2) 没有在跑任务：完成 / 暂停 / 失败 / 死锁
                     if not pending_py and not pending_go:
@@ -761,7 +872,16 @@ class Runner:
                             break
                         # 只剩退避等待中的重试：不提交新步骤，等 go_retry_ready 事件
                     # 3) 等下一个事件（Python 步骤完成 / Go 作业结果 / 故障）
-                    ev = events.get()
+                    if self._deadline is not None:
+                        remaining = self._deadline - time.monotonic()
+                        if remaining <= 0:
+                            continue
+                        try:
+                            ev = events.get(timeout=min(0.05, remaining))
+                        except queue_mod.Empty:
+                            continue
+                    else:
+                        ev = events.get()
                     etype = ev[0]
                     if etype == "py":
                         _, idx, key, payload, res, err = ev
@@ -852,7 +972,7 @@ class Runner:
             st.approved_step = ""
             st.waiting_input = {}
             self.store.save(st)
-            self.store.event("failed", task=st.task_id, error=st.error)
+            self._emit("failed", task=st.task_id, error=st.error)
             return st
         if waiting is not None:
             widx, wpayload = waiting
@@ -875,7 +995,7 @@ class Runner:
                            before=info.get("before"), after=info.get("after"))
         except Exception as exc:  # noqa: BLE001
             self.trace.log("compact_error", error=str(exc)[:200])
-        self.store.event("done", task=st.task_id,
+        self._emit("done", task=st.task_id,
                          tokens=st.total_tokens(), cost_si=st.total_cost_si())
         self.trace.log("done", tokens=st.total_tokens(), cost_si=st.total_cost_si())
         return st
@@ -902,13 +1022,22 @@ class Runner:
         st.status = STATUS_RUNNING
         st.error = ""
         self.store.save(st)
-        self.store.event("run_start", task=st.task_id, cursor=st.cursor)
+        self._emit("run_start", task=st.task_id, cursor=st.cursor)
         # key 方案：新任务 scheme=2 用增量指纹链（O(1)/步，不再每步序列化全部 prior）；
         # 旧任务（state.json 无 key_scheme）保持 scheme=1 的旧 key 与内联格式，升级不强制重跑。
         ctx_fp = fingerprint({"context": self.context}) if scheme == 2 else None
         chain = self._chain_before(st, ctx_fp) if scheme == 2 else None
 
         while st.cursor < len(self.steps):
+            if self._deadline_hit():
+                st.status = STATUS_FAILED
+                st.error = self._timeout_error()
+                st.approved_step = ""
+                st.waiting_input = {}
+                self.store.save(st)
+                self._emit("failed", task=st.task_id, error=st.error)
+                self.trace.log("step_fail", step=self.steps[st.cursor].name, error=st.error)
+                return st
             step = self.steps[st.cursor]
             prev = st.steps.get(step.name) or {}
             # key 只取「内容相关」的部分：人工确认标记不进 key ——
@@ -963,7 +1092,7 @@ class Runner:
                 self._clear_approval(st, step.name)
                 if scheme != 2:
                     self.store.save(st)
-                self.store.event("step_ok", task=st.task_id, step=step.name,
+                self._emit("step_ok", task=st.task_id, step=step.name,
                                  tokens=0, cost_si=0, source="cache")
                 self.trace.log("cache_hit", step=step.name, key=key)
                 continue
@@ -977,7 +1106,7 @@ class Runner:
                 st.error = "%s: %s" % (step.name, str(exc)[:300])
                 self._clear_approval(st, step.name)
                 self.store.save(st)
-                self.store.event("failed", task=st.task_id, step=step.name, error=st.error)
+                self._emit("failed", task=st.task_id, step=step.name, error=st.error)
                 self.trace.log("step_fail", step=step.name, error=st.error)
                 self._close()
                 return st
@@ -988,7 +1117,7 @@ class Runner:
                 st.approved_step = ""
                 st.waiting_input = {**payload, "approved": False, "note": ""}
                 self.store.save(st)
-                self.store.event("wait", task=st.task_id, step=step.name)
+                self._emit("wait", task=st.task_id, step=step.name)
                 self.trace.log("wait", step=step.name)
                 self._close()
                 return st
@@ -1007,7 +1136,7 @@ class Runner:
                 st.error = "%s: 结果不可 JSON 序列化（%s）" % (step.name, str(exc)[:200])
                 self._clear_approval(st, step.name)
                 self.store.save(st)
-                self.store.event("failed", task=st.task_id, step=step.name, error=st.error)
+                self._emit("failed", task=st.task_id, step=step.name, error=st.error)
                 self.trace.log("step_fail", step=step.name, error=st.error)
                 self._close()
                 return st
@@ -1029,10 +1158,20 @@ class Runner:
                     self.cache.put(key, sr.data, tokens=sr.tokens)
                 except Exception as exc:  # noqa: BLE001  缓存只是优化，写失败不影响任务
                     self.trace.log("cache_error", step=step.name, error=str(exc)[:200])
-            self.store.event("step_ok", task=st.task_id, step=step.name,
+            self._emit("step_ok", task=st.task_id, step=step.name,
                              tokens=sr.tokens, cost_si=sr.cost_si, source=sr.source)
             self.trace.log("step_ok", step=step.name, tokens=sr.tokens,
                            source=sr.source)
+            berr = self._budget_error(st)
+            if berr is not None:
+                st.status = STATUS_FAILED
+                st.error = berr
+                st.approved_step = ""
+                st.waiting_input = {}
+                self.store.save(st)
+                self._emit("failed", task=st.task_id, step=step.name, error=berr)
+                self.trace.log("step_fail", step=step.name, error=berr)
+                return st
 
         st.status = STATUS_DONE
         st.cursor = len(self.steps)
@@ -1047,7 +1186,7 @@ class Runner:
                                before=info.get("before"), after=info.get("after"))
             except Exception as exc:  # noqa: BLE001  压缩只是收尾优化，失败不影响任务结果
                 self.trace.log("compact_error", error=str(exc)[:200])
-        self.store.event("done", task=st.task_id,
+        self._emit("done", task=st.task_id,
                          tokens=st.total_tokens(), cost_si=st.total_cost_si())
         self.trace.log("done", tokens=st.total_tokens(), cost_si=st.total_cost_si())
         self._close()
@@ -1065,7 +1204,7 @@ class Runner:
         st.approved_step = step_name
         st.waiting_input = {**st.waiting_input, "approved": True, "note": note}
         self.store.save(st)
-        self.store.event("approve", task=st.task_id, step=step_name, note=note)
+        self._emit("approve", task=st.task_id, step=step_name, note=note)
         self.trace.log("approve", step=step_name, note=note)
         return True
 

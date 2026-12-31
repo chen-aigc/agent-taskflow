@@ -1,0 +1,239 @@
+# -*- coding: utf-8 -*-
+"""P1 运行控制与运维 CLI：on_event 回调 / 成本预算 / 任务级超时与取消 / CLI。"""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from taskflow import GoScheduler, PyScheduler, Runner, Step, StepResult, WAITING
+from taskflow.state import STATUS_DONE, STATUS_FAILED, STATUS_WAITING
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _cli(workdir, *args):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return subprocess.run([sys.executable, "-m", "taskflow", *[str(a) for a in args]],
+                          cwd=str(ROOT), env=env, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+
+
+# --------------------------------------------------------------------------
+# 1) on_event 回调：收到事件；回调异常不影响任务
+# --------------------------------------------------------------------------
+def test_on_event_callback_and_error_isolation(tmp_path):
+    seen = []
+
+    def on_event(name, fields):
+        seen.append((name, dict(fields)))
+
+    steps = [Step("a", lambda p: StepResult(data={"v": 1}, tokens=3, cost_si=5)),
+             Step("b", lambda p: StepResult(data={"v": 2}), needs=["a"])]
+    st = Runner(steps, tmp_path / "w1", fsync=False, on_event=on_event).run()
+    assert st.status == STATUS_DONE
+    names = [n for n, _ in seen]
+    assert "run_start" in names and names.count("step_ok") == 2 and names[-1] == "done"
+    ok_a = [f for n, f in seen if n == "step_ok" and f.get("step") == "a"][0]
+    assert ok_a["tokens"] == 3 and ok_a["cost_si"] == 5
+    done = [f for n, f in seen if n == "done"][0]
+    assert done["tokens"] == 3 and done["cost_si"] == 5
+
+    # 回调抛异常：任务照常完成，错误写 trace
+    trace = tmp_path / "trace.jsonl"
+
+    def bad_cb(name, fields):
+        raise RuntimeError("cb boom")
+
+    st2 = Runner([Step("a", lambda p: StepResult(data=1))], tmp_path / "w2", fsync=False,
+                 on_event=bad_cb, trace_path=str(trace)).run()
+    assert st2.status == STATUS_DONE
+    assert "event_callback_error" in trace.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        Runner([], tmp_path / "w3", on_event="not-callable")
+
+
+# --------------------------------------------------------------------------
+# 2) 成本预算：tokens / cost_si；超预算即停止提交新步骤并 failed
+# --------------------------------------------------------------------------
+def test_cost_and_token_budget(tmp_path):
+    ran = []
+
+    def mk(step_name, tokens, cost):
+        def fn(payload):
+            ran.append(step_name)
+            return StepResult(data={"s": step_name}, tokens=tokens, cost_si=cost)
+        return Step(step_name, fn)
+
+    # tokens 超预算：a(60)+b(60)=120 > 100；c 不执行
+    st = Runner([mk("a", 60, 0), mk("b", 60, 0), mk("c", 1, 0)], tmp_path / "w_tok",
+                fsync=False, token_budget=100).run()
+    assert st.status == STATUS_FAILED
+    assert "成本超预算：tokens 120 > 100" in (st.error or "")
+    assert ran == ["a", "b"]
+    assert "c" not in st.steps
+
+    # cost_si 超预算：a+b+c=120 > 100；d 不执行
+    ran.clear()
+    st = Runner([mk("a", 0, 40), mk("b", 0, 40), mk("c", 0, 40), mk("d", 0, 0)], tmp_path / "w_cost",
+                fsync=False, cost_budget_si=100).run()
+    assert st.status == STATUS_FAILED and "成本超预算：cost_si 120 > 100" in (st.error or "")
+    assert ran == ["a", "b", "c"] and "d" not in st.steps
+
+    # 未超预算：正常 done
+    ran.clear()
+    st = Runner([mk("a", 60, 0), mk("b", 40, 0)], tmp_path / "w_ok", fsync=False,
+                token_budget=100).run()
+    assert st.status == STATUS_DONE and ran == ["a", "b"]
+
+    for bad in (-1, True, 1.5, "10"):
+        with pytest.raises(ValueError):
+            Runner([], tmp_path / "w_bad", token_budget=bad)
+        with pytest.raises(ValueError):
+            Runner([], tmp_path / "w_bad", cost_budget_si=bad)
+
+
+# --------------------------------------------------------------------------
+# 3) 任务级超时：顺序（步骤间检查）/ 并行（放弃在跑 Python 线程，快速返回）
+# --------------------------------------------------------------------------
+def test_task_timeout_sequential_and_parallel(tmp_path):
+    calls = []
+
+    def slow(payload):
+        calls.append("slow")
+        time.sleep(0.25)
+        return StepResult(data={"slow": True})
+
+    def after(payload):
+        calls.append("after")
+        return StepResult(data={"after": True})
+
+    steps = [Step("slow", slow, needs=[]), Step("after", after, needs=[]) ]
+    # 顺序模式：slow 跑完后发现已超时 → 不再执行 after；状态 failed
+    r = Runner(steps, tmp_path / "w_seq", fsync=False, task_timeout=0.12)
+    t0 = time.perf_counter()
+    st = r.run()
+    assert st.status == STATUS_FAILED and "任务超时（0.12s）" in (st.error or "")
+    assert calls == ["slow"] and "after" not in st.steps
+    assert time.perf_counter() - t0 < 1.0
+
+    # run(timeout=...) 覆盖构造参数
+    calls.clear()
+    st = Runner(steps, tmp_path / "w_override", fsync=False).run(timeout=0.02)
+    assert st.status == STATUS_FAILED and "任务超时（0.02s）" in (st.error or "")
+    assert calls == ["slow"]
+
+    # 并行模式：4 个 0.7s 步骤同时跑；0.15s 到点放弃等待、快速返回 failed
+    calls.clear()
+    psteps = [Step("p%d" % i, slow, needs=[]) for i in range(4)]
+    t0 = time.perf_counter()
+    st = Runner(psteps, tmp_path / "w_par", max_workers=4, fsync=False,
+                task_timeout=0.15).run()
+    dt = time.perf_counter() - t0
+    assert st.status == STATUS_FAILED and "任务超时（0.15s）" in (st.error or "")
+    assert dt < 0.9, "并行任务超时应快速返回（不等在跑线程），实际 %.3fs" % dt
+    with pytest.raises(ValueError):
+        Runner([], tmp_path / "w_bad", task_timeout=0)
+    with pytest.raises(ValueError):
+        Runner([], tmp_path / "w_bad", task_timeout=True)
+    with pytest.raises(ValueError):
+        Runner([Step("x", lambda p: 1)], tmp_path / "w_bad2").run(timeout=-1)
+
+
+# --------------------------------------------------------------------------
+# 4) 任务级超时 + job 步骤：取消在途 Go/Python job，快速失败；调度器仍可复用
+# --------------------------------------------------------------------------
+def test_task_timeout_hybrid_cancels_inflight_jobs(built, tmp_path):
+    for eng, make in (("go", lambda: GoScheduler(built["go"], workers=2)),
+                      ("python", lambda: PyScheduler(workers=2))):
+        with make() as sched:
+            steps = [Step("j%d" % i, None, needs=[], job={"kind": "sleep", "ms": 5000})
+                     for i in range(2)]
+            t0 = time.perf_counter()
+            st = Runner(steps, tmp_path / ("w_to_" + eng), scheduler=sched, max_workers=2,
+                        fsync=False, task_timeout=0.25).run()
+            dt = time.perf_counter() - t0
+            assert st.status == STATUS_FAILED and "任务超时（0.25s）" in (st.error or ""), (eng, st.error)
+            assert dt < 2.0, "%s: 取消在途 job 应快速返回，实际 %.3fs" % (eng, dt)
+            # 同一调度器仍可用：取消只影响被取消的 job
+            steps2 = [Step("quick_ok", None, needs=[], job={"kind": "sleep", "ms": 5})]
+            st2 = Runner(steps2, tmp_path / ("w_after_" + eng), scheduler=sched,
+                         max_workers=1, fsync=False).run()
+            assert st2.status == STATUS_DONE, (eng, st2.error)
+
+
+# --------------------------------------------------------------------------
+# 5) CLI：inspect（JSON/文本）/ approve / events / trim-events / compact
+# --------------------------------------------------------------------------
+def test_cli_inspect_approve_events_trim_compact(tmp_path):
+    wd = tmp_path / "task-cli"
+
+    def gate(payload):
+        if not payload.get("approved"):
+            return WAITING
+        return StepResult(data={"approved": True, "note": payload.get("note")}, source="manual")
+
+    steps = [Step("a", lambda p: StepResult(data={"v": 1}, tokens=10, cost_si=20)),
+             Step("gate", gate, needs=["a"])]
+    st = Runner(steps, wd, fsync=False).run()
+    assert st.status == STATUS_WAITING and st.waiting_step == "gate"
+
+    # inspect --json
+    r = _cli(wd, "inspect", wd, "--json")
+    assert r.returncode == 0, r.stderr
+    info = json.loads(r.stdout)
+    assert info["status"] == "waiting" and info["waiting_step"] == "gate"
+    assert info["tokens"] == 10 and info["cost_si"] == 20
+    assert [s["name"] for s in info["steps"]] == ["a"]
+    # inspect 文本
+    r = _cli(wd, "inspect", wd)
+    assert r.returncode == 0 and "status=waiting" in r.stdout and "gate" in r.stdout
+
+    # approve --note
+    r = _cli(wd, "approve", wd, "--note", "可以")
+    assert r.returncode == 0 and "已批准步骤 gate" in r.stdout
+    raw = json.loads((wd / "state.json").read_text(encoding="utf-8"))
+    assert raw["status"] == "running" and raw["approved_step"] == "gate"
+    # 再次 approve：不在 waiting → 1
+    r = _cli(wd, "approve", wd)
+    assert r.returncode == 1
+
+    # 用新 Runner 续跑：gate 收到批准标记与 note
+    r2 = Runner(steps, wd, fsync=False)
+    st2 = r2.run()
+    assert st2.status == STATUS_DONE and r2.result_of("gate") == {"approved": True, "note": "可以"}
+
+    # events --tail：合法 JSON 行、最后是 done
+    r = _cli(wd, "events", wd, "--tail", "5")
+    assert r.returncode == 0
+    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+    assert 1 <= len(lines) <= 5
+    evs = [json.loads(ln) for ln in lines]
+    assert evs[-1].get("event") == "done" or evs[-1].get("kind") == "done" or "done" in lines[-1]
+
+    # trim-events --keep 3
+    r = _cli(wd, "trim-events", wd, "--keep", "3")
+    assert r.returncode == 0
+    info = json.loads(r.stdout)
+    assert info["kept"] == 3
+    r = _cli(wd, "events", wd, "--tail", "0")
+    assert len([ln for ln in r.stdout.splitlines() if ln.strip()]) == 3
+
+    # compact
+    r = _cli(wd, "compact", wd)
+    assert r.returncode == 0 and "steps" in json.loads(r.stdout)
+
+    # 错误路径：不是任务目录 / 不存在
+    r = _cli(tmp_path, "inspect", tmp_path / "nope")
+    assert r.returncode == 2 and "错误" in r.stderr
+    r = _cli(tmp_path / "not_a_task", "inspect", tmp_path)
+    assert r.returncode == 2
+    # 帮助
+    r = _cli(tmp_path, "--help")
+    assert r.returncode == 0 and "inspect" in r.stdout and "approve" in r.stdout

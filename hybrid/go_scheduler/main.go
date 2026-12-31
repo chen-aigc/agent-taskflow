@@ -59,6 +59,7 @@ type job struct {
 	ID   string
 	Kind string
 	Spec json.RawMessage
+	Ctx  context.Context
 }
 
 type result struct {
@@ -162,6 +163,8 @@ func main() {
 	daemonMaxIdle = *workers
 
 	jobs := make(chan job, 1024)
+	var runMu sync.Mutex
+	running := map[string]context.CancelFunc{}
 	var outMu sync.Mutex
 	enc := json.NewEncoder(os.Stdout)
 	write := func(v any) {
@@ -178,7 +181,15 @@ func main() {
 		go func() {
 			defer wg.Done()
 			for j := range jobs {
-				write(runJob(j))
+				res := runJob(j)
+				// 先摘掉取消句柄再写结果：Runner 收到结果后可能立刻用同一 id 重试提交
+				runMu.Lock()
+				if c, ok := running[j.ID]; ok {
+					c()
+					delete(running, j.ID)
+				}
+				runMu.Unlock()
+				write(res)
 			}
 		}()
 	}
@@ -208,7 +219,18 @@ func main() {
 			}
 			// 阻塞提交（背压）：Python 的在途上限通常 ≤ 池大小；即使 max_workers 远大于池，
 			// 这里也不丢作业/不报“队列满”，而是等 worker 腾出位置后继续收下一个请求。
-			jobs <- job{ID: req.ID, Kind: req.Kind, Spec: req.Spec}
+			ctx, cancel := context.WithCancel(context.Background())
+			runMu.Lock()
+			running[req.ID] = cancel
+			runMu.Unlock()
+			jobs <- job{ID: req.ID, Kind: req.Kind, Spec: req.Spec, Ctx: ctx}
+		case "cancel":
+			// 任务级超时/取消：取消正在运行或排队中的 job（内置/一次性/daemon 都会尽快收尾）
+			runMu.Lock()
+			if c, ok := running[req.ID]; ok {
+				c()
+			}
+			runMu.Unlock()
 		case "shutdown":
 			close(jobs)
 			wg.Wait()
@@ -233,6 +255,10 @@ func runJob(j job) result {
 	var err error
 	var spec jobSpec
 	var tms int64
+	baseCtx := j.Ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	if j.Kind == "primes" || j.Kind == "hash" || j.Kind == "sleep" {
 		if e := json.Unmarshal(j.Spec, &spec); e != nil {
 			err = fmt.Errorf("%s spec 非法: %v", j.Kind, e)
@@ -240,10 +266,10 @@ func runJob(j job) result {
 			tms = timeoutMillis(spec.TimeoutMs)
 		}
 	} else {
-		output, err = runNative(j.ID, j.Kind, j.Spec)
+		output, err = runNative(j.ID, j.Kind, j.Spec, baseCtx)
 	}
 	if err == nil && tms > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tms)*time.Millisecond)
+		ctx, cancel := context.WithTimeout(baseCtx, time.Duration(tms)*time.Millisecond)
 		switch j.Kind {
 		case "primes":
 			if spec.N < 2 || spec.N > 200000000 {
@@ -254,7 +280,9 @@ func runJob(j job) result {
 			var sum uint64
 			count, sum, err = primesCtx(ctx, spec.N)
 			if err != nil {
-				if errors.Is(err, context.DeadlineExceeded) {
+				if errors.Is(err, context.Canceled) {
+					err = errors.New("已取消")
+				} else if errors.Is(err, context.DeadlineExceeded) {
 					err = fmt.Errorf("primes 超时（%dms）", tms)
 				}
 			} else {
@@ -267,7 +295,9 @@ func runJob(j job) result {
 			}
 			output, err = hashCtx(ctx, spec.Size, spec.Rounds)
 			if err != nil {
-				if errors.Is(err, context.DeadlineExceeded) {
+				if errors.Is(err, context.Canceled) {
+					err = errors.New("已取消")
+				} else if errors.Is(err, context.DeadlineExceeded) {
 					err = fmt.Errorf("hash 超时（%dms）", tms)
 				}
 			}
@@ -279,8 +309,12 @@ func runJob(j job) result {
 			wait := time.Duration(spec.Ms) * time.Millisecond
 			timeout := time.Duration(tms) * time.Millisecond
 			if wait > timeout {
-				time.Sleep(timeout)
-				err = fmt.Errorf("sleep 超时（%dms）", tms)
+				select {
+				case <-time.After(timeout):
+					err = fmt.Errorf("sleep 超时（%dms）", tms)
+				case <-baseCtx.Done():
+					err = errors.New("已取消")
+				}
 				break
 			}
 			timer := time.NewTimer(wait)
@@ -289,7 +323,11 @@ func runJob(j job) result {
 				output = fmt.Sprintf(`{"mode":"sleep","ms":%d}`, spec.Ms)
 			case <-ctx.Done():
 				timer.Stop()
-				err = fmt.Errorf("sleep 超时（%dms）", tms)
+				if baseCtx.Err() == context.Canceled {
+					err = errors.New("已取消")
+				} else {
+					err = fmt.Errorf("sleep 超时（%dms）", tms)
+				}
 			}
 		}
 		cancel()
@@ -308,7 +346,7 @@ func runJob(j job) result {
 // runNative：执行自定义 native worker（C++/CUDA/GPU 等行业算子）。
 //   - spec.mode == "daemon" → 常驻热池（runDaemonJob，worker 只启动一次、多 job 复用）
 //   - 否则 → 一次性 worker（runOneshotJob：每个 job 启动一次，stdout 一行 JSON）
-func runNative(jobID, kind string, raw json.RawMessage) (string, error) {
+func runNative(jobID, kind string, raw json.RawMessage, ctx context.Context) (string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", fmt.Errorf("不支持的 job kind: %q（固定内置：primes / hash / sleep）", kind)
 	}
@@ -320,12 +358,12 @@ func runNative(jobID, kind string, raw json.RawMessage) (string, error) {
 		if len(ns.Spawn) == 0 {
 			return "", errors.New("native worker 缺少 spawn")
 		}
-		return runDaemonJob(jobID, kind, &ns)
+		return runDaemonJob(jobID, kind, &ns, ctx)
 	}
 	if len(ns.Argv) == 0 {
 		return "", fmt.Errorf("不支持的 job kind: %q（固定内置：primes / hash / sleep）", kind)
 	}
-	return runOneshotJob(kind, &ns)
+	return runOneshotJob(kind, &ns, ctx)
 }
 
 // runOneshotJob：一次性 native worker。
@@ -333,7 +371,10 @@ func runNative(jobID, kind string, raw json.RawMessage) (string, error) {
 //   - 硬超时（Step.timeout 或 job_timeout_ms）到点杀整棵进程树（含孙进程）
 //   - stdout 上限 max_output（默认 1MiB，夹到 [1KiB, 64MiB]）、stderr 上限 64KiB；超限杀进程并失败
 //   - 退出码 0 要求 stdout 是合法 JSON（一行结果）；非 0 把 stderr 尾部带进错误
-func runOneshotJob(kind string, ns *nativeSpec) (string, error) {
+func runOneshotJob(kind string, ns *nativeSpec, parent context.Context) (string, error) {
+	if parent != nil && parent.Err() == context.Canceled {
+		return "", errors.New("已取消")
+	}
 	for _, a := range ns.Argv {
 		if strings.IndexByte(a, 0) >= 0 {
 			return "", errors.New("native argv 含 NUL")
@@ -361,15 +402,23 @@ func runOneshotJob(kind string, ns *nativeSpec) (string, error) {
 	defer timer.Stop()
 	var runErr error
 	timedOut := false
+	canceled := false
 	select {
 	case runErr = <-done:
 	case <-timer.C:
 		timedOut = true
 		killProcessTree(cmd)
 		runErr = <-done
+	case <-parent.Done():
+		canceled = true
+		killProcessTree(cmd)
+		runErr = <-done
 	}
 	if outBuf.Overflow() || errBuf.Overflow() {
 		return "", fmt.Errorf("native 输出超过限制（stdout %d / stderr %d 字节）", maxOut, maxErr)
+	}
+	if canceled {
+		return "", errors.New("已取消")
 	}
 	if timedOut {
 		return "", fmt.Errorf("native 超时（%dms）", tms)

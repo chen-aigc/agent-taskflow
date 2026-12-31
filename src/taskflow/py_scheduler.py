@@ -41,7 +41,7 @@ _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
 
-def py_primes(n, deadline=None):
+def py_primes(n, deadline=None, cancel=None):
     """<= n 的素数个数与总和（奇数位图埃氏筛）；deadline 到点返回 None。"""
     if n < 2:
         return 0, 0
@@ -50,6 +50,8 @@ def py_primes(n, deadline=None):
     sieve[0] = 0
     root = math.isqrt(n)
     for i in range(1, (root // 2) + 1):
+        if cancel is not None and cancel.is_set():
+            return None
         if deadline is not None and time.monotonic() > deadline:
             return None
         if sieve[i]:
@@ -60,6 +62,8 @@ def py_primes(n, deadline=None):
     count = 1                                # 2 单独计数
     total = 2
     for i in range(1, size):
+        if cancel is not None and cancel.is_set():
+            return None
         if (i & 0xFFFFF) == 0 and deadline is not None and time.monotonic() > deadline:
             return None
         if sieve[i]:
@@ -68,7 +72,7 @@ def py_primes(n, deadline=None):
     return count, total
 
 
-def py_hash(size, rounds, deadline=None):
+def py_hash(size, rounds, deadline=None, cancel=None):
     """确定性 FNV-1a 64（字节模式 (i*31+7)&0xff）；deadline 到点返回 None。"""
     h = _FNV_OFFSET
     q, r = divmod(size, 256)
@@ -80,6 +84,8 @@ def py_hash(size, rounds, deadline=None):
             for b in data[off:off + 65536]:
                 h ^= b
                 h = (h * prime) & mask
+            if cancel is not None and cancel.is_set():
+                return None
             if deadline is not None and time.monotonic() > deadline:
                 return None
     return h
@@ -93,6 +99,21 @@ def _spec_int(spec, name, default=0):
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError("%s 必须是整数" % name)
     return value
+
+
+def _sleep_cancelable(seconds, cancel):
+    """可取消 sleep：返回 True 表示被取消；cancel=None 时无开销直接 time.sleep。"""
+    if cancel is None:
+        time.sleep(seconds)
+        return False
+    deadline = time.monotonic() + seconds
+    while True:
+        if cancel.is_set():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.02, remaining))
 
 
 def _popen_group_kwargs():
@@ -132,7 +153,7 @@ def _kill_process_tree(proc):
         pass
 
 
-def run_py_job(job_id, kind, spec, daemon_pool=None):
+def run_py_job(job_id, kind, spec, daemon_pool=None, cancel=None):
     """执行一个 job（内置 / native oneshot / native daemon），返回与 Go 同形状的 result 事件。"""
     start = time.perf_counter()
     res = {"op": "result", "id": job_id, "ok": False, "kind": kind if isinstance(kind, str) else "",
@@ -146,14 +167,17 @@ def run_py_job(job_id, kind, spec, daemon_pool=None):
         if tms <= 0:
             tms = DEFAULT_JOB_TIMEOUT_MS
         deadline = time.monotonic() + tms / 1000.0
-        if kind == "primes":
+        if cancel is not None and cancel.is_set():
+            err = "已取消"
+        elif kind == "primes":
             n = _spec_int(spec, "n", 0)
             if n < 2 or n > PRIMES_MAX:
                 err = "primes 参数越界: n=%d（要求 2 ≤ n ≤ 200000000）" % n
             else:
-                out = py_primes(n, deadline)
+                out = py_primes(n, deadline, cancel)
                 if out is None:
-                    err = "primes 超时（%dms）" % tms
+                    err = ("已取消" if (cancel is not None and cancel.is_set())
+                           else "primes 超时（%dms）" % tms)
                 else:
                     count, total = out
                     output = '{"mode":"primes","n":%d,"count":%d,"sum":%d}' % (n, count, total)
@@ -163,9 +187,10 @@ def run_py_job(job_id, kind, spec, daemon_pool=None):
             if size < 1 or size > HASH_SIZE_MAX or rounds < 1 or rounds > HASH_ROUNDS_MAX:
                 err = "hash 参数越界: size=%d rounds=%d" % (size, rounds)
             else:
-                h = py_hash(size, rounds, deadline)
+                h = py_hash(size, rounds, deadline, cancel)
                 if h is None:
-                    err = "hash 超时（%dms）" % tms
+                    err = ("已取消" if (cancel is not None and cancel.is_set())
+                           else "hash 超时（%dms）" % tms)
                 else:
                     output = '{"mode":"hash","size":%d,"rounds":%d,"hash":"%016x","bytes":%d}' % (
                         size, rounds, h, size * rounds)
@@ -173,25 +198,27 @@ def run_py_job(job_id, kind, spec, daemon_pool=None):
             ms = _spec_int(spec, "ms", 0)
             if ms < 0 or ms > SLEEP_MS_MAX:
                 err = "sleep 参数越界: ms=%d" % ms
-            elif ms > tms:
-                time.sleep(tms / 1000.0)
-                err = "sleep 超时（%dms）" % tms
             else:
-                time.sleep(ms / 1000.0)
-                output = '{"mode":"sleep","ms":%d}' % ms
+                canceled = _sleep_cancelable(min(ms, tms) / 1000.0, cancel)
+                if canceled:
+                    err = "已取消"
+                elif ms > tms:
+                    err = "sleep 超时（%dms）" % tms
+                else:
+                    output = '{"mode":"sleep","ms":%d}' % ms
         else:
             # 自定义 native worker（行业可注册 C++/CUDA/…）：spec 由 job_to_wire 生成
             if isinstance(spec, dict) and spec.get("mode") == "daemon":
                 if daemon_pool is None:
                     err = "native worker daemon 需要调度器上下文"
                 else:
-                    out2, nerr = daemon_pool.run(job_id, spec, tms)
+                    out2, nerr = daemon_pool.run(job_id, spec, tms, cancel=cancel)
                     if nerr is not None:
                         err = nerr
                     else:
                         output = out2
             elif isinstance(spec, dict) and isinstance(spec.get("argv"), list) and spec.get("argv"):
-                out2, nerr = _run_native_process(spec, tms)
+                out2, nerr = _run_native_process(spec, tms, cancel=cancel)
                 if nerr is not None:
                     err = nerr
                 else:
@@ -212,7 +239,7 @@ def run_py_job(job_id, kind, spec, daemon_pool=None):
     return res
 
 
-def _run_native_process(spec, tms):
+def _run_native_process(spec, tms, cancel=None):
     """启动一个 native worker（argv 直接 exec，不经 shell），返回 (一行 JSON 文本, None) 或 (None, 错误)。
 
     与 Go 侧 runNative 对齐：硬超时杀进程、stdout ≤ max_output（默认 1MiB，上限 64MiB）、
@@ -230,6 +257,8 @@ def _run_native_process(spec, tms):
     max_err = NATIVE_STDERR_CAP
     if not os.path.isfile(argv[0]):
         return None, "无法启动 native worker: 可执行文件不存在：%s" % argv[0]
+    if cancel is not None and cancel.is_set():
+        return None, "已取消"
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=_merged_env(spec.get("env")),
@@ -267,7 +296,11 @@ def _run_native_process(spec, tms):
     t_err.start()
     deadline = time.monotonic() + tms / 1000.0
     timed_out = False
+    canceled = False
     while True:
+        if cancel is not None and cancel.is_set():
+            canceled = True
+            break
         if out_box["over"] or err_box["over"]:
             break
         remaining = deadline - time.monotonic()
@@ -279,7 +312,7 @@ def _run_native_process(spec, tms):
             break
         except subprocess.TimeoutExpired:
             continue
-    if out_box["over"] or err_box["over"] or timed_out:
+    if out_box["over"] or err_box["over"] or timed_out or canceled:
         _kill_process_tree(proc)
         try:
             proc.wait(timeout=2.0)
@@ -289,6 +322,8 @@ def _run_native_process(spec, tms):
     t_err.join(timeout=2.0)
     if out_box["over"] or err_box["over"]:
         return None, "native 输出超过限制（stdout %d / stderr %d 字节）" % (max_out, max_err)
+    if canceled:
+        return None, "已取消"
     if timed_out:
         return None, "native 超时（%dms）" % tms
     rc = proc.returncode
@@ -450,7 +485,9 @@ class _DaemonPool:
         return w, None
 
     # ---------------- 执行一个 job ----------------
-    def run(self, job_id, spec, tms):
+    def run(self, job_id, spec, tms, cancel=None):
+        if cancel is not None and cancel.is_set():
+            return None, "已取消"
         spawn = spec.get("spawn")
         if not isinstance(spawn, list) or not spawn or not all(isinstance(a, str) and a for a in spawn):
             return None, "native worker 缺少 spawn"
@@ -474,6 +511,9 @@ class _DaemonPool:
             w, werr = self._spawn(key, spawn, env, max_out, startup)
             if w is None:
                 return None, werr
+        if cancel is not None and cancel.is_set():
+            self._release(key, w)
+            return None, "已取消"
         try:
             line = json.dumps({"op": "run", "id": job_id, "spec": request},
                               ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -482,7 +522,18 @@ class _DaemonPool:
         except Exception as exc:  # noqa: BLE001
             self._discard(w)
             return None, "native worker 退出：%s" % (self._tail(w) or str(exc)[:200])
-        item = self._read(w, tms / 1000.0)
+        item = None
+        deadline = time.monotonic() + tms / 1000.0
+        while True:
+            if cancel is not None and cancel.is_set():
+                self._discard(w)
+                return None, "已取消"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            item = self._read(w, min(0.05, remaining))
+            if item is not None:
+                break
         if item is None:
             self._discard(w)
             return None, "native 超时（%dms）" % tms
@@ -568,6 +619,8 @@ class PyScheduler:
         self._jobs = queue.Queue(maxsize=QUEUE_MAX)
         self._events = queue.Queue()
         self._daemon = _DaemonPool()
+        self._cancels = {}
+        self._cancel_lock = threading.Lock()
         self._threads = []
         for i in range(self.workers):
             t = threading.Thread(target=self._worker, name="taskflow-py-worker-%d" % i, daemon=True)
@@ -580,13 +633,17 @@ class PyScheduler:
             item = self._jobs.get()
             if item is self._stop:
                 return
-            job_id, kind, spec = item
+            job_id, kind, spec, cancel = item
             try:
-                msg = run_py_job(job_id, kind, spec, daemon_pool=self._daemon)
+                msg = run_py_job(job_id, kind, spec, daemon_pool=self._daemon, cancel=cancel)
             except Exception as exc:  # noqa: BLE001  run_py_job 已兜底；这里再保一层
                 msg = {"op": "result", "id": job_id, "ok": False, "kind": str(kind),
                        "output": "", "error": "PyScheduler 内部错误: %s" % str(exc)[:300],
                        "exit_code": -1, "elapsed_ms": 0}
+            finally:
+                with self._cancel_lock:
+                    if self._cancels.get(job_id) is cancel:
+                        self._cancels.pop(job_id, None)
             self._events.put(msg)
 
     # ---------------- 协议（与 GoScheduler 对齐） ----------------
@@ -596,8 +653,22 @@ class PyScheduler:
             raise ValueError("job_id 必须是非空字符串")
         if self._closed:
             raise RuntimeError("PyScheduler 已关闭")
-        self._jobs.put((job_id, kind, spec))     # 队列满则阻塞（背压）
+        cancel = threading.Event()
+        with self._cancel_lock:
+            self._cancels[job_id] = cancel
+        self._jobs.put((job_id, kind, spec, cancel))     # 队列满则阻塞（背压）
         self.submitted += 1
+
+    def cancel(self, job_id):
+        """请求取消一个排队/在途 job（内置算子协作检查、native 杀进程树/丢弃 worker）。"""
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("job_id 必须是非空字符串")
+        with self._cancel_lock:
+            ev = self._cancels.get(job_id)
+        if ev is not None:
+            ev.set()
+            return True
+        return False
 
     def submit_job(self, job_id, job, timeout_ms=None):
         """提交一个固定内置 job（由 Runner 调用）；timeout_ms 可覆盖调度器默认单作业超时。"""

@@ -1,0 +1,267 @@
+# -*- coding: utf-8 -*-
+"""taskflow 运维 CLI：inspect / approve / events / trim-events / compact。
+
+只读写 workdir 的状态/事件文件，不执行步骤（步骤函数在用户脚本里；继续执行用你自己的脚本再 run()）。
+用法：
+    python -m taskflow inspect runs/task-1 [--json]
+    python -m taskflow approve runs/task-1 --note "可以"
+    python -m taskflow events runs/task-1 --tail 20 [--follow]
+    python -m taskflow trim-events runs/task-1 --keep 500
+    python -m taskflow compact runs/task-1
+也可以安装后直接用 `taskflow ...`（pyproject 的 console script）。
+"""
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+from .state import STATUS_WAITING, RunStore
+
+
+def _err(msg):
+    print("错误：" + msg, file=sys.stderr)
+
+
+def _need_workdir(workdir):
+    wd = Path(workdir)
+    if not wd.is_dir():
+        raise FileNotFoundError("workdir 不存在：%s" % wd)
+    if not (wd / "state.json").is_file() and not (wd / "steps.jsonl").is_file():
+        raise FileNotFoundError("不是 taskflow 任务目录（缺少 state.json / steps.jsonl）：%s" % wd)
+    return wd
+
+
+def _load_state(wd):
+    store = RunStore(wd)
+    try:
+        st = store.load()
+    finally:
+        store.close()
+    return st
+
+
+def cmd_inspect(args):
+    try:
+        wd = _need_workdir(args.workdir)
+    except FileNotFoundError as exc:
+        _err(str(exc))
+        return 2
+    st = _load_state(wd)
+    if st is None:
+        _err("state.json 不存在或无法解析（可能损坏/为空）：%s" % wd)
+        return 2
+    steps = []
+    for name, entry in (st.steps or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        steps.append({
+            "name": name,
+            "ok": bool(entry.get("ok")),
+            "attempts": entry.get("attempts"),
+            "tokens": entry.get("tokens", 0),
+            "cost_si": entry.get("cost_si", 0),
+            "source": entry.get("source", ""),
+            "error": entry.get("error", ""),
+            "key": entry.get("key", ""),
+        })
+    info = {
+        "workdir": str(wd),
+        "task_id": st.task_id,
+        "status": st.status,
+        "error": st.error,
+        "waiting_step": st.waiting_step,
+        "approved_step": st.approved_step,
+        "cursor": st.cursor,
+        "key_scheme": getattr(st, "key_scheme", 1),
+        "tokens": st.total_tokens(),
+        "cost_si": st.total_cost_si(),
+        "step_count": len(steps),
+        "steps": steps,
+    }
+    if args.as_json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+    print("task_id=%s  status=%s  cursor=%s  steps=%d  tokens=%d  cost_si=%d (约 %.6f 元)"
+          % (st.task_id, st.status, st.cursor, len(steps), info["tokens"], info["cost_si"],
+             info["cost_si"] / 1_000_000.0))
+    if st.error:
+        print("error: %s" % st.error)
+    if st.waiting_step:
+        print("waiting_step: %s（可 approve）" % st.waiting_step)
+    if st.approved_step:
+        print("approved_step: %s" % st.approved_step)
+    if steps:
+        print("%-24s %-4s %-4s %-8s %-10s %-18s %s" % ("step", "ok", "try", "tokens", "cost_si", "source", "error"))
+        for s in steps:
+            print("%-24s %-4s %-4s %-8s %-10s %-18s %s"
+                  % (s["name"][:24], "yes" if s["ok"] else "no", s["attempts"], s["tokens"],
+                     s["cost_si"], (s["source"] or "")[:18], (s["error"] or "")[:60]))
+    return 0
+
+
+def cmd_approve(args):
+    try:
+        wd = _need_workdir(args.workdir)
+    except FileNotFoundError as exc:
+        _err(str(exc))
+        return 2
+    store = RunStore(wd)
+    try:
+        try:
+            store.acquire_lock(0.0)
+        except RuntimeError as exc:
+            _err("workdir 正被另一个 Runner 占用：%s" % exc)
+            return 3
+        st = store.load()
+        if st is None:
+            _err("state.json 不存在或无法解析：%s" % wd)
+            return 2
+        if st.status != STATUS_WAITING:
+            print("任务不在 waiting 状态（当前 %s），无需 approve" % st.status)
+            return 1
+        step_name = st.waiting_step
+        st.status = "running"
+        st.waiting_step = ""
+        st.approved_step = step_name
+        st.waiting_input = {**st.waiting_input, "approved": True, "note": args.note}
+        store.save(st)
+        store.event("approve", task=st.task_id, step=step_name, note=args.note)
+        print("已批准步骤 %s（note=%r）；用你的脚本再 run() 即可继续" % (step_name, args.note))
+        return 0
+    finally:
+        store.close()
+
+
+def _event_lines(path, tail):
+    if not path.exists():
+        return []
+    out = []
+    with path.open("rb") as fh:
+        for raw in fh:
+            try:
+                line = raw.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                continue
+            if line:
+                out.append(line)
+    if tail > 0:
+        return out[-tail:]
+    return out
+
+
+def cmd_events(args):
+    try:
+        wd = _need_workdir(args.workdir)
+    except FileNotFoundError as exc:
+        _err(str(exc))
+        return 2
+    path = wd / "events.jsonl"
+    if not path.exists():
+        print("（没有 events.jsonl）")
+        if not args.follow:
+            return 0
+    for line in _event_lines(path, max(0, args.tail)):
+        print(line)
+    if not args.follow:
+        return 0
+    pos = path.stat().st_size if path.exists() else 0
+    try:
+        while True:
+            time.sleep(0.2)
+            if not path.exists():
+                continue
+            size = path.stat().st_size
+            if size < pos:            # 被 trim/重写：从头读
+                pos = 0
+            if size > pos:
+                with path.open("rb") as fh:
+                    fh.seek(pos)
+                    data = fh.read()
+                    pos = fh.tell()
+                for raw in data.splitlines():
+                    try:
+                        line = raw.decode("utf-8").strip()
+                    except UnicodeDecodeError:
+                        continue
+                    if line:
+                        print(line, flush=True)
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_trim_events(args):
+    try:
+        wd = _need_workdir(args.workdir)
+    except FileNotFoundError as exc:
+        _err(str(exc))
+        return 2
+    store = RunStore(wd)
+    try:
+        try:
+            store.acquire_lock(0.0)
+        except RuntimeError as exc:
+            _err("workdir 正被另一个 Runner 占用：%s" % exc)
+            return 3
+        info = store.trim_events(keep_last=max(0, args.keep))
+    finally:
+        store.close()
+    print(json.dumps(info, ensure_ascii=False))
+    return 0
+
+
+def cmd_compact(args):
+    try:
+        wd = _need_workdir(args.workdir)
+    except FileNotFoundError as exc:
+        _err(str(exc))
+        return 2
+    store = RunStore(wd)
+    try:
+        try:
+            store.acquire_lock(0.0)
+        except RuntimeError as exc:
+            _err("workdir 正被另一个 Runner 占用：%s" % exc)
+            return 3
+        st = store.load()
+        info = store.compact(st)
+    finally:
+        store.close()
+    print(json.dumps(info, ensure_ascii=False))
+    return 0
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="taskflow", description="taskflow 运维 CLI（inspect / approve / events / trim-events / compact）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("inspect", help="查看任务状态、步骤、成本（read-only）")
+    p.add_argument("workdir")
+    p.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON")
+    p.set_defaults(func=cmd_inspect)
+    p = sub.add_parser("approve", help="批准处于 waiting 的人工确认步骤")
+    p.add_argument("workdir")
+    p.add_argument("--note", default="", help="批准备注")
+    p.set_defaults(func=cmd_approve)
+    p = sub.add_parser("events", help="打印/跟踪 events.jsonl")
+    p.add_argument("workdir")
+    p.add_argument("--tail", type=int, default=20, help="只显示最后 N 条（0=全部）；默认 20")
+    p.add_argument("--follow", action="store_true", help="持续跟踪新事件（Ctrl+C 退出）")
+    p.set_defaults(func=cmd_events)
+    p = sub.add_parser("trim-events", help="裁剪 events.jsonl，只保留最近 N 条")
+    p.add_argument("workdir")
+    p.add_argument("--keep", type=int, default=1000)
+    p.set_defaults(func=cmd_trim_events)
+    p = sub.add_parser("compact", help="压缩 steps.jsonl journal（每步只留最新一行）")
+    p.add_argument("workdir")
+    p.set_defaults(func=cmd_compact)
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -16,6 +16,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -307,7 +308,10 @@ func closeAllDaemons() {
 }
 
 // runDaemonJob 执行一个常驻 worker job（由 runNative 在 spec.mode == "daemon" 时调用）。
-func runDaemonJob(jobID, kind string, ns *nativeSpec) (string, error) {
+func runDaemonJob(jobID, kind string, ns *nativeSpec, ctx context.Context) (string, error) {
+	if ctx != nil && ctx.Err() == context.Canceled {
+		return "", errors.New("已取消")
+	}
 	for _, a := range ns.Spawn {
 		if strings.IndexByte(a, 0) >= 0 {
 			return "", errors.New("native argv 含 NUL")
@@ -334,6 +338,10 @@ func runDaemonJob(jobID, kind string, ns *nativeSpec) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if ctx != nil && ctx.Err() == context.Canceled {
+		releaseDaemon(key, w)
+		return "", errors.New("已取消")
+	}
 	req := struct {
 		Op   string          `json:"op"`
 		ID   string          `json:"id"`
@@ -358,6 +366,13 @@ func runDaemonJob(jobID, kind string, ns *nativeSpec) (string, error) {
 	select {
 	case msg = <-w.lines:
 	case <-timer.C:
+		discardDaemon(w)
+		return "", fmt.Errorf("native 超时（%dms）", tms)
+	case <-ctx.Done():
+		if ctx.Err() == context.Canceled {
+			discardDaemon(w)
+			return "", errors.New("已取消")
+		}
 		discardDaemon(w)
 		return "", fmt.Errorf("native 超时（%dms）", tms)
 	}

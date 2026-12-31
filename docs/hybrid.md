@@ -1,6 +1,6 @@
 # 通用并发执行：Go 池 + native worker（一次性 / 常驻热池）+ Python 保底
 
-> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.10.0）
+> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.11.0）
 >
 > 分层：**Python 编排（行业无关）→ Go 并发池 / Python 保底（行业无关）→ 计算后端（可替换）**。
 > 计算后端 = 内置 `primes/hash/sleep`（Go 原生，轻量默认）+ 代码级注册的 native worker（C++ / CUDA / GPU / 任意可执行；一次性 argv 或常驻 daemon 热池）。
@@ -8,6 +8,7 @@
 > - v0.7.0 曾移除 C++ worker 层与外部 worker 接口，结果把通用运行时收窄成三种固定算子；
 > - v0.9.0 恢复 C++ 参考 worker，并升级为 `register_job_kind` 通用扩展点（不是运行期不受信插件）；
 > - **v0.10.0**：常驻 native worker 热池（`mode="daemon"`：ready 握手、JSON Lines 复用、崩溃/超时/洪泛丢弃重起）、**进程树回收**（Windows `taskkill /T /F`；POSIX 进程组）、**worker 身份自动进 key**（`version` 或二进制 sha256 指纹）、**env 注入**（如 `CUDA_VISIBLE_DEVICES`）、GPU worker 模板（PyTorch）与本机限制说明。
+> - **v0.11.0**：运行级控制——`Runner(task_timeout=秒)` / `run(timeout=秒)` + Go 协议 `cancel`（内置/oneshot/daemon 尽快收尾，daemon 被取消即丢弃重起）、`token_budget`/`cost_budget_si`、`on_event` 事件回调、`python -m taskflow` 运维 CLI（inspect/approve/events/trim-events/compact）。
 
 ![taskflow 架构](hybrid_architecture.png)
 
@@ -174,6 +175,10 @@ steps = [Step("g", None, needs=[], timeout=120, retries=2,
 | 顺序 ↔ 并行 | `max_workers=1` 与 `>1` 的 job 调度 key 一致，可互相续跑 |
 | 重试 / 退避 / 降级 | 参数错误/超时/坏输出/worker 失败（一次性或 daemon）按 `retries` 重新提交；`retry_delay/backoff/max_delay/jitter` 控制退避（job 失败后在 `delayed_go` 等定时器，仍占在途名额，失败/WAITING 后不再提交）；trace retry 记录 `delay`；仍失败走 `fallback(payload)` → 否则 `failed` |
 | 每步超时 | `Step(timeout=秒)` → `spec.timeout_ms` 覆盖调度器 `job_timeout_ms`：内置 `primes/hash` 检查 context、`sleep` 到点取消；native 到点杀进程树；错误如 `primes 超时（40ms）`/`native 超时（150ms）`。Python 步骤是软超时（daemon 线程无法强杀） |
+| 任务级超时/取消 | `Runner(task_timeout=秒)` / `r.run(timeout=秒)`：到点停止提交新步骤 + 调 `scheduler.cancel(job_id)`（Go 协议 `cancel` / PyScheduler 取消事件）：内置算子协作检查、oneshot 杀进程树、daemon 取消当前 job 并丢弃 worker（后续重起）；结果 `已取消`；并行/混血在跑 Python 线程软放弃（`ThreadPoolExecutor.shutdown(wait=False, cancel_futures=True)`）；顺序模式在步骤间检查；任务 `failed`，error=`任务超时（Ns）`；同一调度器之后仍可用 |
+| 成本预算 | `Runner(token_budget=..., cost_budget_si=...)`：步骤落盘后累计超限 → `failed`（`成本超预算：tokens X > Y` / `cost_si X > Y`），不再提交新步骤（在途不追溯取消）；未超限正常 done |
+| 事件回调 | `Runner(on_event=fn)`：`fn(name, fields)` 同步收到 run_start/step_ok/wait/done/failed 等（与 events.jsonl 同名字段）；回调抛异常被吞并写 trace（`event_callback_error`），不影响任务 |
+| 运维 CLI | `python -m taskflow inspect [--json] / approve --note / events --tail --follow / trim-events --keep / compact`；只读写 workdir 文件，不执行步骤；approve/trim/compact 持单写者锁（占用时退出码 3），非 waiting 的 approve 退出码 1，错误目录退出码 2 |
 | WAITING / approve | job 作业不返回 WAITING；Python 步骤 WAITING 时批准前不提交依赖它的作业；`approve()` 后已完成跳过、只补跑等待/未跑步骤 |
 | 缓存 | `Step(cache=True)` + `Runner(cache_dir=...)`：按 key 跨 workdir 命中；命中 `tokens=0, source="cache"`；fallback 不缓存；key 含 `native_identity`（换 worker 版本缓存失效） |
 | 结果来源 | 内置 Go `hybrid:primes|hash|sleep`；内置 Python `python:primes|hash|sleep`；自定义 native worker `native:<kind>` |
@@ -194,6 +199,12 @@ Python → Go（stdin）：
 {"op":"submit","id":"n1","kind":"gpu_matmul","spec":{"mode":"oneshot","argv":["D:\\gpu\\worker.exe","--n","1024"],"env":{"CUDA_VISIBLE_DEVICES":"0"},"timeout_ms":120000,"max_output":1048576}}
 {"op":"submit","id":"n2","kind":"gpu_sum_sq","spec":{"mode":"daemon","spawn":["python.exe","gpu_worker_torch.py","--device","cuda","--daemon"],"request":{"kind":"gpu_sum_sq","mode":"sum_sq","n":1000000},"env":{"CUDA_VISIBLE_DEVICES":"0"},"startup_timeout_ms":20000,"timeout_ms":120000,"max_output":1048576}}
 {"op":"shutdown"}
+```
+
+任务级超时/取消时额外发送（无响应；取消排队/在途 job，结果回 `{"ok":false,"error":"已取消"}`）：
+
+```json
+{"op":"cancel","id":"p1"}
 ```
 
 Go → Python（stdout，只有这些 JSON 行）：
@@ -260,7 +271,7 @@ Go → Python（stdout，只有这些 JSON 行）：
 
 期望值对拍：`hash_small=4ce4713a407b2125`、`hash_big=58c16223072b1225`、`primes(1M)=78498`；恢复后补跑 12 步（约 0.85s）。结果 JSON：`docs/hybrid_soak_results.json`、`docs/hybrid_soak_chaos_results.json`。
 
-**Linux CI**：`ubuntu-latest`，`sh hybrid/build.sh`（Go + C++ 参考 worker）、Go vet、Go 单测（`-race`，7 Test + 2 Fuzz，含 TestRunJobDaemon）、FuzzHash/FuzzPrimes 各 5s、随机 race 浸泡（3 轮×160 作业）、C++ ASan/UBSan + 参数 fuzz 200 例、GLIBCXX 加固构建 + fuzz 200 例、全量 106 测试（含 `test_py_fallback.py` 8 条、`test_native_jobs.py` 7 条、`test_daemon_native.py` 8 条）；失败行输出 annotations（见 `docs/security.md`）。
+**Linux CI**：`ubuntu-latest`，`sh hybrid/build.sh`（Go + C++ 参考 worker）、Go vet、Go 单测（`-race`，7 Test + 2 Fuzz，含 TestRunJobDaemon 与取消用例）、FuzzHash/FuzzPrimes 各 5s、随机 race 浸泡（3 轮×160 作业）、C++ ASan/UBSan + 参数 fuzz 200 例、GLIBCXX 加固构建 + fuzz 200 例、全量 111 测试（含 `test_py_fallback.py` 8 条、`test_native_jobs.py` 7 条、`test_daemon_native.py` 8 条、`test_control_cli.py` 5 条）；失败行输出 annotations（见 `docs/security.md`）。
 
 ## 九、复现
 
@@ -277,7 +288,12 @@ python benchmarks\local_extreme.py --out docs\local_extreme_results.json
 python benchmarks\hybrid_cpp_fuzz.py --bin hybrid\bin\cpu_worker.exe --iterations 200 --seed 20261231
 python benchmarks\hybrid_soak.py --minutes 8 --workers 8 --seed 20261231 --gate-every 7 --chaos-every 1500 --fsync-every 20 --out docs\hybrid_soak_results.json
 python benchmarks\hybrid_soak.py --minutes 2 --workers 8 --seed 99 --gate-every 5 --chaos-every 30 --fsync-every 10 --out docs\hybrid_soak_chaos_results.json
-python -m pytest tests -q          # Linux 106 passed；Windows 105 passed + 1 skipped（POSIX 锁边界）；缺 go 时需 Go 的用例 skip，保底/native 用例照跑
+python -m taskflow inspect runs\go-1 --json
+python -m taskflow approve runs\task-1 --note "可以"
+python -m taskflow events runs\task-1 --tail 20 --follow
+python -m taskflow trim-events runs\task-1 --keep 1000
+python -m taskflow compact runs\task-1
+python -m pytest tests -q          # Linux 111 passed；Windows 110 passed + 1 skipped（POSIX 锁边界）；缺 go 时需 Go 的用例 skip，保底/native 用例照跑
 ```
 
 ```bash
@@ -292,7 +308,7 @@ python benchmarks/hybrid_race_check.py --go-bin /tmp/go_scheduler_race --rounds 
 - **计算后端**：内置 `primes/hash/sleep` + 代码级注册的 native worker（C++/CUDA/GPU/任意可执行；一次性或常驻热池）；worker 的 `normalize`/`argv`/`worker`/`env` 由注册方负责（受信代码）；不是运行期不受信插件；**不做** GPU 显存/多卡配额调度（env 注入 + worker/上层自管）、不做分布式/跨机器 GPU 调度。
 - **常驻 worker 边界**：worker 内一个 job 串行处理（批处理由 worker 自己做）；热池按 (spawn, env, max_output) 分组、不跨 env 复用；`ok:false` 复用、超时/崩溃/坏响应/洪泛丢弃重起；空闲 worker 数 ≤ `workers`；不保证杀故意 detached 的孙进程；**不强制** CPU/内存/磁盘配额；GPU 真机路径未在本机验证（本机无 CUDA Toolkit/nvcc，PyTorch 为 CPU 版；`--device cpu` 已实测）。
 - **Python 保底**：内置算子受 GIL 限制（性能见八）；native worker 在保底里是子进程/热池，可并行；在进程内执行内置算子、无跨进程隔离；回退只影响执行引擎与内置 `source` 前缀（`python:*`），不影响 key/结果/恢复语义。
-- 超时：Go 内置 job 硬超时（检查 context，无孤儿进程）；native 到点杀进程树（尽力而为，见七）；Python 步骤软超时（线程不能强杀）。
+- 超时：Go 内置 job 硬超时（检查 context，无孤儿进程）；native 到点杀进程树（尽力而为，见七）；Python 步骤软超时（线程不能强杀）。**任务级** `task_timeout`/`run(timeout=)`：并行/混血在跑 Python 线程软放弃；顺序模式只在步骤间检查；job 取消后结果 `已取消`；预算超限不追溯取消在途 job；on_event 回调同步执行（耗时会拖慢调度，异常被吞只写 trace）；CLI approve 无鉴权（与 Runner.approve 同信任边界）。
 - 持久化：默认 `fsync=True` 掉电安全（较慢），`fsync=False` 快速档掉电可能丢尾部；单写者锁（`lock_timeout` 仅重试），POSIX 删除 `.lock` 可绕过；状态/缓存无签名；workdir 必须私有。
 - 大结果内联 journal/内存（GB 级请存路径）；默认 `prior` 取全部前序（用 `needs` 限制）；10 万步 RSS 约 162MB（含 trace.rows）；超大步骤名（>8MB）会让 Go scanner 退出（fail-closed）。
 - Python 侧仍纯标准库；Go 组件需 Go 1.21+ 构建（本机 1.23.4）；C++ 参考 worker 需 g++（无 g++ 自动跳过）；无 macOS 实测（Linux CI 覆盖）；8 分钟主 + 2 分钟 chaos 的 soak 不放进每次 push 的 CI（本地/夜间跑）；不装 Go 也能用（自动 Python 保底）。
@@ -307,10 +323,12 @@ hybrid/go_scheduler/main_test.go  7 个单测（含 TestRunJobDaemon）+ 2 个 F
 hybrid/go_scheduler/go.mod
 hybrid/cpp/cpu_worker.cpp         C++ 参考 native worker（一次性 primes/hash/sleep + --daemon 常驻协议；CUDA/GPU 同一契约）
 hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有 g++ 时；产物 hybrid/bin/，gitignore）
-src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）
-src/taskflow/hybrid.py            GoScheduler / open_scheduler / 协议翻译（约 303 行）
-src/taskflow/py_scheduler.py      PyScheduler（约 649 行；内置算子 + native oneshot + daemon 热池 + 进程树回收）
-src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity 进 key（约 1,167 行）
+src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 300 行）
+src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 312 行）
+src/taskflow/py_scheduler.py      PyScheduler（约 720 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
+src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event（约 1,306 行）
+src/taskflow/cli.py               运维 CLI（约 267 行；inspect/approve/events/trim-events/compact）
+src/taskflow/__main__.py          `python -m taskflow` 入口（8 行）
 examples/hybrid_demo.py           Go 原生内置 job 演示
 examples/native_worker_demo.py    C++ worker 注册成 job kind（Go 池 / Python 保底）
 examples/gpu_worker_torch.py      GPU 常驻 worker 模板（PyTorch，--device cuda|cpu，JSON Lines 协议）
@@ -335,4 +353,5 @@ tests/test_local_extreme.py       6 条
 tests/test_py_fallback.py         8 条（Python 保底）
 tests/test_native_jobs.py         7 条（JobKind 注册/native worker）
 tests/test_daemon_native.py       8 条（常驻热池/复用/并行/失败重起/启动超时/身份进 key/进程树回收/C++ daemon）
+tests/test_control_cli.py         5 条（on_event/成本预算/任务超时与取消/运维 CLI）
 ```

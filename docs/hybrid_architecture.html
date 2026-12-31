@@ -11,7 +11,7 @@
     --ok:#15803d; --warn:#b45309;
   }
   *{box-sizing:border-box;margin:0;padding:0}
-  body{width:2000px;height:1470px;background:var(--bg);color:var(--ink);
+  body{width:2000px;height:1540px;background:var(--bg);color:var(--ink);
        font-family:"Microsoft YaHei","Segoe UI",Arial,sans-serif;padding:44px 52px;
        background-image:radial-gradient(#dcd6c8 1px, transparent 1px);background-size:22px 22px;}
   header{display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:26px;}
@@ -78,11 +78,11 @@
 <header>
   <div>
     <h1>taskflow <span>通用并发</span>：<em>Go 池 + native worker + Python 保底</em></h1>
-    <div class="sub">Python 管 DAG / key / journal / 缓存 / 审批 / 重试退避 / 超时 &nbsp;→&nbsp; Go 常驻 worker 池 · 内置 primes / hash / sleep（Go 原生）+ 自定义 native worker（C++ / CUDA / GPU；一次性 / 常驻热池；worker 身份进 key、env 注入、超时杀进程树）&nbsp;·&nbsp; 无 Go 时自动 PyScheduler 保底 &nbsp;·&nbsp; v0.10.0</div>
+    <div class="sub">Python 管 DAG / key / journal / 缓存 / 审批 / 重试退避 / 超时 &nbsp;→&nbsp; Go 常驻 worker 池 · 内置 primes / hash / sleep（Go 原生）+ 自定义 native worker（C++ / CUDA / GPU；一次性 / 常驻热池；worker 身份进 key、env 注入、超时杀进程树）&nbsp;·&nbsp; 无 Go 时自动 PyScheduler 保底 &nbsp;·&nbsp; v0.11.0</div>
   </div>
   <div class="pills">
     <div class="pill"><b>0</b> 第三方 Python 依赖</div>
-    <div class="pill"><b>106</b> 测试（55 + 13 + 9 + 6 + 8 + 7 + 8）</div>
+    <div class="pill"><b>111</b> 测试（55 + 13 + 9 + 6 + 8 + 7 + 8 + 5）</div>
     <div class="pill"><b>JSON Lines</b> 协议</div>
     <div class="pill"><b>docs/hybrid.md</b></div>
   </div>
@@ -133,6 +133,7 @@
         <span class="chip"><b>无 Go 时</b>：不传 scheduler → Runner 自动 PyScheduler 保底（workers=max_workers，默认 1）· 同 primes/hash/sleep · source=python:* · GIL 限制</span>
       </div>
       <div style="margin-top:8px;font-size:13px;line-height:1.6;color:#3a4555;"><b>行业扩展</b>：<code>register_job_kind(name, normalize, argv|worker, mode, env, version)</code> → C++ / CUDA / GPU worker；<b>oneshot</b>（argv → 一行 JSON）或 <b>daemon 热池</b>（ready/run/result/shutdown，同 PID 复用、失败重起）；worker 身份（version 或二进制指纹）进 key；env 注入（CUDA_VISIBLE_DEVICES 等）；超时杀进程树；stdout/响应 ≤ max_output、stderr ≤ 64KiB；Go 池与 Python 保底都能执行 · <code>source=native:&lt;kind&gt;</code></div>
+      <div style="margin-top:6px;font-size:13px;line-height:1.6;color:#3a4555;"><b>运行控制</b>：<code>task_timeout</code> / <code>run(timeout)</code>（协议 cancel 取消在途 job：内置协作检查/oneshot 杀进程树/daemon 丢弃重起；并行 Python 线程软放弃）· <code>token_budget</code>/<code>cost_budget_si</code> 超限 failed · <code>on_event</code> 回调 · CLI：<code>python -m taskflow inspect/approve/events/trim-events/compact</code></div>
     </div>
 
     <div class="arrow"><div class="bar"></div><div class="lab">JSON Lines over stdin / stdout &nbsp;<span>一行一条 · stdout 只写协议 · stderr 只留日志 · 启动 ping/pong 握手 · 结果按 id 回传 · 阻塞提交（背压）</span></div></div>
@@ -229,7 +230,7 @@
 </main>
 
 <footer>
-  <div><span class="badge">v0.10.0</span><span class="files">src/taskflow/{runner 1167, hybrid 303, py_scheduler 649, jobs 300, state 432, cache 163, trace 59, __init__ 42} 行 = 3115 行 · hybrid/{go_scheduler/{main,daemon,proc_windows,proc_unix,main_test}.go, cpp/cpu_worker.cpp, build.ps1, build.sh} · tests/test_hybrid.py（13）· test_hybrid_security.py（9）· test_local_extreme.py（6）· test_py_fallback.py（8）· test_native_jobs.py（7）· test_daemon_native.py（8）· benchmarks/{hybrid_stress,hybrid_race_check,hybrid_cpp_fuzz,hybrid_soak,local_extreme}.py</span></div>
+  <div><span class="badge">v0.11.0</span><span class="files">src/taskflow/{runner 1306, hybrid 312, py_scheduler 720, jobs 300, cli 267, __main__ 8, state 432, cache 163, trace 59, __init__ 42} 行 = 3609 行 · hybrid/{go_scheduler/{main,daemon,proc_windows,proc_unix,main_test}.go, cpp/cpu_worker.cpp, build.ps1, build.sh} · tests/test_hybrid.py（13）· test_hybrid_security.py（9）· test_local_extreme.py（6）· test_py_fallback.py（8）· test_native_jobs.py（7）· test_daemon_native.py（8）· test_control_cli.py（5）· benchmarks/{hybrid_stress,hybrid_race_check,hybrid_cpp_fuzz,hybrid_soak,local_extreme}.py</span></div>
   <div>docs/hybrid.md（协议 / job 规格 / 安全 / 基准 / 边界）　|　github.com/chen-aigc/agent-taskflow</div>
 </footer>
 </body>
