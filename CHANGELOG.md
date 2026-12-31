@@ -5,10 +5,10 @@
 ## 未发布（main 内核审查修复）
 
 - **预算失败粘性**：`Runner.run()` 在调度前先检查已累计的 `tokens`/`cost_si`；已超预算时直接 `failed`，不再重扫跳过全部步骤后误标 `done`。同一预算重跑仍失败；新建 Runner 提高预算后可恢复。覆盖顺序与并行模式（`tests/test_control_cli.py` 现有预算测试扩展）。
-- **`Runner.approve()` 并发/过期状态**：改为获取 workdir 单写者锁并重读磁盘状态后再判断/写入；避免在 waiting 之前构造的 Runner 使用旧 state 静默返回 False，或与其他写者竞争覆盖状态。回归断言并入 `test_runtime.py::test_runner_human_in_the_loop`。
+- **`Runner.approve()` 并发/过期状态**：改为获取 workdir 单写者锁并重读磁盘状态后再判断/写入；避免在 waiting 之前构造的 Runner 使用旧 state 静默返回 False，或与其他写者竞争覆盖状态。回归断言并入 `test_runtime.py::test_runner_human_in_the_loop`（含 workdir 被占用时抛 `RuntimeError`、释放后可批准）。
 - **`state.json` 汇总字段**：`RunStore.save()` 在 `key_scheme=2` 时把 `tokens`/`cost_si` 从步骤重新汇总后写入，修复任务级字段长期为 0/旧值的问题。
-- **内核代码注释**：为 CLI 子命令、Cache/Trace/JobKind 公共方法、Runner 运行控制/并行 key/查询方法、RunStore 存储与恢复方法、GoScheduler/PyScheduler 关键方法补充 docstring；`docs/development.md` 增加注释与 docstring 约定。
-- **架构图同步**：`docs/architecture.{html,png}` 与 `docs/hybrid_architecture.{html,png}` 重渲染，同步最新源码行数（共 3,751 行；runner 1,349、state 479、cache 173、trace 61、jobs 304、hybrid 318、py_scheduler 730、cli 287）；主架构图第 ④ 节标题缩短为“核心四模块 + 执行层”以消除与右侧说明的重叠，并更新预算粘性/approve 持锁重读等语义；`design.md`/`hybrid.md` 文件清单行数同步。
+- **内核代码注释**：为 CLI 子命令、Cache/Trace/JobKind 公共方法、Runner 运行控制/并行 key/查询方法与内部闭包、RunStore 存储与恢复方法、GoScheduler/PyScheduler 关键方法与内部辅助函数补充 docstring（核心 10 个模块函数/类 docstring 已全覆盖）；`docs/development.md` 增加注释与 docstring 约定。
+- **架构图同步**：`docs/architecture.{html,png}` 与 `docs/hybrid_architecture.{html,png}` 重渲染，同步最新源码行数（共 3,772 行；runner 1,362、state 479、cache 173、trace 61、jobs 304、hybrid 318、py_scheduler 738、cli 287）；主架构图第 ④ 节标题缩短为“核心四模块 + 执行层”以消除与右侧说明的重叠，并更新预算粘性/approve 持锁重读等语义；`design.md`/`hybrid.md` 文件清单行数同步。
 - 文档同步：architecture / api-reference / state-and-recovery / design / hybrid / security 更新相应语义。
 
 ## v0.15.0（2026-12-31）CUDA C++ worker 真机验证 + ASan/UBSan 补验证

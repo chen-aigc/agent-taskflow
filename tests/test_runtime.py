@@ -140,6 +140,19 @@ def test_runner_human_in_the_loop(tmp_path):
     st_stale = stale_runner.run()
     assert st_stale.status == STATUS_DONE and st_stale.steps["confirm"]["data"] == "approved-ok"
 
+    # workdir 被其他写者占用时，approve() 应抛 RuntimeError（不能无锁覆盖），释放后可正常批准
+    busy_dir = tmp_path / "busy_approve"
+    approver = Runner([Step("confirm", needs_approval)], busy_dir, lock_timeout=0.1)
+    holder = Runner([Step("confirm", needs_approval)], busy_dir)
+    assert approver.run().status == STATUS_WAITING
+    holder.store.acquire_lock(0)
+    try:
+        with pytest.raises(RuntimeError):
+            approver.approve("同意")
+    finally:
+        holder.store.release_lock()
+    assert Runner([Step("confirm", needs_approval)], busy_dir).approve("同意") is True
+
 
 def test_runner_crash_then_resume(tmp_path):
     """模拟「第一步完成后进程崩溃」：新 Runner 应从第二步继续，不重跑第一步。"""

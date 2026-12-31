@@ -76,6 +76,7 @@ def _call_with_timeout(fn, payload, timeout):
     box = {}
 
     def run():
+        """子线程入口：把 fn(payload) 的返回值或异常放入 box。"""
         try:
             box["value"] = fn(payload)
         except BaseException as exc:  # noqa: BLE001  保留原异常类型，交给调用方
@@ -114,6 +115,7 @@ class _AbandonablePool:
         self.abandon = False
 
     def submit(self, *args, **kwargs):
+        """把任务提交给内部线程池（语义同 ThreadPoolExecutor.submit）。"""
         return self._pool.submit(*args, **kwargs)
 
     def __enter__(self):
@@ -453,6 +455,7 @@ class Runner:
         trace = self.trace
 
         def mark_done(idx):
+            """标记步骤完成：把所有后继的入度减一，归零者加入 ready 队列。"""
             done_idx.add(idx)
             for d in dependents[idx]:
                 indeg[d] -= 1
@@ -460,6 +463,7 @@ class Runner:
                     ready.append(d)
 
         def chain_for(idx):
+            """按需计算并缓存前序增量指纹链 prefix，返回步骤 idx 的前序指纹。"""
             j = 0
             while j < idx and prefix[j + 1] is None:
                 nm = steps[j].name
@@ -683,6 +687,7 @@ class Runner:
         stop_pump = threading.Event()
 
         def mark_done(idx):
+            """标记步骤完成：把所有后继的入度减一，归零者加入 ready 队列。"""
             done_idx.add(idx)
             for d in dependents[idx]:
                 indeg[d] -= 1
@@ -690,6 +695,7 @@ class Runner:
                     ready.append(d)
 
         def chain_for(idx):
+            """按需计算并缓存前序增量指纹链 prefix，返回步骤 idx 的前序指纹。"""
             j = 0
             while j < idx and prefix[j + 1] is None:
                 nm = steps[j].name
@@ -699,6 +705,7 @@ class Runner:
             return prefix[idx]
 
         def key_for(idx):
+            """计算并行/混血步骤 idx 的幂等 key：显式 needs 用依赖列表，否则用前序链；job 追加规格与 worker 身份。"""
             step = steps[idx]
             if step.needs is None:
                 base = {"step": step.name, "ctx": ctx_fp, "prior": chain_for(idx)}
@@ -772,6 +779,7 @@ class Runner:
             return None
 
         def record_job_success(idx, key, payload, sr):
+            """处理 job 成功/降级结果：交给 handle_done 落盘并推进依赖；失败则记录错误。"""
             nonlocal failed_error
             step = steps[idx]
             err = handle_done(idx, key, sr, payload)
@@ -783,6 +791,7 @@ class Runner:
             mark_done(idx)
 
         def submit_job(idx, key, payload, attempt):
+            """向调度器提交 job（步骤名作 job_id）；提交异常转为事件在下一轮循环报错。"""
             step = steps[idx]
             job_id = step.name          # 步骤名唯一；失败重试会等上次结果回来后再提交
             pending_go[job_id] = (idx, key, payload, attempt)
@@ -796,6 +805,7 @@ class Runner:
                 events.put(("go_submit_error", job_id, str(exc)[:300]))
 
         def finish_job_failure(step, idx, key, payload, attempt, error):
+            """job 失败收尾：未用完重试则退避重提（计时线程发 go_retry_ready），否则按 fallback/失败处理。"""
             nonlocal failed_error
             if attempt <= step.retries:
                 delay = _retry_delay_for(step, attempt)
@@ -808,6 +818,7 @@ class Runner:
                     delayed_go[job_id] = (idx, key, payload, attempt + 1)
 
                     def retry_later(job_id=job_id, delay=delay):
+                        """退避计时线程：睡 delay 秒后发 go_retry_ready，由主循环重新提交该 job。"""
                         time.sleep(delay)
                         events.put(("go_retry_ready", job_id))
 
@@ -834,6 +845,7 @@ class Runner:
             trace.log("step_fail", step=step.name, error=failed_error)
 
         def schedule_ready(idx, pool):
+            """就绪步骤入口：命中已完成/缓存则直接推进，否则提交 job 或放入线程池执行 Python 步骤。"""
             step = steps[idx]
             payload = self._parallel_payload(st, idx)
             key = key_for(idx)
@@ -864,6 +876,7 @@ class Runner:
             pending_py[idx] = None
 
             def run_py(idx=idx, key=key, payload=payload):
+                """线程池中的 Python 步骤执行体：把结果或异常作为事件放回主循环。"""
                 try:
                     res = self._execute(steps[idx], payload, key)
                     events.put(("py", idx, key, payload, res, None))

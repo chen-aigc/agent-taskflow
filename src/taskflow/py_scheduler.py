@@ -270,6 +270,7 @@ def _run_native_process(spec, tms, cancel=None):
     err_box = {"data": bytearray(), "total": 0, "over": False}
 
     def drain(pipe, box, cap):
+        """后台排空 stdout/stderr 管道：最多保留 cap 字节；总字节超 cap 时标记 over 并停止读取。"""
         try:
             while True:
                 chunk = pipe.read(65536)
@@ -360,6 +361,7 @@ class _DaemonPool:
 
     # ---------------- 池管理 ----------------
     def _forget(self, w):
+        """从 _live 与所有空闲表中移除 worker 引用（不杀进程）。"""
         with self._lock:
             self._live = [x for x in self._live if x is not w]
             for lst in self._idle.values():
@@ -367,6 +369,7 @@ class _DaemonPool:
                     lst.remove(w)
 
     def _discard(self, w):
+        """杀掉 worker 进程树、等待退出并关闭 stdin，然后从池中移除（尽力而为）。"""
         try:
             _kill_process_tree(w["proc"])
         except Exception:  # noqa: BLE001
@@ -404,6 +407,7 @@ class _DaemonPool:
 
     @staticmethod
     def _tail(w):
+        """解码 worker stderr 尾部（最多 500 字符）用于错误信息。"""
         try:
             return bytes(w["tail"]).decode("utf-8", "replace").strip()[-500:]
         except Exception:  # noqa: BLE001
@@ -411,6 +415,7 @@ class _DaemonPool:
 
     @staticmethod
     def _read(w, timeout):
+        """从 worker 事件队列读一条消息；timeout 内没有则返回 None。"""
         try:
             return w["q"].get(timeout=max(0.0, timeout))
         except queue.Empty:
@@ -427,6 +432,7 @@ class _DaemonPool:
         w = {"key": key, "proc": proc, "q": queue.Queue(), "tail": bytearray()}
 
         def stdout_reader():
+            """daemon worker stdout 读取线程：按行入队，超长行发 too_long，EOF 发 eof。"""
             try:
                 while True:
                     line = proc.stdout.readline(max_out + 1)
@@ -446,6 +452,7 @@ class _DaemonPool:
             w["q"].put(("eof", None))
 
         def stderr_reader():
+            """daemon worker stderr 读取线程：只保留尾部 NATIVE_STDERR_CAP 字节。"""
             try:
                 while True:
                     chunk = proc.stderr.read(65536)
@@ -637,6 +644,7 @@ class PyScheduler:
 
     # ---------------- worker ----------------
     def _worker(self):
+        """PyScheduler 工作线程循环：取队列中的 job 执行并回传结果事件；遇停止哨兵退出。"""
         while True:
             item = self._jobs.get()
             if item is self._stop:
