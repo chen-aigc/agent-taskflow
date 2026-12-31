@@ -47,7 +47,7 @@
 <div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 3,600 行 + Go 原生内置 + native worker（一次性/热池）+ Python 保底 + 运行控制/CLI · 一个目录就是数据库 · 顺序 / 并行 / DAG · 重试/退避 / 降级 / 超时 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
 <div class="meta">
   <div><b>github.com/chen-aigc/agent-taskflow</b> · Python ≥ 3.9 · MIT</div>
-  <div><b>0 第三方依赖</b> · 10 个模块 · 111 个测试（pytest）· 状态机 5 态</div>
+  <div><b>0 第三方依赖</b> · 10 个模块 · 116 个测试（pytest）· 状态机 5 态</div>
 </div>
 
 <!-- ① 调用方 -->
@@ -109,7 +109,7 @@
 
 <!-- ③ 主循环 -->
 <div class="layer" style="left:64px;top:570px;width:1872px;height:310px;--tint:#fff4e6;--tint-b:#f3d9b5;--layer-ac:var(--ac-run);">
-<div class="lt"><span class="no">③</span>Runner 主循环 — runner.py（1,306 行）</div>
+<div class="lt"><span class="no">③</span>Runner 主循环 — runner.py（1,312 行）</div>
   <div class="ln">顺序/并行/Go 内置 + native worker（热池）+ Python 保底 · 指纹/worker 身份幂等 · 重试/退避/降级/超时 · WAITING/approve · task_timeout/取消 · 预算 · on_event · CLI · 每步落盘</div>
   <div class="card sm" style="left:24px;top:90px;width:360px;height:146px;--ac:var(--ac-run);">
     <h3>1 · 取输入 + 指纹</h3>
@@ -147,16 +147,16 @@
 <!-- ④ 模块 -->
 <div class="layer" style="left:64px;top:910px;width:1096px;height:410px;--tint:#eef8fc;--tint-b:#c9e5f2;--layer-ac:var(--ac-mod);">
   <div class="lt"><span class="no">④</span>核心四模块 + 执行层（jobs / hybrid / py_scheduler）</div>
-<div class="ln">src/taskflow/ — 10 个文件 3,609 行（hybrid 312、py_scheduler 720、cli 267；Go/C++ 在 hybrid/）</div>
+<div class="ln">src/taskflow/ — 10 个文件 3,643 行（hybrid 312、py_scheduler 720、cli 274；Go/C++ 在 hybrid/）</div>
   <div class="card sm" style="left:24px;top:62px;width:520px;height:150px;--ac:var(--ac-mod);">
-<h3>runner.py <small>1,306 行 · 核心</small></h3>
+<h3>runner.py <small>1,312 行 · 核心</small></h3>
     <div class="l">· 顺序/并行/job 调度（内置/native 热池/保底）、幂等 key（含 worker 身份）、重试/降级</div>
     <div class="l">· <span class="k">run() / approve(note) / result_of(name) / cost_summary()</span></div>
     <div class="l">· 成本汇总：<span class="k">total_tokens() / total_cost_si()</span>（整数微元）</div>
     <div class="l">· scheme=2：每步 append_step（journal）+ event/trace；state.json 只在状态切换时 save</div>
   </div>
   <div class="card sm" style="left:564px;top:62px;width:508px;height:150px;--ac:var(--ac-mod);">
-<h3>state.py <small>432 行 · 状态与落盘</small></h3>
+<h3>state.py <small>453 行 · 状态与落盘</small></h3>
     <div class="l">· StepState / TaskState / RunStore（workdir 目录）</div>
     <div class="l">· <span class="k">_atomic_write_text</span>：临时文件 + fsync + 原子替换</div>
     <div class="l">· state.json（任务级）+ steps.jsonl（追加 journal）+ events.jsonl</div>
@@ -212,7 +212,7 @@
     <div class="l">done ──再次 run()──▶ running（cursor 归零；已完成按输入指纹跳过，新增步骤照跑）</div>
   </div>
   <div class="card sm" style="left:1044px;top:54px;width:804px;height:120px;--ac:var(--ac-fsm);font-size:12px;">
-    <h3>行为保证（111 个用例：55 + 13 + 9 + 6 + 8 + 7 + 8 + 5；含 native/daemon 热池/任务超时/CLI）</h3>
+    <h3>行为保证（116 个用例：55+13+9+6+8+7+8+5+5；含 native/daemon、任务超时、故障注入、CLI）</h3>
     <div class="l">· 同输入重跑：已完成步骤跳过（幂等），不重复扣费；输入变了：自动重跑</div>
     <div class="l">· 步骤抛异常：按 retries 重试（可退避）→ fallback → failed；返回 WAITING：落盘并退出，approve() 后继续</div>
     <div class="l">· 进程被杀：重放 journal 恢复（尾部半行跳过；正在执行的一步最多重跑一次）；state.json 损坏当无状态</div>
@@ -220,7 +220,7 @@
   </div>
 </div>
 
-<div class="ft">v0.11.0（2026-12-31）：src/taskflow/{runner,hybrid,py_scheduler,jobs,cli,state,cache,trace}.py · tests/{test_runtime,test_hybrid,test_hybrid_security,test_local_extreme,test_py_fallback,test_native_jobs,test_daemon_native,test_control_cli}.py · github.com/chen-aigc/agent-taskflow　|　111 个测试（Linux CI 全过）</div>
+<div class="ft">v0.12.0：src/taskflow/{runner,hybrid,py_scheduler,jobs,cli,state,cache,trace}.py · tests/{test_runtime,test_hybrid,test_hybrid_security,test_local_extreme,test_py_fallback,test_native_jobs,test_daemon_native,test_control_cli,test_fault_injection}.py · github.com/chen-aigc/agent-taskflow　|　116 个测试（Linux CI 全过）</div>
 
 <!-- ============================ 连线 ============================ -->
 <svg class="wires" viewBox="0 0 2000 1600" xmlns="http://www.w3.org/2000/svg">

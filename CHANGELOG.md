@@ -2,6 +2,13 @@
 
 本项目遵循「一个版本一个可验证主题」：每个版本都有对应测试、实测数据与边界说明；数字/复现方式见 `README.md`、`docs/performance.md`、`docs/security.md`。
 
+## v0.12.0（2026-12-31）故障注入 + state 丢失兜底
+
+- **state.json 损坏/删除恢复**：`RunStore.load()` 在 `state.json` 缺失/损坏时从 `steps.jsonl` 重放已完成步骤（`key_scheme=2`、`status=pending`；tokens/cost_si 从步骤汇总；task_id 由 Runner 补回）；Runner 重扫按 key 跳过已完成步骤、只补未完成步骤（不再整任务重跑/重复扣费）；无有效 journal 行时仍当无状态；只有坏 `state.json` 且无 journal 时 `load()` 仍返回 None。
+- **故障注入测试** `tests/test_fault_injection.py` 5 条：state.json 损坏/删除恢复；journal 半行/非法 UTF-8/坏 JSON/结构不对只跳过坏行；journal 只读写失败 fail-fast 抛 `OSError`、权限恢复后只补未完成步骤；worker 崩溃风暴（每次 attempt 重起均崩 → retries→fallback，attempts=3、source=fallback、trace 2 次 retry、后续 kind 正常）；Go 调度器在 native daemon 作业中被杀 → failed（`Go 调度器意外退出`）→ 新调度器同 workdir 恢复 done（`source=native:slow_d`）。
+- **测试 116 条**（55 + 13 + 9 + 6 + 8 + 7 + 8 + 5 + 5；Windows 115 passed + 1 skipped；Linux 116 passed）；源码约 3,643 行（runner 1,312 / state 453 / cli 274 等）；Go 7 Test + 2 Fuzz 不变。
+- 长稳补充：12 分钟主浸泡 **7,393 周期 / 148,892 步 / 118,300 Go 作业 / 0 失败**（1,056 个 WAITING+approve、7,389 缓存命中、3/3 次 kill Go 恢复；206.78 步/秒；Go RSS 6.4→12.1MB 峰 13.2；Py 25.9→26.1MB）；2 分钟 chaos **933 周期 / 18,567 步 / 0 失败、31/31 恢复**；结果 `docs/hybrid_soak_long_results.json`、`docs/hybrid_soak_long_chaos_results.json`；旧 8+2 分钟结果保留。
+
 ## v0.11.0（2026-12-31）运行级控制 + 运维 CLI
 
 - **任务级超时/取消**：`Runner(..., task_timeout=秒)` / `r.run(timeout=秒)`。到点停止提交新步骤并取消在途 job：Go 调度器新增 `cancel` 协议（`GoScheduler.cancel(job_id)`），PyScheduler 每 job 取消事件；内置算子协作检查、native oneshot 杀进程树、daemon 取消当前 job 并丢弃重起；结果 `已取消`；并行/混血在跑 Python 线程软放弃；顺序模式步骤间检查；任务 `failed`，error=`任务超时（Ns）`；同一调度器仍可复用。

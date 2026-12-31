@@ -1,6 +1,6 @@
 # 通用并发执行：Go 池 + native worker（一次性 / 常驻热池）+ Python 保底
 
-> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.11.0）
+> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.12.0）
 >
 > 分层：**Python 编排（行业无关）→ Go 并发池 / Python 保底（行业无关）→ 计算后端（可替换）**。
 > 计算后端 = 内置 `primes/hash/sleep`（Go 原生，轻量默认）+ 代码级注册的 native worker（C++ / CUDA / GPU / 任意可执行；一次性 argv 或常驻 daemon 热池）。
@@ -9,6 +9,7 @@
 > - v0.9.0 恢复 C++ 参考 worker，并升级为 `register_job_kind` 通用扩展点（不是运行期不受信插件）；
 > - **v0.10.0**：常驻 native worker 热池（`mode="daemon"`：ready 握手、JSON Lines 复用、崩溃/超时/洪泛丢弃重起）、**进程树回收**（Windows `taskkill /T /F`；POSIX 进程组）、**worker 身份自动进 key**（`version` 或二进制 sha256 指纹）、**env 注入**（如 `CUDA_VISIBLE_DEVICES`）、GPU worker 模板（PyTorch）与本机限制说明。
 > - **v0.11.0**：运行级控制——`Runner(task_timeout=秒)` / `run(timeout=秒)` + Go 协议 `cancel`（内置/oneshot/daemon 尽快收尾，daemon 被取消即丢弃重起）、`token_budget`/`cost_budget_si`、`on_event` 事件回调、`python -m taskflow` 运维 CLI（inspect/approve/events/trim-events/compact）。
+> - **v0.12.0**：故障注入与恢复——`state.json` 损坏/删除时从 `steps.jsonl` 重放已完成步骤（按 key 跳过、不重复扣费）；写失败 fail-fast；worker 崩溃风暴/Go 被杀续跑（含 native daemon）测试；长稳浸泡补充（12 分钟主 + 2 分钟 chaos）。
 
 ![taskflow 架构](hybrid_architecture.png)
 
@@ -271,7 +272,9 @@ Go → Python（stdout，只有这些 JSON 行）：
 
 期望值对拍：`hash_small=4ce4713a407b2125`、`hash_big=58c16223072b1225`、`primes(1M)=78498`；恢复后补跑 12 步（约 0.85s）。结果 JSON：`docs/hybrid_soak_results.json`、`docs/hybrid_soak_chaos_results.json`。
 
-**Linux CI**：`ubuntu-latest`，`sh hybrid/build.sh`（Go + C++ 参考 worker）、Go vet、Go 单测（`-race`，7 Test + 2 Fuzz，含 TestRunJobDaemon 与取消用例）、FuzzHash/FuzzPrimes 各 5s、随机 race 浸泡（3 轮×160 作业）、C++ ASan/UBSan + 参数 fuzz 200 例、GLIBCXX 加固构建 + fuzz 200 例、全量 111 测试（含 `test_py_fallback.py` 8 条、`test_native_jobs.py` 7 条、`test_daemon_native.py` 8 条、`test_control_cli.py` 5 条）；失败行输出 annotations（见 `docs/security.md`）。
+**长稳补充（v0.12.0）**：12 分钟主浸泡 7,393 周期 / 148,892 步 / 118,300 Go 作业 / 0 失败（1,056 个 WAITING+approve、7,389 缓存命中、3/3 kill Go 恢复；206.78 步/秒；周期 p50 78.0ms / p95 170.6ms / max 858.9ms；Go RSS 6.4→12.1MB 峰 13.2；Py 25.9→26.1MB）；2 分钟 chaos 933 周期 / 18,567 步 / 0 失败、31/31 恢复（Go RSS 6.3→10.8MB）。结果：`docs/hybrid_soak_long_results.json`、`docs/hybrid_soak_long_chaos_results.json`。
+
+**Linux CI**：`ubuntu-latest`，`sh hybrid/build.sh`（Go + C++ 参考 worker）、Go vet、Go 单测（`-race`，7 Test + 2 Fuzz，含 TestRunJobDaemon 与取消用例）、FuzzHash/FuzzPrimes 各 5s、随机 race 浸泡（3 轮×160 作业）、C++ ASan/UBSan + 参数 fuzz 200 例、GLIBCXX 加固构建 + fuzz 200 例、全量 116 测试（含 `test_py_fallback.py` 8 条、`test_native_jobs.py` 7 条、`test_daemon_native.py` 8 条、`test_control_cli.py` 5 条、`test_fault_injection.py` 5 条）；失败行输出 annotations（见 `docs/security.md`）。
 
 ## 九、复现
 
@@ -293,7 +296,7 @@ python -m taskflow approve runs\task-1 --note "可以"
 python -m taskflow events runs\task-1 --tail 20 --follow
 python -m taskflow trim-events runs\task-1 --keep 1000
 python -m taskflow compact runs\task-1
-python -m pytest tests -q          # Linux 111 passed；Windows 110 passed + 1 skipped（POSIX 锁边界）；缺 go 时需 Go 的用例 skip，保底/native 用例照跑
+python -m pytest tests -q          # Linux 116 passed；Windows 115 passed + 1 skipped（POSIX 锁边界）；缺 go 时需 Go 的用例 skip，保底/native 用例照跑
 ```
 
 ```bash
@@ -309,7 +312,7 @@ python benchmarks/hybrid_race_check.py --go-bin /tmp/go_scheduler_race --rounds 
 - **常驻 worker 边界**：worker 内一个 job 串行处理（批处理由 worker 自己做）；热池按 (spawn, env, max_output) 分组、不跨 env 复用；`ok:false` 复用、超时/崩溃/坏响应/洪泛丢弃重起；空闲 worker 数 ≤ `workers`；不保证杀故意 detached 的孙进程；**不强制** CPU/内存/磁盘配额；GPU 真机路径未在本机验证（本机无 CUDA Toolkit/nvcc，PyTorch 为 CPU 版；`--device cpu` 已实测）。
 - **Python 保底**：内置算子受 GIL 限制（性能见八）；native worker 在保底里是子进程/热池，可并行；在进程内执行内置算子、无跨进程隔离；回退只影响执行引擎与内置 `source` 前缀（`python:*`），不影响 key/结果/恢复语义。
 - 超时：Go 内置 job 硬超时（检查 context，无孤儿进程）；native 到点杀进程树（尽力而为，见七）；Python 步骤软超时（线程不能强杀）。**任务级** `task_timeout`/`run(timeout=)`：并行/混血在跑 Python 线程软放弃；顺序模式只在步骤间检查；job 取消后结果 `已取消`；预算超限不追溯取消在途 job；on_event 回调同步执行（耗时会拖慢调度，异常被吞只写 trace）；CLI approve 无鉴权（与 Runner.approve 同信任边界）。
-- 持久化：默认 `fsync=True` 掉电安全（较慢），`fsync=False` 快速档掉电可能丢尾部；单写者锁（`lock_timeout` 仅重试），POSIX 删除 `.lock` 可绕过；状态/缓存无签名；workdir 必须私有。
+- 持久化：默认 `fsync=True` 掉电安全（较慢），`fsync=False` 快速档掉电可能丢尾部；单写者锁（`lock_timeout` 仅重试），POSIX 删除 `.lock` 可绕过；状态/缓存无签名；workdir 必须私有；`state.json` 损坏/删除时从 `steps.jsonl` 重放已完成步骤（按 key 跳过；任务级字段依赖 Runner 参数），无有效 journal 行时只能重跑；写失败（只读/磁盘满/权限）fail-fast 抛 `OSError`，恢复后只补未完成步骤。
 - 大结果内联 journal/内存（GB 级请存路径）；默认 `prior` 取全部前序（用 `needs` 限制）；10 万步 RSS 约 162MB（含 trace.rows）；超大步骤名（>8MB）会让 Go scanner 退出（fail-closed）。
 - Python 侧仍纯标准库；Go 组件需 Go 1.21+ 构建（本机 1.23.4）；C++ 参考 worker 需 g++（无 g++ 自动跳过）；无 macOS 实测（Linux CI 覆盖）；8 分钟主 + 2 分钟 chaos 的 soak 不放进每次 push 的 CI（本地/夜间跑）；不装 Go 也能用（自动 Python 保底）。
 
@@ -326,8 +329,9 @@ hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有
 src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 300 行）
 src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 312 行）
 src/taskflow/py_scheduler.py      PyScheduler（约 720 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
-src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event（约 1,306 行）
-src/taskflow/cli.py               运维 CLI（约 267 行；inspect/approve/events/trim-events/compact）
+src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event（约 1,312 行）
+src/taskflow/state.py             状态/journal + journal 兜底恢复（约 453 行）
+src/taskflow/cli.py               运维 CLI（约 274 行；inspect/approve/events/trim-events/compact）
 src/taskflow/__main__.py          `python -m taskflow` 入口（8 行）
 examples/hybrid_demo.py           Go 原生内置 job 演示
 examples/native_worker_demo.py    C++ worker 注册成 job kind（Go 池 / Python 保底）
@@ -354,4 +358,5 @@ tests/test_py_fallback.py         8 条（Python 保底）
 tests/test_native_jobs.py         7 条（JobKind 注册/native worker）
 tests/test_daemon_native.py       8 条（常驻热池/复用/并行/失败重起/启动超时/身份进 key/进程树回收/C++ daemon）
 tests/test_control_cli.py         5 条（on_event/成本预算/任务超时与取消/运维 CLI）
+tests/test_fault_injection.py     5 条（state 损坏/删除恢复、journal 坏行、写失败、worker 崩溃风暴、kill Go 续跑 native daemon）
 ```
