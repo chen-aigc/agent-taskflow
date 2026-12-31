@@ -7,7 +7,7 @@
 - **CUDA C++ worker 真机通过**：新增 `hybrid/cpp/cuda_worker.cu`（常驻 daemon，int64 `atomicAdd` GPU kernel，`ready` 前最小 kernel 预热）与 `examples/cuda_worker_demo.py`（注册 `cuda_sum_sq`，Go 池 / Python 保底）。Docker Desktop Linux 容器（Docker `--gpus all` 透传 RTX 3060；Debian `nvidia-cuda-toolkit` 12.4.131 + g++-13）编译运行：直接协议 `sum_sq` 正确、坏 mode 后 worker 可复用；经 **PyScheduler 0.546s / Go 池 0.492s**，`g1=333332833333500000`、`g2=333333833333500000`、`backend=cuda-cpp`、`device=NVIDIA GeForce RTX 3060 Laptop GPU`、`source=native:cuda_sum_sq`，幂等复跑提交 0。
 - **ASan/UBSan 补验证**：Windows MSYS g++ 16.2 缺 `libasan`/`libubsan`；改用 Docker Linux 容器（Debian g++ 14.2）以 `-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer` 编译 `cpu_worker.cpp`，`hybrid_cpp_fuzz.py --iterations 200 --seed 20261231` → **236 例（rc0=42 / rc2=194）bad=0**，无 ASan/UBSan/LSan 报告。
 - **文档**：`gpu_verification.md` 增加 CUDA C++ 章节；`verification.md` 更新 ASan/UBSan 与 CUDA C++ 结果；README / design / hybrid / performance / security / 两张架构图同步到 v0.15.0。
-- **CI / 发布**：v0.15.0 run `CI_RUN_ID_V0150` 三平台全绿；`agent_taskflow-0.15.0-py3-none-any.whl`（73,173 字节）在全新 venv 安装后运行、CLI、inspect 均通过。
+- **CI / 发布**：v0.15.0 run `52947106947` 三平台全绿；`agent_taskflow-0.15.0-py3-none-any.whl`（73,173 字节）在全新 venv 安装后运行、CLI、inspect 均通过。
 - **仍未做**：24 小时长稳；macOS 本地运行（CI 覆盖）；GPU 显存/多卡配额调度；Windows 原生 nvcc/MSVC 未安装（CUDA C++ 已用 Docker Linux nvcc 验证）。
 
 ## v0.14.0（2026-12-31）PyTorch CUDA 真机验证 + 全量验证报告

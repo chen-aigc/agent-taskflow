@@ -74,7 +74,7 @@
 ## 5. CI（Linux / Windows / macOS）
 
 - v0.14.0 main CI run `52941540924`：三平台全部 success（特性分支 run `52939769943`）；无 GPU 的 CI 自动 skip 5 条 GPU 测试。
-- v0.15.0 CI：`CI_RUN_ID_V0150`（三平台矩阵；新增 CUDA `.cu` 与示例不进入普通 CI，因为 runner 无 nvcc/GPU）。
+- v0.15.0 CI：`52947106947`（三平台矩阵；新增 CUDA `.cu` 与示例不进入普通 CI，因为 runner 无 nvcc/GPU）。
 - CI 中 Linux 仍包含 Go `-race`、FuzzHash/FuzzPrimes、随机 race soak、C++ ASan/UBSan + 加固 fuzz 与所有 pytest 用例；本机 Windows 无法链接的 ASan/UBSan 已由 Docker Linux g++ 14.2 另行验证（236 例 bad=0）。
 
 ## 6. 仍无法验证 / 未做的项（如实）
