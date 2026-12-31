@@ -47,7 +47,7 @@
 <div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 3,650 行 + Go 原生内置 + native worker（一次性/热池）+ Python 保底 + 运行控制/CLI · 一个目录就是数据库 · 顺序 / 并行 / DAG · 重试/退避 / 降级 / 超时 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
 <div class="meta">
   <div><b>github.com/chen-aigc/agent-taskflow</b> · Python ≥ 3.9 · MIT</div>
-  <div><b>0 第三方依赖</b> · 10 个模块 · 119 个测试函数（pytest，含 3 条 GPU 真机）· 状态机 5 态</div>
+  <div><b>0 第三方依赖</b> · 10 个模块 · 121 个测试函数（pytest，含 5 条 GPU 真机：CuPy + PyTorch CUDA）· 状态机 5 态</div>
 </div>
 
 <!-- ① 调用方 -->
@@ -212,7 +212,7 @@
     <div class="l">done ──再次 run()──▶ running（cursor 归零；已完成按输入指纹跳过，新增步骤照跑）</div>
   </div>
   <div class="card sm" style="left:1044px;top:54px;width:804px;height:120px;--ac:var(--ac-fsm);font-size:12px;">
-    <h3>行为保证（119 个用例：含 GPU 真机 3 条；native/daemon、任务超时、故障注入、CLI）</h3>
+    <h3>行为保证（121 个用例：含 GPU 真机 5 条；native/daemon、任务超时、故障注入、CLI）</h3>
     <div class="l">· 同输入重跑：已完成步骤跳过（幂等），不重复扣费；输入变了：自动重跑</div>
     <div class="l">· 步骤抛异常：按 retries 重试（可退避）→ fallback → failed；返回 WAITING：落盘并退出，approve() 后继续</div>
     <div class="l">· 进程被杀：重放 journal 恢复（尾部半行跳过；在跑一步最多重跑一次）；state.json 损坏/删除时也从 journal 重放</div>
@@ -220,7 +220,7 @@
   </div>
 </div>
 
-<div class="ft">v0.13.0 · src/taskflow 10 文件 3,643 行 · tests 119 个测试函数（含 test_gpu_worker.py 3 条 GPU 真机）· examples/gpu_worker_cupy.py · github.com/chen-aigc/agent-taskflow · Linux CI 116 passed + 1 skipped</div>
+<div class="ft">v0.14.0 · src/taskflow 10 文件 3,643 行 · tests 121 个测试函数（含 test_gpu_worker.py 5 条 GPU 真机：CuPy + PyTorch CUDA）· docs/verification.md · github.com/chen-aigc/agent-taskflow · Linux CI 116 passed + 5 skipped</div>
 
 <!-- ============================ 连线 ============================ -->
 <svg class="wires" viewBox="0 0 2000 1600" xmlns="http://www.w3.org/2000/svg">

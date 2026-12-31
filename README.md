@@ -198,7 +198,7 @@ steps = [Step("mm", None, needs=[], timeout=120, retries=2,
 **GPU / CUDA**：
 
 - `env={"CUDA_VISIBLE_DEVICES": "0"}` 注入（可把不同 kind 绑到不同卡，或按行业约定在 worker 内选择设备）；GPU 显存/并发配额仍由 worker 自身或上层管理（本包只做进程级并发 `workers`、超时、输出上限）。
-- 模板：`examples/gpu_worker_cupy.py`（**本机已真机验证**；CuPy，不需要 nvcc，`--device cuda`；只需 NVIDIA 驱动 + pip 的 CuPy 与 CUDA 运行库 wheel）、`examples/gpu_worker_torch.py`（PyTorch；`--device cuda|cpu`；本机 torch 为 CPU 版，cuda 路径未在本机验证）与 `examples/gpu_worker_demo.py`（`--backend auto|torch|cupy`，注册成 `gpu_sum_sq`，幂等复跑零提交）。**本机 RTX 3060 实测（v0.13.0）**：`python examples\gpu_worker_demo.py --device cuda --backend cupy` → `状态=done`，Go 池 0.723s / Python 保底 0.704s（含 CuPy 导入、worker 启动与 NVRTC 首次编译）；`g1: sum=333332833333500000`、`g2: sum=333333833333500000`、`device=NVIDIA GeForce RTX 3060 Laptop GPU`、`source=native:gpu_sum_sq`；6 个 GPU job（workers=2）0.698s 全对；幂等复跑提交 0；`pytest tests/test_gpu_worker.py` 3 passed。环境：驱动 616.56（CUDA UMD 13.4）、CuPy 14.3.0、`nvidia-cuda-nvrtc-cu12 12.9.86` + `nvidia-cuda-runtime-cu12 12.9.79` + `nvidia-cublas-cu12 12.9.2.10`；只装 `cupy-cuda12x` 会因缺 NVRTC DLL 在首次 kernel 编译失败。复现与边界见 [docs/gpu_verification.md](docs/gpu_verification.md)。`--device cpu --backend torch` 仍可做无 GPU 协议 smoke。
+- 模板：`examples/gpu_worker_cupy.py`（CuPy，不需要 nvcc；`--device cuda`）与 `examples/gpu_worker_torch.py`（PyTorch；`--device cuda|cpu`），以及 `examples/gpu_worker_demo.py`（`--backend auto|torch|cupy`；幂等复跑零提交）。**本机 RTX 3060 实测（v0.14.0）**：CuPy 后端 `--backend cupy` → `状态=done`，Go 池 0.794s / Python 保底 0.742s；PyTorch CUDA 后端（`torch 2.9.1+cu126`）`--backend torch` → Go 池 2.259s / Python 保底 2.238s；二者 `g1=333332833333500000`、`g2=333333833333500000`、`device=NVIDIA GeForce RTX 3060 Laptop GPU`、`source=native:gpu_sum_sq`，幂等复跑提交 0；6 个 CuPy job（workers=2）0.698s 全对；`pytest tests/test_gpu_worker.py` **5 passed**。环境：驱动 616.56（CUDA UMD 13.4）、CuPy 14.3.0（+ nvidia nvrtc/runtime/cublas wheels）、torch 2.9.1+cu126（CUDA 12.6）；主环境 torch 仍为 CPU 版。复现与边界见 [docs/gpu_verification.md](docs/gpu_verification.md)，全量验证见 [docs/verification.md](docs/verification.md)；`--device cpu --backend torch` 可做无 GPU 协议 smoke。
 - C++/CUDA 自研算子：用 `nvcc` 编成可执行文件，实现上面的 daemon 或 oneshot 契约（JSON 解析可复用 `hybrid/cpp/cpu_worker.cpp` 的轻量解析器或 nlohmann/json），把「模型/显存初始化放到 ready 之前」；`env` 里注入 `CUDA_VISIBLE_DEVICES` 即可。
 - 参考 C++ worker：`hybrid/cpp/cpu_worker.cpp` 同时支持 `primes/hash/sleep` 一次性 CLI 与 `--daemon` 常驻协议；`examples/native_worker_demo.py` 演示注册成 `cpp_primes`/`cpp_hash` 由 Go 池或 Python 保底执行。
 
@@ -208,7 +208,7 @@ steps = [Step("mm", None, needs=[], timeout=120, retries=2,
 
 **安全边界**：`register_job_kind` 是**代码级、受信**配置（与业务代码同级），不是运行期不受信插件；`normalize` 必须校验/限制字段，不要让不可信输入直接进入 `argv`（或常驻的 `request`）；低层 `GoScheduler.submit()`/Go stdin 可传任意 `argv`/`spawn`，只对可信调用方开放。`env` 只注入你给的键值；进程树回收是尽力而为（不保证覆盖 worker 用 detached/新会话方式故意脱离的进程）；不强制 CPU/内存/磁盘配额（用容器/cgroup 或 worker 自限）。
 
-## 行为保证（都有测试钉死，119 条函数；Windows 本地 115 passed + 2 skipped（POSIX 锁 + GPU 模块无 CuPy/GPU 整体 skip）；GPU venv 里 3 条 GPU 测试 passed）
+## 行为保证（都有测试钉死，121 条函数；主环境 115 passed + 6 skipped（POSIX 锁 + 5 条 GPU 用例各自 skip）；GPU venv 全量 120 passed + 1 skipped，含 5 条 GPU 真机测试）
 
 | 场景 | 行为 |
 |---|---|
@@ -252,7 +252,7 @@ steps = [Step("mm", None, needs=[], timeout=120, retries=2,
 | 旧任务格式（无 `key_scheme`） | 按 scheme=1 处理（旧 key + 内联 state），升级不强制重跑 |
 
 ```bash
-python -m pytest tests -q      # Linux 116 passed + 1 skipped；Windows 115 passed + 2 skipped（POSIX 锁 + GPU 模块）；GPU 机器装 CuPy 后另跑 tests/test_gpu_worker.py（3 passed）；缺 go/g++ 时需 Go/C++ 的用例 skip
+python -m pytest tests -q      # 无 GPU 的 CI：Linux 116 passed + 5 skipped；Windows 115 passed + 6 skipped（POSIX 锁 + 5 条 GPU 用例）；GPU venv 全量 120 passed + 1 skipped（含 5 条 GPU 真机测试）；缺 go/g++ 时需 Go/C++ 的用例 skip
 ```
 
 ## 性能
@@ -344,7 +344,7 @@ python -m pytest tests -q      # Linux 116 passed + 1 skipped；Windows 115 pass
 >
 > **长稳补充（v0.12.0，2026-12-31）**：12 分钟主浸泡 **7,393 周期 / 148,892 步 / 118,300 作业 / 0 失败**（1,056 个 WAITING+approve、7,389 次缓存命中、3/3 次 kill Go 恢复；206.78 步/秒；周期 p50 78.0ms / p95 170.6ms / max 858.9ms；Go RSS 6.4→12.1MB 峰 13.2；Py 25.9→26.1MB；线程 4–7）；2 分钟 chaos 专项 **933 周期 / 18,567 步 / 15,052 作业 / 0 失败、31/31 次 kill Go 恢复**（154.68 步/秒；Go RSS 6.3→10.8MB）。结果在 `docs/hybrid_soak_long_results.json`、`docs/hybrid_soak_long_chaos_results.json`。
 
-> 说明：以上 Go/soak/极限数字是 `fsync=False`、单机 Windows（16 核、Python 3.12）的快速档结果；`fsync=True` 默认档仍以每步落盘为主。Python 步骤 `timeout` 是软超时；Go 内置 job / native worker 才是硬超时。完整分析/边界见 `docs/performance.md`、`docs/security.md`。CI 矩阵（Linux / Windows / macOS）：**Linux**（116 passed + 1 skipped（GPU 模块无卡自动 skip）；Go `-race` 7 Test + 2 Fuzz + FuzzHash/FuzzPrimes 各 5s + 随机 race 浸泡 480 作业 + C++ ASan/UBSan 与 GLIBCXX 加固构建各 200 例参数 fuzz + CLI smoke）、**Windows**（115 passed + 2 skipped；Go 单测 + pytest + CLI smoke）、**macOS**（116 passed + 1 skipped；同 Windows）均通过（v0.13.0 run `52933782272`；v0.11.0 起三平台矩阵）；详见 `docs/security.md`。
+> 说明：以上 Go/soak/极限数字是 `fsync=False`、单机 Windows（16 核、Python 3.12）的快速档结果；`fsync=True` 默认档仍以每步落盘为主。Python 步骤 `timeout` 是软超时；Go 内置 job / native worker 才是硬超时。完整分析/边界见 `docs/performance.md`、`docs/security.md`。CI 矩阵（Linux / Windows / macOS）：**Linux**（116 passed + 5 skipped（5 条 GPU 用例无卡各自 skip）；Go `-race` 7 Test + 2 Fuzz + FuzzHash/FuzzPrimes 各 5s + 随机 race 浸泡 480 作业 + C++ ASan/UBSan 与 GLIBCXX 加固构建各 200 例参数 fuzz + CLI smoke）、**Windows**（115 passed + 6 skipped；Go 单测 + pytest + CLI smoke）、**macOS**（116 passed + 5 skipped；同 Windows）均通过（v0.14.0 run `CI_RUN_ID_V0140`；v0.13.0 run `52934114429`；v0.11.0 起三平台矩阵）；本机全量结果见 `docs/verification.md`。
 
 ## 状态机
 
@@ -389,7 +389,7 @@ pending ──run()──> running ──全部步骤完成──> done
 
 - 本地单机、不追求平台：**不做**多用户/多租户/RBAC/SSO/UI/HTTP 服务/跨机调度/高可用；Go 池在单机内，不做分布式队列。
 - 执行层是 **Python 编排 + 可替换计算后端**：内置 `primes/hash/sleep`（Go 原生/Python 保底）+ 代码级注册的自定义 native worker（C++ / CUDA / GPU / 任意可执行）；Go 池由调用方创建/关闭，同一时刻只服务一个 Runner；`max_workers>1` 的 job 任务只支持 scheme=2 新任务。
-- **native worker 是受信扩展**：`register_job_kind` 的 `normalize`/`argv`/`worker` 属于业务代码同级信任；**不要**把不可信输入未经校验直接拼进 `argv`/常驻 `request`；低层 `GoScheduler.submit()`/Go stdin 可传任意 `argv`/`spawn`，只对可信调用方开放、不要暴露给不可信输入。超时杀进程树是尽力而为（不保证覆盖 worker 故意用新会话/detached 脱离的进程）；**不强制** CPU/内存/磁盘配额（用容器/cgroup 或 worker 自限）；stdout/响应/stderr 有上限、不走 shell；CuPy GPU 真机已在本机验证（RTX 3060；见 `docs/gpu_verification.md`）；PyTorch CUDA 与 nvcc 编译的 .cu 未在本机验证。
+- **native worker 是受信扩展**：`register_job_kind` 的 `normalize`/`argv`/`worker` 属于业务代码同级信任；**不要**把不可信输入未经校验直接拼进 `argv`/常驻 `request`；低层 `GoScheduler.submit()`/Go stdin 可传任意 `argv`/`spawn`，只对可信调用方开放、不要暴露给不可信输入。超时杀进程树是尽力而为（不保证覆盖 worker 故意用新会话/detached 脱离的进程）；**不强制** CPU/内存/磁盘配额（用容器/cgroup 或 worker 自限）；stdout/响应/stderr 有上限、不走 shell；CuPy 与 PyTorch CUDA 两个 GPU worker 后端均已在本机验证（RTX 3060；见 `docs/gpu_verification.md`）；仅 nvcc 编译的 .cu 未在本机验证。
 - **Python 保底不是性能路径**：内置算子受 GIL 限制（实测 hash 10M×10 单作业 Go 0.164s vs Python 8.14s，4 并行 Go 0.163s vs Python 32.9s）；未传 scheduler 时默认 `max_workers=1`；native worker 在 Python 保底里是独立子进程可并行。
 - **每步超时**：Go 内置 job 是硬超时（`primes`/`hash`/`sleep` 检查 context）；native worker 到点杀进程；Python 步骤是软超时（daemon 线程无法强杀，后台线程可能跑完并继续产生副作用）。
 - **任务级超时/取消（最佳努力）**：`task_timeout`/`run(timeout=)` 到点停止调度新步骤并取消在途 job（Go 内置/oneshot/daemon：协作检查/杀进程树；Python 保底：协作检查/杀进程树；daemon 被取消即丢弃重起）；并行/混血中在跑的 Python 线程无法强杀，只是不再等待（软放弃，后台可能继续跑完）；顺序模式的 Python 步骤只在步骤之间检查（正在跑的步骤不被打断）；预算（tokens/cost_si）在步骤落盘后检查，超限即 failed 并停止提交新步骤（在途 job 不追溯取消）。
@@ -426,7 +426,7 @@ taskflow/
 │  ├─ go_scheduler/{main.go, daemon.go, proc_windows.go, proc_unix.go} Go 并发池 + 内置算子 + native oneshot/daemon 热池（argv/超时/进程树/输出上限）
 │  ├─ go_scheduler/main_test.go Go 单测（7 个）+ Fuzz（2 个：FuzzHash/FuzzPrimes）
 │  ├─ build.ps1 / build.sh      构建 Go（必需）+ C++ 参考 worker（有 g++ 时；产物 hybrid/bin/，gitignore）
-├─ tests/                   # 119 条函数（含 3 条 GPU 真机测试；无 CuPy/GPU 时模块整体 skip）
+├─ tests/                   # 121 条函数（含 5 条 GPU 真机测试；无 CuPy / CUDA torch 时各用例自动 skip）
 │  ├─ test_runtime.py       55 条（核心/并行/锁/needs/缓存/…）
 │  ├─ test_hybrid.py        13 条（Go 并发/缓存/审批/退避/超时/幂等）
 │  ├─ test_hybrid_security.py 9 条（注入/协议/坏编码/代理项/POSIX 锁；Windows skip 1 条）
@@ -436,7 +436,7 @@ taskflow/
 │  ├─ test_daemon_native.py 8 条（常驻热池/复用/并行/失败重起/启动超时/身份进 key/进程树回收/C++ daemon）
 │  ├─ test_control_cli.py  5 条（on_event 回调/成本预算/任务超时与取消（含 job 取消）/运维 CLI）
 │  ├─ test_fault_injection.py 5 条（state 损坏/删除恢复、journal 坏行、写失败 fail-fast、worker 崩溃风暴、kill Go 续跑 native daemon）
-│  └─ test_gpu_worker.py    3 条（CuPy GPU worker 真机：协议/上限/错误后复用、Python 保底端到端、Go 池端到端；无 GPU 自动 skip）
+│  └─ test_gpu_worker.py    5 条（CuPy worker 协议/上限/错误后复用 + CuPy 与 PyTorch CUDA 各自的 Python 保底、Go 池端到端；缺 CuPy / CUDA torch 时各自 skip）
 ├─ examples/demo.py         4 步演示
 ├─ examples/hybrid_demo.py  Go 原生内置 job 演示
 ├─ examples/native_worker_demo.py  C++ worker 注册成 job kind（Go 池 / Python 保底都可跑）
@@ -453,20 +453,20 @@ taskflow/
 │  ├─ hybrid_security_probe.py 信任边界 PoC（审批/journal/cache 伪造、硬链接、锁、超大步骤名）
 │  └─ local_extreme.py      本地极限（10 万步/深链/宽 DAG/大结果/Go 高吞吐）
 ├─ docs/
-│  ├─ design.md / performance.md / hybrid.md / security.md / gpu_verification.md
+│  ├─ design.md / performance.md / hybrid.md / security.md / gpu_verification.md / verification.md
 │  ├─ architecture.html/.png · hybrid_architecture.html/.png
 │  ├─ hybrid_stress_results.json · hybrid_security_results.json
 │  ├─ hybrid_soak_results.json · hybrid_soak_chaos_results.json
 │  ├─ hybrid_soak_long_results.json · hybrid_soak_long_chaos_results.json
 │  └─ local_extreme_results.json
-├─ .github/workflows/ci.yml  # CI 矩阵 Linux/Windows/macOS：Linux 含 Go vet/单测(race)/fuzz/race soak + C++ ASan/UBSan+加固 fuzz + pytest（116 passed + 1 skipped）；Windows/macOS 跑 Go 单测 + pytest + CLI smoke；无 GPU，test_gpu_worker.py 自动 skip
+├─ .github/workflows/ci.yml  # CI 矩阵 Linux/Windows/macOS：Linux 含 Go vet/单测(race)/fuzz/race soak + C++ ASan/UBSan+加固 fuzz + pytest（116 passed + 5 skipped）；Windows/macOS 跑 Go 单测 + pytest + CLI smoke；无 GPU，5 条 GPU 用例自动 skip
 ├─ pyproject.toml · LICENSE (MIT) · README.md
 ```
 
 ## 备注
 
 - 包名 `agent-taskflow`（PyPI 上 `taskflow` 是 OpenStack 的旧包名，发布前需确认）；导入名 `taskflow`；安装后提供 `taskflow` console script（也支持 `python -m taskflow`）。
-- 发布验证（v0.13.0）：`pip wheel .` 构建 `agent_taskflow-0.13.0-py3-none-any.whl`（约 73KB）→ 全新 venv 里 `pip install --no-index --no-deps` 安装 → `taskflow --help` / `python -m taskflow --help` / 运行 2 步任务 / `taskflow inspect --json` 均通过；CI 矩阵 Linux/Windows/macOS 全绿；GPU 真机结果见 [docs/gpu_verification.md](docs/gpu_verification.md)；更新记录见 [CHANGELOG.md](CHANGELOG.md)。
+- 发布验证（v0.14.0）：`pip wheel .` 构建 `agent_taskflow-0.14.0-py3-none-any.whl`（约 73KB）→ 全新 venv 里 `pip install --no-index --no-deps` 安装 → `taskflow --help` / `python -m taskflow --help` / 运行 2 步任务 / `taskflow inspect --json` 均通过；CI 矩阵 Linux/Windows/macOS 全绿；GPU 真机结果见 [docs/gpu_verification.md](docs/gpu_verification.md)，全量验证见 [docs/verification.md](docs/verification.md)；更新记录见 [CHANGELOG.md](CHANGELOG.md)。
 - 与 manju 仓库里的 `src/manju/core/taskflow/` 是同一份代码；后续如果改动，两边同步或让 manju 依赖本包。
-- 状态格式（v0.13.0）：`state.json` 只放任务级字段（`key_scheme: 2`）；步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；`state.json` 损坏/删除时从 journal 重放已完成步骤（按 key 跳过、不重复执行）；旧任务（无 `key_scheme`）保持兼容；Step 支持 `needs/job/timeout/retry_*/version`；job 执行 = Go 内置（`primes/hash/sleep`）+ 代码级注册的 native worker（C++/CUDA/GPU 等；一次性 argv → 一行 JSON 或常驻 daemon JSON Lines 热池；`env`/`version`/二进制指纹进 key；超时杀进程树）+ Python 保底；运行控制：`task_timeout`/`run(timeout)` + 协议 `cancel`、`token_budget`/`cost_budget_si`、`on_event`；运维 CLI：`python -m taskflow inspect/approve/events/trim-events/compact`；Linux CI 含 Go 单测(race)/fuzz/race soak、C++ ASan/UBSan+加固 fuzz 与 pytest（116 passed + 1 skipped）；CuPy GPU worker 已在本机 RTX 3060 真机验证（`docs/gpu_verification.md`）。
+- 状态格式（v0.14.0）：`state.json` 只放任务级字段（`key_scheme: 2`）；步骤结果在 `steps.jsonl` 追加 journal，DONE 自动 compact；`state.json` 损坏/删除时从 journal 重放已完成步骤（按 key 跳过、不重复执行）；旧任务（无 `key_scheme`）保持兼容；Step 支持 `needs/job/timeout/retry_*/version`；job 执行 = Go 内置（`primes/hash/sleep`）+ 代码级注册的 native worker（C++/CUDA/GPU 等；一次性 argv → 一行 JSON 或常驻 daemon JSON Lines 热池；`env`/`version`/二进制指纹进 key；超时杀进程树）+ Python 保底；运行控制：`task_timeout`/`run(timeout)` + 协议 `cancel`、`token_budget`/`cost_budget_si`、`on_event`；运维 CLI：`python -m taskflow inspect/approve/events/trim-events/compact`；Linux CI 含 Go 单测(race)/fuzz/race soak、C++ ASan/UBSan+加固 fuzz 与 pytest（Linux 116 passed + 5 skipped）；CuPy 与 PyTorch CUDA 两个 GPU worker 后端均已在 RTX 3060 真机验证（`docs/gpu_verification.md`）；全量验证见 `docs/verification.md`。
 - 许可：MIT。

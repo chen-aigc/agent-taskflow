@@ -1,76 +1,90 @@
-# GPU 真机验证记录（CuPy 后端，v0.13.0）
+# GPU 真机验证记录（CuPy + PyTorch CUDA 双后端，v0.14.0）
 
-> 结论：**本机 GPU 可用，并已在 taskflow 调度链路中真实执行**。之前只验证了协议和 CPU 路径，原因是本机没有 CUDA Toolkit/nvcc、主虚拟环境的 PyTorch 是 `2.9.1+cpu`；改用 **CuPy + pip 安装的 CUDA 运行库 wheel（不需要 nvcc）** 后，`--device cuda` 已跑通。
+> 结论：**本机 GPU 可用，两个 Python GPU 后端（CuPy 与 PyTorch CUDA）都已在 taskflow 调度链路中真实执行**。CuPy 不需要 CUDA Toolkit/nvcc；PyTorch CUDA 使用官方 CUDA 12.6 wheel。此前只验证了 CuPy，v0.14.0 补上了 PyTorch CUDA 后端与对应的 2 条自动化测试。
 
 ## 1. 环境
 
 | 项 | 值 |
 |---|---|
-| GPU | NVIDIA GeForce RTX 3060 Laptop GPU（6144 MiB，计算能力 8.6，独显） |
+| GPU | NVIDIA GeForce RTX 3060 Laptop GPU（6144 MiB，计算能力 8.6） |
 | 驱动 | NVIDIA 616.56（`nvidia-smi`：CUDA UMD Version 13.4） |
 | 系统 / Python | Windows，Python 3.12.10（独立 GPU venv `D:\tmp\tf_gpu_venv`，不修改主环境） |
 | CuPy | `cupy-cuda12x 14.3.0`（CUDA runtime 12.9） |
 | CUDA 运行库 wheel | `nvidia-cuda-nvrtc-cu12 12.9.86`、`nvidia-cuda-runtime-cu12 12.9.79`、`nvidia-cublas-cu12 12.9.2.10` |
+| PyTorch | `torch 2.9.1+cu126`（`torch.version.cuda == "12.6"`，`torch.cuda.is_available() == True`，设备 1 块 RTX 3060） |
 
 **为什么之前不行、现在行**：
 
 - 主环境 `torch 2.9.1+cpu` → `torch.cuda.is_available() == False`，所以 `gpu_worker_torch.py --device cuda` 会报「CUDA 不可用」。
-- 只装 `cupy-cuda12x` 时，`cp.cuda.runtime.getDeviceCount()` 能识别 GPU（说明驱动正常），但第一次 kernel 编译缺 `nvrtc64_120_0.dll`（`DynamicLibNotFoundError: Failure finding "known nvrtc DLL"`）。
-- 补装 `nvidia-cuda-nvrtc-cu12` + `nvidia-cuda-runtime-cu12` 后，逐元素/规约 kernel 可用；矩阵乘法还缺 `cublasLt`，再装 `nvidia-cublas-cu12` 后 `A @ A` 也通过。
-- 因此**不需要安装 CUDA Toolkit/nvcc**，也不需要把主环境 PyTorch 换成 CUDA 版；把 CuPy 和这些运行库装在独立 venv 即可。
+- 只装 `cupy-cuda12x` 时，`cp.cuda.runtime.getDeviceCount()` 能识别 GPU（说明驱动正常），但第一次 kernel 编译缺 `nvrtc64_120_0.dll`（`DynamicLibNotFoundError: Failure finding "known nvrtc DLL"`）；补装 `nvidia-cuda-nvrtc-cu12` + `nvidia-cuda-runtime-cu12` 后逐元素/规约可用，再补 `nvidia-cublas-cu12` 后矩阵乘法也通过。
+- PyTorch CUDA 需要单独的 CUDA 版 wheel（本机下载的 `torch-2.9.1+cu126-cp312-cp312-win_amd64.whl` 为 2584.5 MB；下载后 SHA-256 与镜像索引一致：`f2f1c68c7957ed8b6b56fc450482eb3fa53947fb74838b03834a1760451cf60f`）。官方 `download.pytorch.org` 在本机网络上单连接长时间卡住，最终从 SJTU PyTorch wheel 镜像用 8 路并行 Range 下载完成（约 134s，18–22 MB/s）。
+- 因此**不需要安装 CUDA Toolkit/nvcc**；把 CuPy / PyTorch CUDA 和运行库装在独立 venv 即可，主环境保持不动。
 
 ## 2. 复现命令
 
 ```powershell
-# 1) 新建独立 GPU 环境（不污染主环境；已装 taskflow 时只需装 CuPy 依赖）
+# 0) 新建独立 GPU 环境（不污染主环境）
 & 'D:\deepseek文件区\manju\.venv\Scripts\python.exe' -m venv D:\tmp\tf_gpu_venv
 $vpy = 'D:\tmp\tf_gpu_venv\Scripts\python.exe'
+
+# 1a) CuPy 后端（不需要 nvcc）
 & $vpy -m pip install cupy-cuda12x nvidia-cuda-nvrtc-cu12 nvidia-cuda-runtime-cu12 nvidia-cublas-cu12 pytest
 
-# 2) 直接验证 CuPy 在 GPU 上计算（无需 taskflow）
-& $vpy -X utf8 -c "import cupy as cp; x=cp.arange(1000000, dtype=cp.int64); print(int((x*x).sum().item())); a=cp.ones((1024,1024), dtype=cp.float32); print(float((a@a).sum().item()))"
-# 期望：333332833333500000 / 1073741824.0
+# 1b) PyTorch CUDA 后端（二选一；需要 CUDA 版 torch，CPU 版不能跑 --device cuda）
+& $vpy -m pip install torch==2.9.1+cu126 --index-url https://download.pytorch.org/whl/cu126
+# 官方源慢时的备用：SJTU 镜像 https://mirror.sjtu.edu.cn/pytorch-wheels/cu126/
+# 下载后校验 SHA-256；装本地 wheel 时依赖仍走 PyPI 镜像
 
-# 3) 经 taskflow 的 Go 池跑 GPU 常驻 worker（--backend cupy）
-& $vpy -X utf8 examples\gpu_worker_demo.py --device cuda --backend cupy --workdir D:\tmp\tf_gpu_demo_workdir
+# 2) 直接验证两个后端（无需 taskflow）
+& $vpy -X utf8 -c "import cupy as cp; x=cp.arange(1000000, dtype=cp.int64); print(int((x*x).sum().item())); a=cp.ones((1024,1024), dtype=cp.float32); print(float((a@a).sum().item()))"
+& $vpy -X utf8 -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0)); x=torch.arange(1000000, dtype=torch.int64, device='cuda'); print(int((x*x).sum().item())); a=torch.ones((1024,1024), dtype=torch.float32, device='cuda'); print(float((a@a).sum().item()))"
+# 期望：两个后端 sum_sq=333332833333500000、matmul_sum=1073741824.0
+
+# 3) 经 taskflow 的 Go 池跑 GPU 常驻 worker
+& $vpy -X utf8 examples\gpu_worker_demo.py --device cuda --backend cupy  --workdir D:\tmp\tf_gpu_demo_cupy_go
+& $vpy -X utf8 examples\gpu_worker_demo.py --device cuda --backend torch --workdir D:\tmp\tf_gpu_demo_torch_go
 
 # 4) 只验证 Python 保底引擎（不经过 Go）
-& $vpy -X utf8 examples\gpu_worker_demo.py --device cuda --backend cupy --go-bin D:\tmp\no_such_go.exe --workdir D:\tmp\tf_gpu_demo_workdir_py
+& $vpy -X utf8 examples\gpu_worker_demo.py --device cuda --backend cupy  --go-bin D:\tmp\no_such_go.exe --workdir D:\tmp\tf_gpu_demo_cupy_py
+& $vpy -X utf8 examples\gpu_worker_demo.py --device cuda --backend torch --go-bin D:\tmp\no_such_go.exe --workdir D:\tmp\tf_gpu_demo_torch_py
 
-# 5) GPU 自动化测试（无 cupy/GPU 的环境会自动 skip，不影响普通 CI）
+# 5) GPU 自动化测试（5 条；缺 CuPy 或 CUDA 版 torch 时相关用例各自 skip，不会让普通 CI 失败）
 $env:PYTHONPATH = 'D:\deepseek文件区\taskflow\src'
 & $vpy -X utf8 -m pytest tests/test_gpu_worker.py -q
 ```
 
-## 3. 实测结果
+## 3. 实测结果（v0.14.0，2026-12-31）
 
-### 3.1 CuPy 直接计算
+### 3.1 直接计算
 
-- `sum(x*x)`（`x = arange(1_000_000, int64)`）= **333332833333500000**，与 CPU 公式一致。
-- `ones(1024,1024,float32) @ ones(1024,1024,float32)` 全元素和 = **1073741824.0**，与期望 `1024^3` 一致。
-- 运行期间 `memGetInfo`：空闲约 **5110 MB** / 总 **6143.5 MB**。
+- CuPy：`sum(x*x)`（`x = arange(1_000_000, int64)`）= **333332833333500000**；`ones(1024,1024,float32) @ ones(1024,1024,float32)` 全元素和 = **1073741824.0**；空闲显存约 5110 / 6143.5 MB。
+- PyTorch：`sum(x*x)` = **333332833333500000**；`ones(1024,1024,float32, cuda) @ ones(...)` 全元素和 = **1073741824.0**；空闲显存约 5060.0 / 6143.5 MB（torch 已加载后）。
 
-### 3.2 经 taskflow 调度
+### 3.2 经 taskflow 调度（本机 RTX 3060 Laptop GPU）
 
 | 场景 | 结果 |
 |---|---|
-| `gpu_worker_demo.py --device cuda --backend cupy`（Go 池，2 个 job，workers=1） | **`状态=done`，0.723s**（含 CuPy 导入、worker 启动与 NVRTC 首次编译）；`g1: sum=333332833333500000`、`g2: sum=333333833333500000`；`device=NVIDIA GeForce RTX 3060 Laptop GPU`；`source=native:gpu_sum_sq` |
-| 同一命令 + `--go-bin` 指向不存在文件（Python 保底） | **`状态=done`，0.704s**，结果与 Go 池一致 |
-| 幂等复跑（同 workdir） | `状态=done 提交=0`（Go 池与 Python 保底均验证） |
-| 6 个 GPU job、`workers=2`、`max_workers=4`（Go 池） | **`done`，0.698s**，6/6 个 `sum_sq` 与 CPU 公式一致（n=500000..500005） |
-| `pytest tests/test_gpu_worker.py -q`（GPU venv） | **3 passed in 4.92s**：worker 协议直连（含 n=2,000,000 上限、业务错误后 worker 复用）、Python 保底端到端、Go 池端到端 |
+| `gpu_worker_demo.py --device cuda --backend cupy`（Go 池，2 jobs，workers=1） | **`状态=done`，0.794s**；`g1: sum=333332833333500000`、`g2: sum=333333833333500000`；`device=NVIDIA GeForce RTX 3060 Laptop GPU`；`source=native:gpu_sum_sq`；幂等复跑 `提交=0` |
+| 同一命令 + `--go-bin` 指向不存在文件（Python 保底） | **`状态=done`，0.742s**；结果与 Go 池一致；幂等复跑提交 0 |
+| `gpu_worker_demo.py --device cuda --backend torch`（Go 池，2 jobs） | **`状态=done`，2.259s**（含 torch CUDA 导入、worker 启动与初始化）；两个 `sum_sq` 结果一致；`device=NVIDIA GeForce RTX 3060 Laptop GPU`；`source=native:gpu_sum_sq`；幂等复跑提交 0 |
+| 同上 + Python 保底 | **`状态=done`，2.238s**；结果一致；幂等复跑提交 0 |
+| 6 个 CuPy GPU job、`workers=2`、`max_workers=4`（Go 池） | **`done`，0.698s**，6/6 个 `sum_sq` 与 CPU 公式一致（n=500000..500005） |
+| `pytest tests/test_gpu_worker.py -q`（GPU venv） | **5 passed in 20.29s**（2 条 CuPy 端到端 + 1 条 CuPy worker 协议直连 + 2 条 PyTorch CUDA 端到端） |
+| GPU venv 全量 `pytest tests/ -q` | **120 passed + 1 skipped**（skip 为 POSIX 锁边界；2 条第三方 DeprecationWarning），53.91s |
 
-## 4. 新增内容
+> CuPy 冷启动含 NVRTC 首次编译，所以约 0.7–0.8s；PyTorch CUDA 冷启动主要花在导入 torch/初始化 CUDA，约 2.2–2.3s。热池复用后单 job 只需毫秒级。
 
-- `examples/gpu_worker_cupy.py`：CuPy 常驻 daemon worker（同一 JSON Lines 协议；`ready` 前预热一个最小 kernel，保证 GPU/NVRTC 真可用；`sum_sq` 用 int64 GPU kernel；`ok:false` 后 worker 保持存活）。
-- `examples/gpu_worker_demo.py`：新增 `--backend auto|torch|cupy`（默认 `auto`：能导入 CuPy 且 `device=cuda` 时选 CuPy，否则 PyTorch）；修复子进程捕获时中文输出编码（强制 UTF-8）；启动超时 30s。
-- `tests/test_gpu_worker.py`：3 条真机 GPU 测试；环境没有 CuPy/GPU 时整个模块 skip，所以三平台普通 CI 不会因缺 GPU 失败。
-- `examples/gpu_worker_torch.py`：保持不变，作为 PyTorch 后端模板。
+## 4. 测试覆盖
+
+- `examples/gpu_worker_cupy.py`：CuPy 常驻 daemon worker（同一 JSON Lines 协议；`ready` 前预热最小 kernel，保证 GPU/NVRTC 真可用；`sum_sq` 用 int64 GPU kernel；`ok:false` 后 worker 保持存活）。
+- `examples/gpu_worker_torch.py`：PyTorch CUDA 常驻 daemon worker（契约相同；`--device cuda` 时检查 `torch.cuda.is_available()` 并初始化，再 ready）。
+- `examples/gpu_worker_demo.py`：`--backend auto|torch|cupy`（默认 `auto`：能导入 CuPy 且 `device=cuda` 时选 CuPy，否则 PyTorch）；输出统一 UTF-8；启动超时 30s。
+- `tests/test_gpu_worker.py`：**5 条**真机 GPU 测试——CuPy worker 协议直连（含 n=2,000,000 上限、业务错误后 worker 复用）、CuPy 的 Python 保底端到端与 Go 池端到端、PyTorch CUDA 的 Python 保底端到端与 Go 池端到端；缺对应依赖/GPU 时各自 skip。
 
 ## 5. 边界（如实）
 
-- **已验证的是 CuPy 后端**（`examples/gpu_worker_cupy.py`）在本机 RTX 3060 上的真实 GPU 执行；**`examples/gpu_worker_torch.py --device cuda` 仍未在本机运行**（主环境 torch 是 CPU 版，本次没有下载数 GB 的 CUDA 版 PyTorch）。它与 CuPy worker 遵循同一 daemon 契约；有 CUDA 版 torch 的机器可用 `--device cuda --backend torch` 验证。
-- **不是 CUDA C++ 算子验证**：本机仍无 nvcc/MSVC CUDA 工具链，未编译 `.cu` 文件；`hybrid/cpp/cpu_worker.cpp` 是 CPU 参考 worker。CUDA C++ worker 仍是文档中的契约方向，需在带 nvcc 的机器上编译验证。
-- GPU 测试依赖本机 GPU 与 CuPy，**CI 三平台没有 GPU，会自动跳过 `tests/test_gpu_worker.py`**；真机结果来自上面的本地实测。
-- taskflow 只提供 GPU 设备的 `env` 注入（`CUDA_VISIBLE_DEVICES`）与进程级并发/超时/输出上限/进程树回收；**不做显存配额、多卡配额、GPU 排队或跨机 GPU 调度**，显存与并发由 worker/上层管理（本次 6 job×2 worker 是进程级并发，不是显存预算）。
+- **已在本机验证**：CuPy 后端与 PyTorch CUDA 后端，均为真实 RTX 3060 GPU 执行，Go 池与 Python 保底两条调度链路、幂等复跑均通过。
+- **仍未在本机验证**：nvcc/MSVC CUDA 工具链编译的 `.cu` 算子（本机无 CUDA Toolkit/nvcc；`hybrid/cpp/cpu_worker.cpp` 是 CPU 参考 worker）；CUDA C++ worker 仍是在带 nvcc 机器上的契约方向。
+- **CI 无 GPU**：三平台 CI 中 5 条 GPU 测试会各自 skip（Linux `116 passed + 5 skipped`、Windows `115 passed + 6 skipped`、macOS `116 passed + 5 skipped`）；真机结果来自本地 Windows + RTX 3060 实测。
+- taskflow 只提供 GPU 设备的 `env` 注入（`CUDA_VISIBLE_DEVICES`）与进程级并发/超时/输出上限/进程树回收；**不做显存配额、多卡配额、GPU 排队或跨机 GPU 调度**，显存与并发由 worker/上层管理。
 - 本次 GPU 作业是确定性的整数求和/矩阵校验，用于证明「调度链路 + GPU 真执行 + 结果确定 + 幂等」；不代表具体行业模型（推理/训练）的性能或正确性。
