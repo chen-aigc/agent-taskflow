@@ -65,7 +65,7 @@
 ## 5. CI（Linux / Windows / macOS）
 
 - v0.13.0 main CI run `52934114429`：三平台全部 success（此前的 main 偶发失败已由超时用例去抖动修复，run `52933782272` 验证通过）。
-- v0.14.0 CI：`CI_RUN_ID_V0140`（三平台矩阵；无 GPU 的 CI 自动 skip 5 条 GPU 测试）。
+- v0.14.0 CI：`52939769943`（三平台矩阵；无 GPU 的 CI 自动 skip 5 条 GPU 测试）。
 - CI 中 Linux 仍包含 Go `-race`、FuzzHash/FuzzPrimes、随机 race soak、C++ ASan/UBSan + 加固 fuzz 与所有 pytest 用例；本机无法链接的 ASan/UBSan 由该步骤覆盖。
 
 ## 6. 本机无法验证 / 未做的项（如实）
