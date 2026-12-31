@@ -1,6 +1,6 @@
-# GPU 真机验证记录（CuPy + PyTorch CUDA 双后端，v0.14.0）
+# GPU 真机验证记录（CuPy + PyTorch CUDA + CUDA C++，v0.15.0）
 
-> 结论：**本机 GPU 可用，两个 Python GPU 后端（CuPy 与 PyTorch CUDA）都已在 taskflow 调度链路中真实执行**。CuPy 不需要 CUDA Toolkit/nvcc；PyTorch CUDA 使用官方 CUDA 12.6 wheel。此前只验证了 CuPy，v0.14.0 补上了 PyTorch CUDA 后端与对应的 2 条自动化测试。
+> 结论：**本机 GPU 可用，CuPy、PyTorch CUDA 与 CUDA C++（nvcc）三个 GPU 后端都已在 taskflow 调度链路中真实执行**。CuPy 不需要 CUDA Toolkit/nvcc；PyTorch CUDA 使用官方 CUDA 12.6 wheel；CUDA C++ 参考 worker 在 Docker Desktop Linux 容器里用 nvcc 12.4.131 编译，RTX 3060 通过 `--gpus all` 透传进容器运行。
 
 ## 1. 环境
 
@@ -12,13 +12,15 @@
 | CuPy | `cupy-cuda12x 14.3.0`（CUDA runtime 12.9） |
 | CUDA 运行库 wheel | `nvidia-cuda-nvrtc-cu12 12.9.86`、`nvidia-cuda-runtime-cu12 12.9.79`、`nvidia-cublas-cu12 12.9.2.10` |
 | PyTorch | `torch 2.9.1+cu126`（`torch.version.cuda == "12.6"`，`torch.cuda.is_available() == True`，设备 1 块 RTX 3060） |
+| Docker / CUDA C++ | Docker Desktop Linux 容器（`--gpus all` 透传 RTX 3060）；Debian `nvidia-cuda-toolkit 12.4.131~12.4.1`（nvcc 12.4.131、g++-13）；ASan/UBSan 用 Debian g++ 14.2.0 |
 
 **为什么之前不行、现在行**：
 
 - 主环境 `torch 2.9.1+cpu` → `torch.cuda.is_available() == False`，所以 `gpu_worker_torch.py --device cuda` 会报「CUDA 不可用」。
 - 只装 `cupy-cuda12x` 时，`cp.cuda.runtime.getDeviceCount()` 能识别 GPU（说明驱动正常），但第一次 kernel 编译缺 `nvrtc64_120_0.dll`（`DynamicLibNotFoundError: Failure finding "known nvrtc DLL"`）；补装 `nvidia-cuda-nvrtc-cu12` + `nvidia-cuda-runtime-cu12` 后逐元素/规约可用，再补 `nvidia-cublas-cu12` 后矩阵乘法也通过。
 - PyTorch CUDA 需要单独的 CUDA 版 wheel（本机下载的 `torch-2.9.1+cu126-cp312-cp312-win_amd64.whl` 为 2584.5 MB；下载后 SHA-256 与镜像索引一致：`f2f1c68c7957ed8b6b56fc450482eb3fa53947fb74838b03834a1760451cf60f`）。官方 `download.pytorch.org` 在本机网络上单连接长时间卡住，最终从 SJTU PyTorch wheel 镜像用 8 路并行 Range 下载完成（约 134s，18–22 MB/s）。
-- 因此**不需要安装 CUDA Toolkit/nvcc**；把 CuPy / PyTorch CUDA 和运行库装在独立 venv 即可，主环境保持不动。
+- Python 两个后端**不需要安装 CUDA Toolkit/nvcc**；把 CuPy / PyTorch CUDA 和运行库装在独立 venv 即可，主环境保持不动。
+- CUDA C++ 参考 worker 需要 nvcc：本机 Windows 仍无 nvcc/MSVC，改用 Docker Desktop Linux 容器（`nvidia-cuda-toolkit` 12.4.131）编译；RTX 3060 经 Docker `--gpus all` 透传，容器内 `nvidia-smi` 可见。
 
 ## 2. 复现命令
 
@@ -51,9 +53,14 @@ $vpy = 'D:\tmp\tf_gpu_venv\Scripts\python.exe'
 # 5) GPU 自动化测试（5 条；缺 CuPy 或 CUDA 版 torch 时相关用例各自 skip，不会让普通 CI 失败）
 $env:PYTHONPATH = 'D:\deepseek文件区\taskflow\src'
 & $vpy -X utf8 -m pytest tests/test_gpu_worker.py -q
+
+# 6) CUDA C++ 参考 worker（Docker Desktop Linux 容器 + nvcc 12.4；本机验证方式）
+#    容器内：nvcc -O2 -std=c++17 -arch=sm_86 -ccbin g++-13 -o cuda_worker cuda_worker.cu
+#    容器内：python examples/cuda_worker_demo.py --bin /work/cuda_worker --go-bin /work/go_scheduler
+#    完整 Docker 命令/环境见 docs/verification.md
 ```
 
-## 3. 实测结果（v0.14.0，2026-12-31）
+## 3. 实测结果（v0.15.0，2026-12-31）
 
 ### 3.1 直接计算
 
@@ -74,17 +81,33 @@ $env:PYTHONPATH = 'D:\deepseek文件区\taskflow\src'
 
 > CuPy 冷启动含 NVRTC 首次编译，所以约 0.7–0.8s；PyTorch CUDA 冷启动主要花在导入 torch/初始化 CUDA，约 2.2–2.3s。热池复用后单 job 只需毫秒级。
 
+### 3.3 CUDA C++ worker（Docker Linux + nvcc 12.4，RTX 3060 透传）
+
+参考源：`hybrid/cpp/cuda_worker.cu`（常驻 daemon；int64 `atomicAdd` GPU kernel；`ready` 前预热 n=4 并校验 14）。构建：`nvcc -O2 -std=c++17 -arch=sm_86 -ccbin g++-13 -o cuda_worker cuda_worker.cu`（nvcc 12.4.131 / g++-13，产物 1,010,024 字节）。
+
+| 场景 | 结果 |
+|---|---|
+| 容器内 GPU 可见性 | `nvidia-smi`：NVIDIA GeForce RTX 3060 Laptop GPU，6144 MiB（Docker `--gpus all` 透传） |
+| `cuda_worker --daemon` 直接协议 | `ready`；n=1000000 → `sum=333332833333500000`；坏 mode → `ok:false` 后 worker 仍可复用；n=1000001 → `sum=333333833333500000`；`backend=cuda-cpp`、`device=NVIDIA GeForce RTX 3060 Laptop GPU` |
+| `examples/cuda_worker_demo.py`（Python 保底） | **`状态=done`，0.546s**；`g1/g2` sum 正确、`source=native:cuda_sum_sq`；幂等复跑提交 0 |
+| `examples/cuda_worker_demo.py`（Go 池，Linux 交叉编译的 go_scheduler） | **`状态=done`，0.492s**；结果一致；幂等复跑提交 0 |
+
+验证命令与日志索引见 [verification.md](verification.md)；复现需 Docker Desktop（Linux 容器 + GPU 透传）或任意带 nvcc + GPU 的 Linux 环境。
+
 ## 4. 测试覆盖
 
 - `examples/gpu_worker_cupy.py`：CuPy 常驻 daemon worker（同一 JSON Lines 协议；`ready` 前预热最小 kernel，保证 GPU/NVRTC 真可用；`sum_sq` 用 int64 GPU kernel；`ok:false` 后 worker 保持存活）。
 - `examples/gpu_worker_torch.py`：PyTorch CUDA 常驻 daemon worker（契约相同；`--device cuda` 时检查 `torch.cuda.is_available()` 并初始化，再 ready）。
 - `examples/gpu_worker_demo.py`：`--backend auto|torch|cupy`（默认 `auto`：能导入 CuPy 且 `device=cuda` 时选 CuPy，否则 PyTorch）；输出统一 UTF-8；启动超时 30s。
 - `tests/test_gpu_worker.py`：**5 条**真机 GPU 测试——CuPy worker 协议直连（含 n=2,000,000 上限、业务错误后 worker 复用）、CuPy 的 Python 保底端到端与 Go 池端到端、PyTorch CUDA 的 Python 保底端到端与 Go 池端到端；缺对应依赖/GPU 时各自 skip。
+- `hybrid/cpp/cuda_worker.cu`：CUDA C++ 参考 daemon worker（`sum_sq`，n∈[1, 2,000,000]，int64 GPU 结果；`ok:false` 后 worker 继续服务）。
+- `examples/cuda_worker_demo.py`：CUDA C++ worker 的注册/运行/幂等复跑演示（`--bin` 指定 nvcc 产物；Go 池或 Python 保底）。
+- 报告：`docs/gpu_verification.md`（本文件）与 `docs/verification.md`（含 ASan/UBSan、Go/C++、基准、压力、浸泡等全量结果）。
 
 ## 5. 边界（如实）
 
-- **已在本机验证**：CuPy 后端与 PyTorch CUDA 后端，均为真实 RTX 3060 GPU 执行，Go 池与 Python 保底两条调度链路、幂等复跑均通过。
-- **仍未在本机验证**：nvcc/MSVC CUDA 工具链编译的 `.cu` 算子（本机无 CUDA Toolkit/nvcc；`hybrid/cpp/cpu_worker.cpp` 是 CPU 参考 worker）；CUDA C++ worker 仍是在带 nvcc 机器上的契约方向。
+- **已在本机验证**：CuPy、PyTorch CUDA 与 CUDA C++ 三个后端，均为真实 RTX 3060 GPU 执行；Go 池与 Python 保底两条调度链路、幂等复跑均通过。CUDA C++ 在 Docker Desktop Linux 容器（nvcc 12.4.131，`--gpus all` 透传 RTX 3060）中编译运行。
+- **本机工具链边界**：Windows 原生 nvcc/MSVC 仍未安装（所以 `.cu` 不是在 Windows 原生工具链编译）；本机 Windows MSYS 也缺 `libasan`/`libubsan`，ASan/UBSan 已用 Docker Linux g++ 14.2 验证（236 例 bad=0，见 `docs/verification.md`）。
 - **CI 无 GPU**：三平台 CI 中 5 条 GPU 测试会各自 skip（Linux `116 passed + 5 skipped`、Windows `115 passed + 6 skipped`、macOS `116 passed + 5 skipped`）；真机结果来自本地 Windows + RTX 3060 实测。
 - taskflow 只提供 GPU 设备的 `env` 注入（`CUDA_VISIBLE_DEVICES`）与进程级并发/超时/输出上限/进程树回收；**不做显存配额、多卡配额、GPU 排队或跨机 GPU 调度**，显存与并发由 worker/上层管理。
 - 本次 GPU 作业是确定性的整数求和/矩阵校验，用于证明「调度链路 + GPU 真执行 + 结果确定 + 幂等」；不代表具体行业模型（推理/训练）的性能或正确性。

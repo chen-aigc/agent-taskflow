@@ -1,6 +1,6 @@
 # 通用并发执行：Go 池 + native worker（一次性 / 常驻热池）+ Python 保底
 
-> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.14.0）
+> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.15.0）
 >
 > 分层：**Python 编排（行业无关）→ Go 并发池 / Python 保底（行业无关）→ 计算后端（可替换）**。
 > 计算后端 = 内置 `primes/hash/sleep`（Go 原生，轻量默认）+ 代码级注册的 native worker（C++ / CUDA / GPU / 任意可执行；一次性 argv 或常驻 daemon 热池）。
@@ -9,6 +9,7 @@
 > - v0.9.0 恢复 C++ 参考 worker，并升级为 `register_job_kind` 通用扩展点（不是运行期不受信插件）；
 > - **v0.10.0**：常驻 native worker 热池（`mode="daemon"`：ready 握手、JSON Lines 复用、崩溃/超时/洪泛丢弃重起）、**进程树回收**（Windows `taskkill /T /F`；POSIX 进程组）、**worker 身份自动进 key**（`version` 或二进制 sha256 指纹）、**env 注入**（如 `CUDA_VISIBLE_DEVICES`）、GPU worker 模板（PyTorch）与本机限制说明。
 > - **v0.11.0**：运行级控制——`Runner(task_timeout=秒)` / `run(timeout=秒)` + Go 协议 `cancel`（内置/oneshot/daemon 尽快收尾，daemon 被取消即丢弃重起）、`token_budget`/`cost_budget_si`、`on_event` 事件回调、`python -m taskflow` 运维 CLI（inspect/approve/events/trim-events/compact）。
+> - **v0.15.0**：CUDA C++ worker 真机验证——新增 `hybrid/cpp/cuda_worker.cu` 与 `examples/cuda_worker_demo.py`；Docker Linux 容器（nvcc 12.4.131 + g++-13，RTX 3060 透传）编译运行，PyScheduler 0.546s / Go 池 0.492s，结果正确、幂等复跑 0 提交；ASan/UBSan 用 Docker Linux g++ 14.2 补验证（236 例 bad=0）。
 > - **v0.14.0**：PyTorch CUDA 后端真机验证——独立 GPU venv 的 `torch 2.9.1+cu126` 在 RTX 3060 上跑通 `--backend torch`（Go 池 2.259s / Python 保底 2.238s，幂等复跑 0 提交）；GPU 测试扩到 5 条并按依赖各自 skip（无 GPU 的 CI Linux `116 passed + 5 skipped`）；新增 `docs/verification.md` 全量验证报告。
 > - **v0.13.0**：GPU 真机验证——新增 CuPy daemon worker（无需 nvcc；pip 安装 CuPy + nvidia-cuda-nvrtc/runtime/cublas wheel）；本机 RTX 3060 用 Go 池/Python 保底真跑 `sum_sq`（0.723s / 0.704s、幂等复跑 0 提交、6 job×2 workers 0.698s）；新增 `tests/test_gpu_worker.py` 3 条（无 GPU 自动 skip）与 `docs/gpu_verification.md`。
 > - **v0.12.0**：故障注入与恢复——`state.json` 损坏/删除时从 `steps.jsonl` 重放已完成步骤（按 key 跳过、不重复扣费）；写失败 fail-fast；worker 崩溃风暴/Go 被杀续跑（含 native daemon）测试；长稳浸泡补充（12 分钟主 + 2 分钟 chaos）。
@@ -143,7 +144,7 @@ steps = [Step("g", None, needs=[], timeout=120, retries=2,
 - **CuPy GPU worker（本机真机已验证）**：`examples/gpu_worker_cupy.py` 是常驻 daemon worker（同一 JSON Lines 协议；`ready` 前用最小 kernel 预热，保证 GPU/NVRTC 真可用；`sum_sq` 用 int64 GPU kernel；`ok:false` 后仍复用）。**不需要 CUDA Toolkit / nvcc**：`pip install cupy-cuda12x nvidia-cuda-nvrtc-cu12 nvidia-cuda-runtime-cu12 nvidia-cublas-cu12` 即可（CuPy 用 NVRTC 运行时编译 kernel）。
 - **PyTorch GPU worker 模板**：`examples/gpu_worker_torch.py` 是同样契约的 daemon worker（启动时检查 CUDA、做初始化，再 ready；`--device cuda|cpu`）。`examples/gpu_worker_demo.py` 支持 `--backend auto|torch|cupy`（默认 auto：能导入 CuPy 且用 cuda 时选 CuPy，否则 PyTorch），注册为 `gpu_sum_sq` 后跑 2 个 job + 幂等复跑。本机主环境 PyTorch 仍是 `2.9.1+cpu`，但独立 GPU venv 已装 `torch 2.9.1+cu126`，**`--device cuda --backend torch` 已在 RTX 3060 上验证**（Go 池 2.259s / Python 保底 2.238s、幂等复跑提交 0，见 [gpu_verification.md](gpu_verification.md)）。
 - **本机真机结果（v0.14.0，RTX 3060 Laptop / 驱动 616.56 / CUDA UMD 13.4 / CuPy 14.3.0 / torch 2.9.1+cu126，Python 3.12.10）**：CuPy `--backend cupy` → **Go 池 0.794s、Python 保底 0.742s**；PyTorch CUDA `--backend torch` → **Go 池 2.259s、Python 保底 2.238s**；均 `状态=done`，`g1=333332833333500000`、`g2=333333833333500000`，`device=NVIDIA GeForce RTX 3060 Laptop GPU`，`source=native:gpu_sum_sq`；幂等复跑提交 0。6 个 CuPy job、workers=2、max_workers=4 → `done` 0.698s，6/6 结果一致；`pytest tests/test_gpu_worker.py` → **5 passed**（GPU venv 全量 120 passed + 1 skipped）。完整记录：[gpu_verification.md](gpu_verification.md)、全量验证：[verification.md](verification.md)。
-- **C++/CUDA 自研算子**（本机仍无 nvcc/MSVC CUDA 工具链，**未编译验证 .cu**）：`nvcc -O3 -o my_gpu_worker my_gpu_worker.cu`（或用 CMake/TensorRT/cuBLAS），按 daemon 或 oneshot 契约输出 JSON；JSON 解析可复用 `hybrid/cpp/cpu_worker.cpp` 的轻量解析器或 nlohmann/json；「模型/显存初始化」放在 ready 之前；`env` 注入 `CUDA_VISIBLE_DEVICES`。多卡可用多个 kind（各自 env 不同卡）或 worker 内部按参数选卡；**显存/GPU 配额与排队仍由 worker/上层管理**（本包只做进程级并发、超时、输出上限与热池复用）。
+- **CUDA C++ 参考 worker（已真机验证）**：`hybrid/cpp/cuda_worker.cu` 是常驻 daemon（CUDA int64 `atomicAdd` kernel；`ready` 前预热；只支持 `sum_sq`，n∈[1, 2000000]）。在 Docker Desktop Linux 容器（Debian nvcc 12.4.131 + g++-13，`--gpus all` 透传 RTX 3060）中编译运行：直接协议结果正确、坏 mode 后 worker 可复用；`examples/cuda_worker_demo.py` 经 **PyScheduler 0.546s / Go 池 0.492s**，`g1=333332833333500000`、`g2=333333833333500000`、`backend=cuda-cpp`、`device=NVIDIA GeForce RTX 3060 Laptop GPU`、`source=native:cuda_sum_sq`，幂等复跑提交 0。Windows 原生 nvcc/MSVC 未安装，CUDA C++ 验证在 Docker Linux 完成。自研 CUDA 算子可沿用此契约（或用 CMake/TensorRT/cuBLAS），「模型/显存初始化」放在 ready 之前；多卡可用多个 kind 或 worker 内选卡；**显存/GPU 配额与排队仍由 worker/上层管理**（本包只做进程级并发、超时、输出上限与热池复用）。
 - **参考 C++ worker** `hybrid/cpp/cpu_worker.cpp`：一次性 CLI（`primes N`、`hash size rounds`）+ `--daemon` 常驻协议（`primes`/`hash`/`sleep`，含轻量 JSON 解析器、ready、错误响应、shutdown）。`tests/test_daemon_native.py::test_cpp_worker_daemon_mode` 用 Go 与 Python 双引擎验证复用/业务错误/超时重起。
 
 ## 四、内置 job 规格与校验
@@ -258,6 +259,7 @@ Go → Python（stdout，只有这些 JSON 行）：
 | 200 × primes(1000) 常驻 daemon w=1 / w=4 | — | **0.160s / 0.127s** | 热池复用：**18.6× / 8.3×** |
 | `examples/gpu_worker_demo.py --device cuda --backend cupy`（CuPy，2 jobs） | — | **Go 池 0.794s / Python 保底 0.742s**；幂等复跑提交 0 | **本机 RTX 3060 真机验证**（结果与 CPU 公式一致；含 CuPy 导入/启动/NVRTC 首次编译） |
 | `examples/gpu_worker_demo.py --device cuda --backend torch`（PyTorch CUDA，2 jobs） | — | **Go 池 2.259s / Python 保底 2.238s**；幂等复跑提交 0 | **本机 RTX 3060 真机验证**（torch 2.9.1+cu126；结果与 CPU 公式一致） |
+| `examples/cuda_worker_demo.py`（CUDA C++，2 jobs，Docker Linux + RTX 3060） | — | **Python 保底 0.546s / Go 池 0.492s**；幂等复跑提交 0 | **本机 RTX 3060 真机验证**（nvcc 12.4.131；`backend=cuda-cpp`；结果与 CPU 公式一致） |
 | `examples/gpu_worker_demo.py --device cpu`（PyTorch CPU 版，2 jobs） | — | Go 池 3.226s（含 torch 导入/worker 启动）；幂等复跑提交 0 | 无 GPU 协议 smoke；PyTorch CUDA 路径已在 GPU venv 验证 |
 
 **Python 保底 vs Go（内置算子）**：primes 1M 0.084/0.110s；hash 1M×2 0.087/0.237s；primes 40M 0.125/1.378s；hash 10M×10 0.164/8.137s；4 × hash 10M×10（workers=4）0.163/32.913s（GIL）；200 × sleep(0)（workers=8）0.102/0.091s。
@@ -292,6 +294,9 @@ python examples\gpu_worker_demo.py --device cuda --backend cupy   # 本机 RTX 3
 python examples\gpu_worker_demo.py --device cuda --backend torch  # 本机 GPU venv 已实测（需 CUDA 版 torch，如 2.9.1+cu126）
 python examples\gpu_worker_demo.py --device cuda --backend torch  # 本机 GPU venv 已实测（需 CUDA 版 torch，如 2.9.1+cu126）
 python examples\gpu_worker_demo.py --device cpu --backend torch   # 无 GPU 时的协议 smoke
+# CUDA C++ 参考 worker（需 nvcc + GPU；容器/验证方式见 docs/gpu_verification.md）
+nvcc -O2 -std=c++17 -arch=sm_86 -o hybrid/bin/cuda_worker hybrid/cpp/cuda_worker.cu
+python examples\cuda_worker_demo.py --bin hybrid/bin/cuda_worker
 python benchmarks\hybrid_bench.py --repeat 2
 python benchmarks\hybrid_stress.py --out docs\hybrid_stress_results.json
 python benchmarks\hybrid_security_probe.py --out docs\hybrid_security_results.json
@@ -317,7 +322,7 @@ python benchmarks/hybrid_race_check.py --go-bin /tmp/go_scheduler_race --rounds 
 
 - 不追求平台能力：无多用户/多租户/RBAC/UI/HTTP/跨机/高可用；Go 池单机、生命周期由调用方管理、同时只服务一个 Runner。
 - **计算后端**：内置 `primes/hash/sleep` + 代码级注册的 native worker（C++/CUDA/GPU/任意可执行；一次性或常驻热池）；worker 的 `normalize`/`argv`/`worker`/`env` 由注册方负责（受信代码）；不是运行期不受信插件；**不做** GPU 显存/多卡配额调度（env 注入 + worker/上层自管）、不做分布式/跨机器 GPU 调度。
-- **常驻 worker 边界**：worker 内一个 job 串行处理（批处理由 worker 自己做）；热池按 (spawn, env, max_output) 分组、不跨 env 复用；`ok:false` 复用、超时/崩溃/坏响应/洪泛丢弃重起；空闲 worker 数 ≤ `workers`；不保证杀故意 detached 的孙进程；**不强制** CPU/内存/磁盘配额；**CuPy 与 PyTorch CUDA 两个 GPU 后端均已在本机验证**（RTX 3060；见 [gpu_verification.md](gpu_verification.md) 与 [verification.md](verification.md)），**仅 nvcc 编译的 .cu 仍未在本机验证**；`--device cpu` smoke 仍通过。
+- **常驻 worker 边界**：worker 内一个 job 串行处理（批处理由 worker 自己做）；热池按 (spawn, env, max_output) 分组、不跨 env 复用；`ok:false` 复用、超时/崩溃/坏响应/洪泛丢弃重起；空闲 worker 数 ≤ `workers`；不保证杀故意 detached 的孙进程；**不强制** CPU/内存/磁盘配额；**CuPy、PyTorch CUDA 与 CUDA C++ 三个 GPU 后端均已在本机真机验证**（RTX 3060；见 [gpu_verification.md](gpu_verification.md) 与 [verification.md](verification.md)），**ASan/UBSan 已用 Docker Linux g++ 14.2 验证**；Windows 原生 nvcc/MSVC 未安装；`--device cpu` smoke 仍通过。
 - **Python 保底**：内置算子受 GIL 限制（性能见八）；native worker 在保底里是子进程/热池，可并行；在进程内执行内置算子、无跨进程隔离；回退只影响执行引擎与内置 `source` 前缀（`python:*`），不影响 key/结果/恢复语义。
 - 超时：Go 内置 job 硬超时（检查 context，无孤儿进程）；native 到点杀进程树（尽力而为，见七）；Python 步骤软超时（线程不能强杀）。**任务级** `task_timeout`/`run(timeout=)`：并行/混血在跑 Python 线程软放弃；顺序模式只在步骤间检查；job 取消后结果 `已取消`；预算超限不追溯取消在途 job；on_event 回调同步执行（耗时会拖慢调度，异常被吞只写 trace）；CLI approve 无鉴权（与 Runner.approve 同信任边界）。
 - 持久化：默认 `fsync=True` 掉电安全（较慢），`fsync=False` 快速档掉电可能丢尾部；单写者锁（`lock_timeout` 仅重试），POSIX 删除 `.lock` 可绕过；状态/缓存无签名；workdir 必须私有；`state.json` 损坏/删除时从 `steps.jsonl` 重放已完成步骤（按 key 跳过；任务级字段依赖 Runner 参数），无有效 journal 行时只能重跑；写失败（只读/磁盘满/权限）fail-fast 抛 `OSError`，恢复后只补未完成步骤。
@@ -345,6 +350,7 @@ examples/hybrid_demo.py           Go 原生内置 job 演示
 examples/native_worker_demo.py    C++ worker 注册成 job kind（Go 池 / Python 保底）
 examples/gpu_worker_cupy.py       GPU 常驻 worker（CuPy，无需 nvcc；本机 RTX 3060 真机验证；JSON Lines 协议）
 examples/gpu_worker_torch.py      GPU 常驻 worker 模板（PyTorch，--device cuda|cpu，JSON Lines 协议）
+examples/cuda_worker_demo.py      CUDA C++ worker 演示（--bin cuda_worker；Go 池 / Python 保底；幂等复跑）
 examples/gpu_worker_demo.py       gpu_sum_sq 注册 + 运行 + 幂等复跑（--backend cupy|torch|auto）
 tests/test_gpu_worker.py          5 条 GPU 真机测试（CuPy + PyTorch CUDA；缺依赖/GPU 时各自 skip）
 docs/verification.md              全量验证报告（本地 pytest/Go/C++/示例/基准/压力/浸泡/GPU）

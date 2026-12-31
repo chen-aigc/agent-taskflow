@@ -1,6 +1,7 @@
 # 性能与上限（2026-12-30 优化前后对比）
 
 > 基线：v0.1.1（commit `6b26899`，旧格式：步骤数据内联在 `state.json`，每步整份重写；key 每次对全部 prior 做 JSON 指纹）
+> 优化：v0.15.0（上一行全部 + CUDA C++ worker 真机验证：nvcc 12.4.131，Docker Linux + RTX 3060，PyScheduler 0.546s / Go 池 0.492s，幂等复跑 0 提交；ASan/UBSan 用 Docker Linux g++ 14.2 验证 236 例 bad=0）
 > 优化：v0.14.0（上一行全部 + PyTorch CUDA 后端真机验证：torch 2.9.1+cu126，Go 池 2.259s / Python 保底 2.238s，幂等复跑 0 提交；GPU 测试扩到 5 条；全量验证见 `docs/verification.md`）
 > 优化：v0.13.0（上一行全部 + CuPy GPU worker 真机验证：本机 RTX 3060，Go 池 0.723s / Python 保底 0.704s，6 job×2 workers 0.698s，幂等复跑 0 提交；详见 `docs/gpu_verification.md`）
 > 优化：v0.12.0（上一行全部 + 故障注入与恢复（state.json 丢失从 journal 重放已完成步骤、写失败 fail-fast、worker 崩溃风暴、kill Go 续跑 native daemon）+ 长稳浸泡补充（12 分钟主 + 2 分钟 chaos）；吞吐/基准数字沿用 v0.10.0 实测），见 `docs/hybrid.md`、`docs/security.md`）
@@ -140,6 +141,7 @@
 | 200 × primes(1000) 常驻 daemon，w=1 / w=4 | — | **0.160s / 0.127s** | 热池复用：**18.6× / 8.3×** |
 | `examples/gpu_worker_demo.py --device cuda --backend cupy`（CuPy，2 jobs，本机 RTX 3060） | — | **Go 池 0.794s / Python 保底 0.742s**；幂等复跑提交 0；6 job×2 workers 0.698s | **GPU 真机已验证**（结果与 CPU 公式一致；含 CuPy 导入/启动/NVRTC 首次编译；见 gpu_verification.md） |
 | `examples/gpu_worker_demo.py --device cuda --backend torch`（PyTorch CUDA，2 jobs，本机 RTX 3060） | — | **Go 池 2.259s / Python 保底 2.238s**；幂等复跑提交 0 | **GPU 真机已验证**（torch 2.9.1+cu126；结果与 CPU 公式一致） |
+| `examples/cuda_worker_demo.py`（CUDA C++，2 jobs，Docker Linux + RTX 3060） | — | **Python 保底 0.546s / Go 池 0.492s**；幂等复跑提交 0 | **GPU 真机已验证**（nvcc 12.4.131；`backend=cuda-cpp`；结果与 CPU 公式一致） |
 | `examples/gpu_worker_demo.py --device cpu`（PyTorch CPU，2 jobs） | — | Go 池 3.226s（含 torch 导入与 worker 启动）；幂等复跑提交 0 | 无 GPU 协议 smoke；PyTorch CUDA 路径已在 GPU venv 验证（2.259s / 2.238s） |
 
 > 结论：内置轻量算子用 Go 原生最省（无子进程）；行业重活/GPU 用 native worker（C++/CUDA/GPU 同一 argv → 一行 JSON 契约）。worker 是受信代码，参数校验/白名单由注册的 `normalize` 负责。
@@ -250,6 +252,9 @@ python benchmarks/hybrid_cpp_fuzz.py --bin hybrid/bin/cpu_worker --iterations 20
 python examples/gpu_worker_demo.py --device cuda --backend cupy
 # PyTorch CUDA（需 CUDA 版 torch + GPU）
 python examples/gpu_worker_demo.py --device cuda --backend torch
+# CUDA C++ 参考 worker（需 nvcc + GPU）
+nvcc -O2 -std=c++17 -arch=sm_86 -o hybrid/bin/cuda_worker hybrid/cpp/cuda_worker.cu
+python examples/cuda_worker_demo.py --bin hybrid/bin/cuda_worker
 # 无 GPU 时的协议 smoke（PyTorch CPU 版）
 python examples/gpu_worker_demo.py --device cpu --backend torch
 # GPU 自动化测试（5 条；缺 CuPy / CUDA torch 时各自 skip）
