@@ -172,6 +172,7 @@ class RunStore:
     def __init__(self, root, fsync=True):
         self.root = Path(root)
         self.state_path = self.root / "state.json"
+        self.backup_path = self.root / "state.json.bak"
         self.events_path = self.root / "events.jsonl"
         self.steps_log_path = self.root / "steps.jsonl"
         self.fsync = bool(fsync)
@@ -419,22 +420,30 @@ class RunStore:
         after = self.steps_log_path.stat().st_size if self.steps_log_path.exists() else 0
         return {"steps": len(entries), "before": before, "after": after, "compacted": True}
 
+    def _read_state_file(self, path):
+        """读取并校验一个状态文件；key_scheme=2 时用 journal 重放出的步骤覆盖 steps。"""
+        st = TaskState.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        if st.key_scheme == 2:
+            st.steps = self._replay_steps()
+        return st
+
     def load(self):
         """恢复 TaskState。
 
         - state.json 合法：读取任务级字段；key_scheme=2 时用 steps.jsonl 重放出的步骤覆盖 steps。
-        - state.json 缺失/损坏/类型非法：尝试从 journal 重放（只恢复步骤；任务级字段不恢复）。
-        - 既无合法 state 也无有效 journal 行：返回 None（Runner 当作新任务）。
+        - state.json 缺失/损坏/类型非法：尝试 state.json.bak（最近成功保存的副本）恢复任务级字段，
+          并同样以 journal 覆盖 steps。
+        - 两者皆不可用：退回只从 journal 重放（只恢复步骤；任务级字段不恢复）。
+        - 既无合法 state/备份 也无有效 journal 行：返回 None（Runner 当作新任务）。
         """
-        if not self.state_path.exists():
-            return self._load_from_journal()
-        try:
-            st = TaskState.from_dict(json.loads(self.state_path.read_text(encoding="utf-8")))
-            if st.key_scheme == 2:
-                st.steps = self._replay_steps()
-            return st
-        except Exception:  # noqa: BLE001  state.json 坏了/被截断：尽量从 journal 恢复已完成步骤
-            return self._load_from_journal()
+        for path in (self.state_path, self.backup_path):
+            if not path.exists():
+                continue
+            try:
+                return self._read_state_file(path)
+            except Exception:  # noqa: BLE001  坏文件继续尝试下一份副本/journal
+                continue
+        return self._load_from_journal()
 
     def _load_from_journal(self):
         """state.json 缺失/损坏时的兜底：从 steps.jsonl 重放出已完成步骤。
@@ -461,15 +470,16 @@ class RunStore:
         """保存任务级状态。
 
         key_scheme=2：先把未落 journal 的步骤补写 journal，再把 tokens/cost_si 从步骤汇总后
-        原子写 state.json（只含任务级字段，不含步骤 data）。写失败抛 OSError。
-        key_scheme=1：保持旧格式（state.json 内联 steps）以兼容旧任务。
+        原子写 state.json（只含任务级字段，不含步骤 data），成功后同步原子写同内容到 state.json.bak。
+        写失败（state 或备份）抛 OSError。
+        key_scheme=1：保持旧格式（state.json 内联 steps）以兼容旧任务，同样更新 state.json.bak。
         """
         state.updated = time.time()
         if getattr(state, "key_scheme", 1) != 2:
             # 旧任务（key_scheme=1）保持原格式：内联数据、旧 key 算法，升级不强制重跑
-            _atomic_write_text(self.state_path,
-                               json.dumps(state.to_dict(), ensure_ascii=False, indent=2),
-                               fsync=self.fsync)
+            text = json.dumps(state.to_dict(), ensure_ascii=False, indent=2)
+            _atomic_write_text(self.state_path, text, fsync=self.fsync)
+            _atomic_write_text(self.backup_path, text, fsync=self.fsync)
             return
         # scheme=2 的步骤真源是 journal/内存；state.json 里的 tokens/cost_si 只是任务级汇总，
         # 每次写盘时从步骤重新合计，避免出现「步骤已记账、state 仍是 0/旧值」。
@@ -487,9 +497,9 @@ class RunStore:
             "tokens": state.tokens, "cost_si": state.cost_si, "error": state.error,
             "created": state.created, "updated": state.updated, "key_scheme": 2,
         }
-        _atomic_write_text(self.state_path,
-                           json.dumps(payload, ensure_ascii=False, indent=2),
-                           fsync=self.fsync)
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        _atomic_write_text(self.state_path, text, fsync=self.fsync)
+        _atomic_write_text(self.backup_path, text, fsync=self.fsync)
 
     def event(self, kind: str, **fields):
         """追加一条事件到 events.jsonl（只 flush，不 fsync；线程内用 _io_lock 串行化）。"""

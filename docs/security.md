@@ -68,7 +68,7 @@
 | 超时（worker sleep 5s，timeout 150ms） | `ok=false`，`native 超时（150ms）`，进程被杀 | 同左 | `test_native_job_timeout_retry_fallback` / Go `TestRunJobTimeouts` |
 | 缺 argv / 未知 kind / argv 含 NUL / 可执行文件不存在 | `ok=false` 可读错误，调度器不崩 | 同左 | Go `TestRunJobValidation` / `test_native_job_worker_failures_python_engine` |
 | 失败后继续提交合法 job | 正常成功（worker 池不受影响） | 同左 | 同上 |
-| state.json 损坏/删除 | 从 steps.jsonl 重放已完成步骤（按 key 跳过、不重复执行；tokens/cost 从步骤汇总）；无 journal 时当无状态 | 同左 | `test_fault_injection.py::test_corrupt_or_deleted_state_json_recovers_from_journal` |
+| state.json 损坏/删除 | 优先从 state.json.bak 恢复任务级字段并叠加 journal；备份也坏时退回从 steps.jsonl 重放（`status=pending`、任务级字段丢失）；已完成步骤按 key 跳过；无 journal/备份时当无状态 | 同左 | `test_fault_injection.py::test_corrupt_or_deleted_state_json_recovers_from_journal`、`test_runtime.py::test_state_atomic_roundtrip` |
 | journal 坏行 | 半行/非法 UTF-8/坏 JSON/结构不对只跳过该行；已完成不重跑；DONE compact 清掉坏行 | 同左 | `test_fault_injection.py::test_journal_bad_lines_only_skip_bad_rows` |
 | 写失败（journal 只读 / state.json 模拟 ENOSPC） | fail-fast 抛 OSError；旧 state.json 保持完整、锁释放；恢复权限/磁盘后续跑只补未完成步骤（不重跑已完成） | 同左 | `test_fault_injection.py::test_write_failure_fail_fast_then_recover` |
 | worker 崩溃风暴 | 每次 attempt 重起都崩 → retries→fallback（attempts=3、source=fallback、trace 2 次 retry）；后续 kind 正常 | 同左 | `test_fault_injection.py::test_worker_crash_storm_retries_then_fallback` |
@@ -113,7 +113,7 @@
 
 **(i) worker 身份不是安全 MAC**：`version`/二进制指纹/`Step.version` 进入幂等 key 只为让「换实现/换 worker」自动重跑，不防篡改（有 workdir 写权限者可改 journal/cache）；worker 二进制本身应来自可信来源。
 
-**(k) 故障恢复边界**：`state.json` 损坏/缺失时只从 `steps.jsonl` 重放步骤结果（任务级 status/waiting/审批字段不恢复；按 key 跳过依赖 context/步骤定义未变；journal 被清空/全坏时重跑）；`RunStore.load()` 对「无 journal 的坏 state」仍返回 None；写失败（只读/磁盘满/权限）fail-fast 抛 OSError，不自动重试；磁盘满/掉电/权限错误未做长跑故障注入（只读文件写失败、state/journal 损坏、worker 崩溃、kill Go 已测）。
+**(k) 故障恢复边界**：`state.json` 损坏/缺失时优先从 `state.json.bak` 恢复任务级字段并叠加 `steps.jsonl` 重放步骤；备份也不可用时 task 级 status/waiting/审批字段不恢复；`state.json.bak` 与 state 同信任边界（无签名，可伪造，需 workdir 私有）；按 key 跳过依赖 context/步骤定义未变；journal 被清空/全坏时重跑；`RunStore.load()` 对「无 journal 且无有效备份的坏 state」仍返回 None；写失败（只读/磁盘满/权限）fail-fast 抛 OSError，不自动重试；磁盘满/掉电/权限错误未做长跑故障注入（只读文件写失败、state/journal 损坏、worker 崩溃、kill Go 已测）。
 
 **(j) CLI / 运行控制不是安全边界**：`python -m taskflow approve` 与 `Runner.approve()` 同语义（无鉴权、持 workdir 单写者锁；有写权限者可直接改 state.json 伪造批准，见 (a)）；`task_timeout`/`budget`/`cancel` 是最佳努力（并行/混血在跑 Python 线程软放弃；顺序模式在步骤间检查；预算不追溯取消在途 job）；`on_event` 回调在 Runner 线程同步执行，回调抛异常被吞并写 trace；CLI 不执行步骤代码。
 

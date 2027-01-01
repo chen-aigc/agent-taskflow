@@ -126,7 +126,7 @@ worker 身份           version 或 worker 二进制 sha256 前 16 位进入 key
 指标与缓存查看        Runner.metrics() 返回 JSON 指标快照；CLI cache-stats 只读查看缓存条目/字节数
 可观测性保留          events_max 自动裁剪 events.jsonl（每 N 条触发，最多约 2×）；trace_max_rows 限制内存 trace.rows 最近 N 条（文件仍完整）
 运维 CLI              inspect（只读）/ approve（持锁写批准+approved_by；非 waiting 返回 1）/ reject（持锁拒绝 waiting→failed；非 waiting 返回 1）/ cancel（运行中写 .cancel；waiting/paused 直接 failed；未运行返回 1）/ pause（运行中写 .pause；已 paused 返回 0）/ resume（paused→running）/ list（只读扫描 runs 目录）/ cache-stats（只读）/ gc（默认预览；--apply 删除符合状态/年龄的旧任务，busy 跳过）/ events --tail/--follow / trim-events / compact；错误目录返回码 2
-故障恢复              state.json 损坏/删除 → 从 steps.jsonl 重放已完成步骤并按 key 跳过（不重复执行/扣费）；journal 坏行/半行/非法 UTF-8 跳过；写失败 fail-fast 抛 OSError；崩溃 worker 重起；kill Go 后新调度器续跑 native daemon 作业
+故障恢复              state.json 损坏/删除 → 优先从 state.json.bak 恢复任务级字段并叠加 journal；备份也坏 → 从 steps.jsonl 重放步骤（任务级丢失）；按 key 跳过已完成（不重复执行/扣费）；journal 坏行/半行/非法 UTF-8 跳过；写失败 fail-fast 抛 OSError；崩溃 worker 重起；kill Go 后新调度器续跑 native daemon 作业
 daemon 热池          ok=false 后复用；超时/坏 JSON/崩溃/洪泛丢弃重起；4 并发各占一个 worker；启动超时/坏 ready → 失败；进程树回收（Windows taskkill /T /F，POSIX 进程组）
 Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间占在途名额）→ fallback → failed；queued 步不再提交
 坏编码/代理项       journal/events/cache 非法 UTF-8 行只跳过；步骤名/needs/task_id/context 含未配对代理项初始化即 ValueError
@@ -142,7 +142,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 4,463 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 4,473 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
 
@@ -160,7 +160,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 · Step.version 是主动失效：不升 version 时改实现仍会命中旧结果/缓存；默认 key 与旧版一致
 · workdir 状态/审批/journal/缓存无签名：有写权限者可伪造 approval/结果/缓存，或预置硬链接写穿 journal；POSIX 删除 .lock 可绕过单写者锁（Linux CI 实测）；防护靠目录 ACL/私有 workdir
 · fsync=False 掉电可能丢尾部（进程被杀可恢复）；events 默认不自动裁剪（可用 Runner(events_max=...) 或 trim_events）；cache 默认无上限；`gc` 默认只预览，`--apply` 删除不可恢复（只针对指定状态且超过年龄的已结束任务，busy/unreadable 跳过）
-· 故障恢复边界：`state.json` 丢失时从 journal 重放（task_id/status/waiting/审批状态等任务级字段以 Runner 参数/当前状态为准；fencing 依赖 key 匹配，改了 context/步骤定义会按新 key 重跑）；journal 被整体删除/损坏到无有效行时只能重跑；写失败（磁盘满/权限）fail-fast 抛 `OSError`，不保证自动重试；`RunStore.load()` 对无 journal 的坏 state 仍返回 None（上层重新开始）。
+· 故障恢复边界：`state.json` 丢失/损坏时优先从 `state.json.bak` 恢复任务级字段（task_id/status/waiting/审批状态）并叠加 journal；仅当备份也不可用时才退回 journal-only（任务级字段丢失，以 Runner 参数/当前状态为准）；`state.json.bak` 与 state 同信任边界（无签名，可伪造）；fencing 依赖 key 匹配，改了 context/步骤定义会按新 key 重跑；journal 被整体删除/损坏到无有效行时只能重跑；写失败（磁盘满/权限）fail-fast 抛 `OSError`，不保证自动重试；`RunStore.load()` 对无 journal 的坏 state 且无备份时仍返回 None（上层重新开始）。
 · 大结果内联 journal/内存（GB 级存路径）；10 万步 RSS 约 162MB（含 trace.rows）；trace_max_rows 可限制内存轨迹；超大步骤名 >8MB 让 Go scanner 退出（fail-closed）
 · 仍可用的健壮性：job 字段白名单/范围校验/分发再校验、步骤名协议转义、畸形协议/非 JSON 结果/EOF fail-closed、坏 UTF-8 行跳过、孤立代理项拒绝
 ```

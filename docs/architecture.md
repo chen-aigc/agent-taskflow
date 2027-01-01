@@ -177,9 +177,9 @@ running --pause 请求（在途收尾后）--> paused --resume 或直接 run()--
 | 场景 | 行为 |
 |---|---|
 | 进程在步骤之间崩溃 | 已完成步骤在 `steps.jsonl`；重启后 `Runner` 从磁盘加载，已完成且 key 一致则跳过，未完成/在跑步骤重跑（最多一次） |
-| `state.json` 被截断/损坏/删除 | 从 `steps.jsonl` 重放步骤结果，构造 `key_scheme=2`、`status=pending` 的状态；已完成步骤按 key 跳过；任务级字段（status/waiting/approval）不恢复 |
+| `state.json` 被截断/损坏/删除 | 先尝试 `state.json.bak`（最近成功保存副本）恢复任务级字段，并叠加 `steps.jsonl` 重放的步骤；已完成步骤按 key 跳过；仅当备份也不可用时才退回 journal-only（`key_scheme=2`、`status=pending`，任务级字段不恢复） |
 | `steps.jsonl` 尾部半行/坏行/非法 UTF-8 | 重放时只跳过坏行；已成功步骤保留 |
-| `state.json` 原子写 | 写临时文件、可选 fsync、`os.replace`；不会出现半写 state |
+| `state.json` 原子写 | 写临时文件、可选 fsync、`os.replace`；写成功后同步原子写 `state.json.bak`；不会出现半写 state；备份写失败 fail-fast |
 | journal 追加写失败（只读/磁盘满/权限） | 抛 `OSError`，fail-fast，不静默写坏；恢复权限后重新 run 只补未完成步骤 |
 | worker 崩溃/非 JSON/输出超限/超时 | 当前 job 失败，进入 retry → fallback → failed；daemon/oneshot worker 被丢弃/重起，不影响其他 kind |
 | Go 调度器意外退出 | 在途 job 失败、停止提交；任务 failed，error 提示 Go 调度器意外退出；新调度器 + 同 workdir 可恢复 |

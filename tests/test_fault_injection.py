@@ -58,6 +58,9 @@ def test_corrupt_or_deleted_state_json_recovers_from_journal(tmp_path):
 
     # state.json 被截断/写坏
     (wd / "state.json").write_text("{ this is not json", encoding="utf-8")
+    from taskflow import RunStore
+    loaded_bad = RunStore(wd).load()
+    assert loaded_bad is not None and loaded_bad.task_id == "task" and loaded_bad.status == STATUS_DONE
     calls.clear()
     st2 = Runner([_mk("a", calls), _mk("b", calls), _mk("c", calls)], wd, fsync=False).run()
     assert st2.status == STATUS_DONE

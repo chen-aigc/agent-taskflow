@@ -58,7 +58,7 @@
 ### 快速档 `fsync=False` 的一致性边界（已实测）
 
 - **进程被 kill**（段错误/任务管理器结束，OS 页缓存还在）：`steps.jsonl` 已写行 / `state.json` 原子替换都在；kill 测试两次（0.4s / 1.0s）恢复后 30/30 步齐全，只是**正在执行的那一步重跑一次**（at-least-once，与 fsync=True 一致）。
-- **掉电 / OS 崩溃**：页缓存里未刷盘的数据可能丢失；`state.json` 若未刷盘可能损坏 → `RunStore.load()` 当没有状态，从第 0 步重跑（journal 半行/坏行跳过）；不会把数据写坏，但会多花重跑的钱。要求掉电零重复就保持默认 `fsync=True`。
+- **掉电 / OS 崩溃**：页缓存里未刷盘的数据可能丢失；`state.json` 若未刷盘可能损坏 → `RunStore.load()` 先尝试 `state.json.bak`，再退回 journal；备份也缺失/损坏时只剩步骤结果（任务级字段丢失，从第 0 步重扫跳过已完成）；journal 半行/坏行跳过；不会把数据写坏，但会多花重跑的钱。要求掉电零重复就保持默认 `fsync=True`。
 - `compact` 重写 journal 也遵守 `fsync` 选项；`fsync=False` 时同样建议任务 DONE 后再归档备份。
 
 ## 四、收尾压缩效果（200 步 × 1KB，改 context 反复重跑）

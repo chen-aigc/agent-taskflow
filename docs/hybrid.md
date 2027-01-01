@@ -326,7 +326,7 @@ python benchmarks/hybrid_race_check.py --go-bin /tmp/go_scheduler_race --rounds 
 - **常驻 worker 边界**：worker 内一个 job 串行处理（批处理由 worker 自己做）；热池按 (spawn, env, max_output) 分组、不跨 env 复用；`ok:false` 复用、超时/崩溃/坏响应/洪泛丢弃重起；空闲 worker 数 ≤ `workers`；不保证杀故意 detached 的孙进程；**不强制** CPU/内存/磁盘配额；**CuPy、PyTorch CUDA 与 CUDA C++ 三个 GPU 后端均已在本机真机验证**（RTX 3060；见 [gpu_verification.md](gpu_verification.md) 与 [verification.md](verification.md)），**ASan/UBSan 已用 Docker Linux g++ 14.2 验证**；Windows 原生 nvcc/MSVC 未安装；`--device cpu` smoke 仍通过。
 - **Python 保底**：内置算子受 GIL 限制（性能见八）；native worker 在保底里是子进程/热池，可并行；在进程内执行内置算子、无跨进程隔离；回退只影响执行引擎与内置 `source` 前缀（`python:*`），不影响 key/结果/恢复语义。
 - 超时：Go 内置 job 硬超时（检查 context，无孤儿进程）；native 到点杀进程树（尽力而为，见七）；Python 步骤软超时（线程不能强杀）。**任务级** `task_timeout`/`run(timeout=)`：并行/混血在跑 Python 线程软放弃；顺序模式只在步骤间检查；job 取消后结果 `已取消`；预算超限不追溯取消在途 job；on_event 回调同步执行（耗时会拖慢调度，异常被吞只写 trace）；CLI approve 无鉴权（与 Runner.approve 同信任边界）。
-- 持久化：默认 `fsync=True` 掉电安全（较慢），`fsync=False` 快速档掉电可能丢尾部；单写者锁（`lock_timeout` 仅重试），POSIX 删除 `.lock` 可绕过；状态/缓存无签名；workdir 必须私有；`state.json` 损坏/删除时从 `steps.jsonl` 重放已完成步骤（按 key 跳过；任务级字段依赖 Runner 参数），无有效 journal 行时只能重跑；写失败（只读/磁盘满/权限）fail-fast 抛 `OSError`，恢复后只补未完成步骤。
+- 持久化：默认 `fsync=True` 掉电安全（较慢），`fsync=False` 快速档掉电可能丢尾部；单写者锁（`lock_timeout` 仅重试），POSIX 删除 `.lock` 可绕过；状态/缓存无签名；workdir 必须私有；`state.json` 损坏/删除时优先从 `state.json.bak` 恢复任务级字段并叠加 `steps.jsonl` 重放已完成步骤（按 key 跳过）；备份也不可用时才退回 journal-only（任务级字段依赖 Runner 参数）；无有效 journal 行时只能重跑；写失败（只读/磁盘满/权限）fail-fast 抛 `OSError`，恢复后只补未完成步骤。
 - 大结果内联 journal/内存（GB 级请存路径）；默认 `prior` 取全部前序（用 `needs` 限制）；10 万步 RSS 约 162MB（含 trace.rows）；超大步骤名（>8MB）会让 Go scanner 退出（fail-closed）。
 - Python 侧仍纯标准库；Go 组件需 Go 1.21+ 构建（本机 1.23.4）；C++ 参考 worker 需 g++（无 g++ 自动跳过）；macOS 由 CI 覆盖（无本地实测）；12 分钟主 + 2 分钟 chaos 的 soak 不放进每次 push 的 CI（本地/夜间跑）；不装 Go 也能用（自动 Python 保底）。
 
@@ -345,7 +345,7 @@ src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normal
 src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 318 行）
 src/taskflow/py_scheduler.py      PyScheduler（约 738 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
 src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event（约 1,605 行）
-src/taskflow/state.py             状态/journal + journal 兜底恢复（约 557 行）
+src/taskflow/state.py             状态/journal + journal 兜底恢复 + state.json.bak（约 567 行）
 src/taskflow/cli.py               运维 CLI（约 634 行；inspect/approve/reject/cancel/pause/resume/list/cache-stats/gc/events/trim-events/compact）
 src/taskflow/__main__.py          `python -m taskflow` 入口（8 行）
 examples/hybrid_demo.py           Go 原生内置 job 演示

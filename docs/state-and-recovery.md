@@ -7,6 +7,7 @@
 ```text
 <workdir>/
 ├── state.json      # 任务级状态（原子替换写）
+├── state.json.bak  # 最近成功保存的状态副本（state.json 损坏/缺失时优先恢复任务级字段）
 ├── steps.jsonl     # 步骤结果 journal（追加写；key_scheme=2）
 ├── events.jsonl    # 运行事件（追加写；flush，不保证 fsync）
 ├── .lock           # 单写者锁文件（OS 文件锁；文件可能保留，锁只在运行期持有）
@@ -158,17 +159,18 @@
 
 `RunStore.load()`：
 
-1. `state.json` 不存在：尝试 `_load_from_journal()`；无有效 journal 行则返回 `None`（Runner 视为新任务）。
-2. `state.json` 存在且合法：
-   - `key_scheme == 2` → 解析 state 后调用 `_replay_steps()`，用 journal 覆盖 `st.steps`（journal 是步骤结果真实来源）。
+1. 依次尝试 `state.json` → `state.json.bak`（最近成功保存的副本）：
+   - 文件存在且合法：读取任务级字段；`key_scheme == 2` 时调用 `_replay_steps()` 用 journal 覆盖 `st.steps`（journal 是步骤结果真实来源）。
    - `key_scheme == 1` → 使用 state 内联 steps；不重放 journal。
-3. `state.json` 解析失败/字段类型错误：尝试 `_load_from_journal()`；无有效 journal 行则返回 `None`。
-4. `_load_from_journal()`：按二进制逐行读 `steps.jsonl`，逐行 UTF-8 解码、JSON 解析；非法/半行/结构不符只跳过该行；同名步骤后行覆盖前行；返回 `TaskState(task_id="", steps=..., key_scheme=2)`，`status` 默认 `pending`，并从步骤汇总 tokens/cost_si（仅展示）。
-5. Runner 拿到恢复状态后：补 `task_id`（若空）；`run()` 从 0 重扫；每个步骤重新计算 key，`prev.ok and prev.key == key` 则跳过，否则执行；依赖步骤结果按 `needs` 从已恢复 steps 中取。
+   - 文件缺失/解析失败/字段类型错误：继续尝试下一份副本（损坏文件不抛异常）。
+2. 两份都不可用时尝试 `_load_from_journal()`；无有效 journal 行则返回 `None`（Runner 视为新任务）。
+3. `_load_from_journal()`：按二进制逐行读 `steps.jsonl`，逐行 UTF-8 解码、JSON 解析；非法/半行/结构不符只跳过该行；同名步骤后行覆盖前行；返回 `TaskState(task_id="", steps=..., key_scheme=2)`，`status` 默认 `pending`，并从步骤汇总 tokens/cost_si（仅展示）。
+4. Runner 拿到恢复状态后：补 `task_id`（若空）；`run()` 从 0 重扫；每个步骤重新计算 key，`prev.ok and prev.key == key` 则跳过，否则执行；依赖步骤结果按 `needs` 从已恢复 steps 中取。
 
 恢复时的语义边界：
 
-- 丢失/损坏的 `state.json` 只恢复**步骤结果**；`status`、`waiting_step`、`approved_step`、`waiting_input`、`task_id` 等任务级字段不恢复（Runner 参数/当前调用补回 task_id；审批状态需重新建立）。
+- `state.json` 损坏/缺失时优先从 `state.json.bak` 恢复任务级字段（`status`、`waiting_step`、`approved_step`、`waiting_input`、`task_id`），并叠加 journal 步骤；只有备份也缺失/损坏时才退回 journal-only（此时只恢复步骤结果，任务级字段不恢复，审批状态需重新建立）。
+- 若想有意清空任务状态重新开始，需同时删除 `state.json`、`state.json.bak`（并视需要清理 `steps.jsonl`）。`state.json.bak` 与 state 同信任边界（无签名）。
 - 恢复依赖步骤定义/context/worker 身份未变；若 key 变化（例如修改 context、步骤函数对应的 `Step.version`、job 规格、worker 版本），该步骤会按新 key 重跑。
 - journal 被整体删除/清空/所有行都坏：等价于没有已完成步骤，需要重跑。
 - in-flight 步骤没有 journal 行；崩溃后最多重跑这一次（若步骤有外部副作用，应自行做幂等/去重）。
@@ -176,10 +178,11 @@
 
 ## 6. 压缩与维护
 
+- **状态副本**：`RunStore.save()` 在 `state.json` 写成功后，同步原子写同内容到 `state.json.bak`；备份写失败也 fail-fast 抛 `OSError`（`state.json` 仍是新的有效文件）。
 - **DONE 自动 compact**：任务完成时 Runner 调 `store.compact()`（按 journal 最后一行去重，原子重写 `steps.jsonl`）；只压缩 journal，不动 `state.json` / `events.jsonl`。若每步本来只有一行，跳过重写（`compacted=False`）。
 - 手动 compact：`python -m taskflow compact <workdir>` 或 `RunStore(workdir).compact(state)`；单写者前提下使用。
 - `trim_events(keep_last=N)` / CLI `trim-events --keep N`：只保留最近 N 条事件，原子重写。
-- 备份/迁移：复制 workdir（state.json + steps.jsonl ± 可选 cache/trace）即可；不要同时运行两个 Runner 复制同一个正在写入的目录。
+- 备份/迁移：复制 workdir（state.json + state.json.bak + steps.jsonl ± 可选 cache/trace）即可；不要同时运行两个 Runner 复制同一个正在写入的目录。
 - 清理旧任务：`python -m taskflow gc <runs_dir> --older-than-days N [--status done,failed]` 默认只预览候选；加 `--apply` 才删除符合状态与年龄（按 state.updated）的任务目录。逐目录尝试锁，busy/unreadable 跳过；删除不可恢复，建议先确认预览或保留备份。
 - 版本兼容：`key_scheme=1` 旧任务保持旧格式；新任务默认 `2`。修改步骤/任务规格前请评估 key 变化与重跑成本。
 

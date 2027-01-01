@@ -31,14 +31,26 @@ def test_state_atomic_roundtrip(tmp_path):
     st = TaskState(task_id="t1", status=STATUS_RUNNING, cursor=2)
     st.steps["a"] = {"ok": True, "data": {"x": 1}}
     store.save(st)
+    assert store.backup_path.is_file(), "成功保存后应生成 state.json.bak"
     loaded = store.load()
     assert loaded.task_id == "t1"
     assert loaded.steps["a"]["data"] == {"x": 1}
-    # 坏 state.json 不应抛异常：从 steps.jsonl journal 恢复已完成步骤（不丢结果）
+    # 坏 state.json：优先从 state.json.bak 恢复任务级字段，并叠加 journal 步骤
     store.state_path.write_text("{broken", encoding="utf-8")
     recovered = store.load()
     assert recovered is not None and recovered.key_scheme == 2
     assert recovered.steps["a"]["data"] == {"x": 1}
+    assert recovered.task_id == "t1" and recovered.status == STATUS_RUNNING and recovered.cursor == 2
+    # state.json 被删除：仍从备份恢复任务级字段
+    store.state_path.unlink()
+    recovered_backup = store.load()
+    assert recovered_backup.task_id == "t1" and recovered_backup.status == STATUS_RUNNING
+    assert recovered_backup.steps["a"]["data"] == {"x": 1}
+    # state.json 与备份都损坏：退回 journal-only（任务级字段丢失，步骤仍恢复）
+    store.backup_path.write_text("{broken", encoding="utf-8")
+    recovered_journal = store.load()
+    assert recovered_journal is not None and recovered_journal.task_id == "" and recovered_journal.status == "pending"
+    assert recovered_journal.steps["a"]["data"] == {"x": 1}
     # 没有 journal 时坏 state 才当作没有状态（见 test_state_wrong_types_do_not_crash_runner 第一轮）
     # journal 条目结构合法但成本字段类型损坏：汇总按 0 跳过，不让任务收尾/预算/CLI 崩掉
     bad_wd = tmp_path / "w_bad_tokens"
@@ -168,11 +180,12 @@ def test_runner_human_in_the_loop(tmp_path):
         holder.store.release_lock()
     assert Runner([Step("confirm", needs_approval)], busy_dir).approve("同意") is True
 
-    # 磁盘状态被删除/清空后，不能凭内存里的旧 waiting 状态批准并重建 state.json
+    # 磁盘状态（state.json 与备份）被删除/清空后，不能凭内存里的旧 waiting 状态批准并重建 state.json
     gone_dir = tmp_path / "gone_approve"
     gone_runner = Runner([Step("confirm", needs_approval)], gone_dir)
     assert gone_runner.run().status == STATUS_WAITING
     (gone_dir / "state.json").unlink()
+    (gone_dir / "state.json.bak").unlink()
     assert gone_runner.approve("同意") is False
     assert not (gone_dir / "state.json").exists()
 

@@ -142,6 +142,7 @@ with GoScheduler(go_bin, workers=4) as sched:
 ```text
 <workdir>/
 ├── state.json      # 任务级小字段；原子写（临时文件 + os.replace）
+├── state.json.bak  # 最近成功保存的状态副本（state.json 损坏/缺失时优先恢复任务级字段）
 ├── steps.jsonl     # 步骤结果 journal；追加写，每步一行
 ├── events.jsonl    # 运行事件；追加写
 ├── .lock           # 单写者锁文件（OS 锁只在运行期间持有；文件可能保留）
