@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
-"""taskflow 运维 CLI：inspect / approve / cancel / list / cache-stats / gc / events / trim-events / compact。
+"""taskflow 运维 CLI：inspect / approve / cancel / pause / resume / list / cache-stats / gc / events / trim-events / compact。
 
 只读写 workdir 的状态/事件文件，不执行步骤（步骤函数在用户脚本里；继续执行用你自己的脚本再 run()）。
 用法：
     python -m taskflow inspect runs/task-1 [--json]
     python -m taskflow approve runs/task-1 --note "可以"
     python -m taskflow cancel runs/task-1 --note "不要了"
+    python -m taskflow pause runs/task-1 --note "暂停一下"
+    python -m taskflow resume runs/task-1
     python -m taskflow list runs/
     python -m taskflow cache-stats runs/task-1/cache.jsonl [--json]
     python -m taskflow gc runs/ --older-than-days 7 [--status done,failed] [--apply]
@@ -25,7 +27,9 @@ import time
 from pathlib import Path
 
 from .cache import Cache
-from .state import STATUS_DONE, STATUS_FAILED, STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING, RunStore
+from .state import (
+    STATUS_DONE, STATUS_FAILED, STATUS_PAUSED, STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING, RunStore,
+)
 
 
 def _err(msg):
@@ -166,9 +170,10 @@ def cmd_cancel(args):
         if st is None:
             _err("state.json 不存在或无法解析：%s" % wd)
             return 2
-        if st.status != STATUS_WAITING:
-            print("任务未在运行或等待（当前 %s），无需 cancel" % st.status)
+        if st.status not in (STATUS_WAITING, STATUS_PAUSED):
+            print("任务未在运行、等待或暂停（当前 %s），无需 cancel" % st.status)
             return 1
+        was_paused = st.status == STATUS_PAUSED
         step_name = st.waiting_step
         st.status = "failed"
         st.error = "任务已取消" + ("：" + args.note if args.note else "")
@@ -178,7 +183,69 @@ def cmd_cancel(args):
         store.save(st)
         store.event("cancelled", task=st.task_id, step=step_name, note=args.note)
         store.event("failed", task=st.task_id, error=st.error)
-        print("已取消等待中的任务（步骤 %s）" % step_name)
+        if was_paused:
+            print("已取消已暂停的任务")
+        else:
+            print("已取消等待中的任务（步骤 %s）" % step_name)
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_pause(args):
+    """pause：运行中任务写 .pause 请求；已暂停返回 0；未运行/等待返回 1。"""
+    try:
+        wd = _need_workdir(args.workdir)
+    except FileNotFoundError as exc:
+        _err(str(exc))
+        return 2
+    store = RunStore(wd)
+    try:
+        try:
+            store.acquire_lock(0.0)
+        except RuntimeError:
+            store.request_pause(args.note)
+            print("已向运行中的任务发出暂停请求（note=%r）；Runner 会停止提交新步骤，在途步骤收尾后置为 paused" % args.note)
+            return 0
+        st = store.load()
+        if st is None:
+            _err("state.json 不存在或无法解析：%s" % wd)
+            return 2
+        if st.status == STATUS_PAUSED:
+            print("任务已处于 paused 状态")
+            return 0
+        print("任务未在运行（当前 %s），无需 pause" % st.status)
+        return 1
+    finally:
+        store.close()
+
+
+def cmd_resume(args):
+    """resume：把 paused 任务的状态改回 running（不执行步骤；用脚本再 run() 续跑）。"""
+    try:
+        wd = _need_workdir(args.workdir)
+    except FileNotFoundError as exc:
+        _err(str(exc))
+        return 2
+    store = RunStore(wd)
+    try:
+        try:
+            store.acquire_lock(0.0)
+        except RuntimeError as exc:
+            _err("workdir 正被另一个 Runner 占用：%s" % exc)
+            return 3
+        st = store.load()
+        if st is None:
+            _err("state.json 不存在或无法解析：%s" % wd)
+            return 2
+        if st.status != STATUS_PAUSED:
+            print("任务不在 paused 状态（当前 %s），无需 resume" % st.status)
+            return 1
+        st.status = STATUS_RUNNING
+        st.error = ""
+        store.save(st)
+        store.event("resumed", task=st.task_id)
+        print("已恢复任务（running）；用你的脚本再 run() 继续")
         return 0
     finally:
         store.close()
@@ -271,7 +338,7 @@ def cmd_gc(args):
     if older < 0:
         _err("older-than-days 必须是非负数：%r" % (args.older_than_days,))
         return 2
-    valid_statuses = (STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING, STATUS_DONE, STATUS_FAILED)
+    valid_statuses = (STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING, STATUS_PAUSED, STATUS_DONE, STATUS_FAILED)
     statuses = [s.strip() for s in str(args.status).split(",") if s.strip()]
     if not statuses or any(s not in valid_statuses for s in statuses):
         _err("--status 必须是逗号分隔的状态（%s）：%r" % ("/".join(valid_statuses), args.status))
@@ -456,7 +523,7 @@ def cmd_compact(args):
 
 def build_parser():
     """构建 argparse 子命令解析器。"""
-    ap = argparse.ArgumentParser(prog="taskflow", description="taskflow 运维 CLI（inspect / approve / cancel / list / cache-stats / gc / events / trim-events / compact）")
+    ap = argparse.ArgumentParser(prog="taskflow", description="taskflow 运维 CLI（inspect / approve / cancel / pause / resume / list / cache-stats / gc / events / trim-events / compact）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("inspect", help="查看任务状态、步骤、成本（read-only）")
     p.add_argument("workdir")
@@ -470,6 +537,13 @@ def build_parser():
     p.add_argument("workdir")
     p.add_argument("--note", default="", help="取消原因/备注")
     p.set_defaults(func=cmd_cancel)
+    p = sub.add_parser("pause", help="暂停运行中的任务（写 .pause 请求，在途步骤收尾后置 paused）")
+    p.add_argument("workdir")
+    p.add_argument("--note", default="", help="暂停原因/备注")
+    p.set_defaults(func=cmd_pause)
+    p = sub.add_parser("resume", help="把 paused 任务恢复为 running（再用脚本 run() 续跑）")
+    p.add_argument("workdir")
+    p.set_defaults(func=cmd_resume)
     p = sub.add_parser("list", help="列出 runs 目录下的任务总览（只读）")
     p.add_argument("runs_dir", nargs="?", default=".")
     p.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON")

@@ -11,6 +11,7 @@
 ├── events.jsonl    # 运行事件（追加写；flush，不保证 fsync）
 ├── .lock           # 单写者锁文件（OS 文件锁；文件可能保留，锁只在运行期持有）
 ├── .cancel         # 可选：跨进程取消请求（CLI cancel → Runner 消费后删除）
+├── .pause          # 可选：跨进程暂停请求（CLI pause → Runner 消费后删除）
 ├── <cache>.jsonl   # 可选：Runner(cache_dir=<file>) 指定的动作缓存
 └── <trace>.jsonl   # 可选：Runner(trace_path=<file>) 指定的轨迹
 ```
@@ -43,7 +44,7 @@
 | 字段 | 类型 | 语义 |
 |---|---|---|
 | `task_id` | str | 调用方指定/恢复补回的任务 ID |
-| `status` | enum | `pending` / `running` / `waiting` / `done` / `failed` |
+| `status` | enum | `pending` / `running` / `waiting` / `paused` / `done` / `failed` |
 | `cursor` | int ≥0 | 当前执行游标；`key_scheme=2` 的 `run()` 会从 0 重扫并靠 key 跳过，不依赖它跳过步骤 |
 | `waiting_step` | str | 正在等待人工确认的步骤名 |
 | `approved_step` | str | 最近被批准、尚待执行的步骤名（批准只对该步生效） |
@@ -128,7 +129,7 @@
 ### 轨迹（`trace_path`）
 
 - `Trace(path, max_rows=None)` 可无文件（只保留内存 `rows`）；有路径时 JSONL 追加。`max_rows` 限制内存只保留最近 N 条（文件仍完整；`summary()` 基于保留的 rows）。
-- 事件：`step_ok`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`cancel`、`wait_timeout`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等。
+- 事件：`step_ok`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`cancel`、`paused`、`wait_timeout`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等；CLI `resume` 写 `resumed` 事件。
 - `Trace.summary()` 汇总 events/steps/retries/fallbacks/cache_hits/waits/failures。
 - 轨迹不是恢复依据；`trace.rows` 默认随进程内存增长，长任务可用 `Trace(max_rows=...)` / `Runner(trace_max_rows=...)` 限制，或关闭文件路径/控制步数。
 
@@ -143,7 +144,15 @@
 - 由 `python -m taskflow cancel <workdir> [--note ...]` 或 `RunStore.request_cancel(note)` 原子写入；
   Runner 在 `run()` 开始时清除旧标记，并在顺序步骤间、并行调度循环（≤50ms 轮询）与混血事件循环（≤50ms 轮询）检查。
 - 检测到请求后：状态置 `failed`，`error="任务已取消[：note]"`，清空审批字段；并行/混血软放弃在跑 Python 线程、取消在途 job（与任务超时同一套收尾），已完成步骤保留；消费后删除 `.cancel`。
-- CLI `cancel` 若拿到锁则直接取消 `waiting` 任务（状态置 `failed` 并写事件），否则对运行中任务写请求；任务未运行且非 waiting 返回 1。取消是协作/尽力而为，不能强杀 Python 步骤；顺序模式只能在当前步结束后停止。
+- CLI `cancel` 若拿到锁则直接取消 `waiting` 或 `paused` 任务（状态置 `failed` 并写事件），否则对运行中任务写请求；任务未运行且非 waiting/paused 返回 1。取消是协作/尽力而为，不能强杀 Python 步骤；顺序模式只能在当前步结束后停止。
+
+### `.pause`（跨进程暂停请求）
+
+- 由 `python -m taskflow pause <workdir> [--note ...]` 或 `RunStore.request_pause(note)` 原子写入；Runner 在 `run()` 开始时清除旧标记，并在顺序步骤间、并行调度循环与混血事件循环（≤50ms 轮询）检查。
+- 检测到请求后：不再提交新步骤/新 job；顺序模式在当前步结束后、并行/混血在已提交的在途步骤/在途 job 收尾后，把状态置 `paused`（`error=""`），写 `paused` 事件 + trace `paused`（带 `note`），消费后删除 `.pause`；已完成步骤保留，审批字段保留。
+- 若在等待在途期间出现失败或步骤返回 WAITING，则 `failed`/`waiting` 优先于 `paused`。`cancel` 优先于 `pause`。
+- 恢复：`python -m taskflow resume <workdir>` 把 `paused` 改回 `running` 并写 `resumed` 事件（不执行步骤）；之后脚本 `run()` 从 0 重扫（scheme=2 按 key 跳过已完成）或旧 scheme=1 从 cursor 继续；`paused` 状态直接 `run()` 也能续跑。
+- CLI `pause` 拿到锁时：已 paused 返回 0；未运行/等待返回 1；锁被占用则写请求返回 0。
 
 ## 5. 恢复流程
 
@@ -194,6 +203,6 @@ python scripts/migrate_state_v1_to_v2.py runs/old-task --spec task_spec.py
 ## 7. 与其它模块的交互
 
 - Runner 在状态切换时调用 `store.save()`；每步完成调用 `store.append_step()`；结束时 `store.close()`（关闭 journal/events 句柄并释放锁）。
-- `cli.py` 只读写 workdir 文件，不执行步骤；`inspect`/`list` 只读；`approve`/`cancel`/`trim-events`/`compact` 获取 workdir 锁（`cancel` 遇到占用会写 `.cancel` 请求）。
+- `cli.py` 只读写 workdir 文件，不执行步骤；`inspect`/`list` 只读；`approve`/`cancel`/`pause`/`resume`/`trim-events`/`compact` 获取 workdir 锁（`cancel`/`pause` 遇到占用会写 `.cancel`/`.pause` 请求）。
 - 缓存不参与 `steps.jsonl` 恢复判断；缓存命中只发生在步骤被判定为需要执行后、真正调用 `fn`/job 之前。
 - 任何并发/写入修改（外部脚本直接改 state/journal）都不在支持范围内；违反单写者锁可能导致状态不一致。

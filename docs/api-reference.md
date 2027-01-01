@@ -168,7 +168,7 @@ register_job_kind(
 RunStore(root, fsync=True)
 ```
 
-属性：`root`、`state_path`、`steps_log_path`、`events_path`、`lock_path`、`cancel_path`、`fsync`。
+属性：`root`、`state_path`、`steps_log_path`、`events_path`、`lock_path`、`cancel_path`、`pause_path`、`fsync`。
 
 | 方法 | 行为 |
 |---|---|
@@ -183,6 +183,9 @@ RunStore(root, fsync=True)
 | `request_cancel(note="")` | 原子写 `.cancel` 取消请求（不要求持锁）；返回请求内容 |
 | `cancel_requested() -> str | None` | 读取取消请求的 note；无请求返回 None，坏文件按空 note 请求处理 |
 | `clear_cancel()` | 删除 `.cancel`（幂等） |
+| `request_pause(note="")` | 原子写 `.pause` 暂停请求（不要求持锁）；返回请求内容 |
+| `pause_requested() -> str | None` | 读取暂停请求的 note；无请求返回 None，坏文件按空 note 请求处理 |
+| `clear_pause()` | 删除 `.pause`（幂等） |
 | `close()` | 关闭 journal/events 句柄并释放锁 |
 
 ### `TaskState` / `StepState`
@@ -217,10 +220,12 @@ Trace(path=None, max_rows=None)
 |---|---|
 | `inspect <workdir> [--json]` | 只读查看状态、步骤、成本 |
 | `approve <workdir> --note "..."` | 批准 waiting 步骤（持 workdir 锁）；非 waiting 返回 1 |
-| `cancel <workdir> [--note "..."]` | 运行中任务写 `.cancel` 请求并返回 0；waiting 任务直接置 `failed` 并返回 0；未运行且非 waiting 返回 1；工作目录被其他写者占用且非运行场景不返回 3（运行中写请求即成功） |
+| `cancel <workdir> [--note "..."]` | 运行中任务写 `.cancel` 请求并返回 0；waiting 或 paused 任务直接置 `failed` 并返回 0；未运行且非 waiting/paused 返回 1；工作目录被其他写者占用且非运行场景不返回 3（运行中写请求即成功） |
+| `pause <workdir> [--note "..."]` | 运行中任务写 `.pause` 请求并返回 0（在途收尾后置 `paused`）；已 paused 返回 0；未运行/等待返回 1 |
+| `resume <workdir>` | 把 `paused` 改回 `running` 并写 `resumed` 事件（不执行步骤，之后脚本 `run()` 续跑）；非 paused 返回 1；workdir 被占用返回 3 |
 | `list <runs_dir> [--json]` | 只读扫描目录下的任务子目录，输出 workdir/task_id/status/steps/tokens/cost_si/waiting_step/error；目录不存在返回 2 |
 | `cache-stats <cache_file> [--json]` | 只读加载缓存 JSONL，输出 entries/bytes/max_entries（不修改文件、不写锁）；文件不存在/无法读取返回 2 |
-| `gc <runs_dir> [--older-than-days N] [--status done,failed] [--apply]` | 清理旧任务目录：默认 dry-run 只输出 `candidates`；显式 `--apply` 才删除符合状态与年龄（按 state.updated）的任务目录。逐目录尝试加锁，busy/unreadable/不安全路径跳过并写入 `skipped`；输出 JSON（scanned/candidates/deleted/skipped）；参数错误/目录不存在返回 2 |
+| `gc <runs_dir> [--older-than-days N] [--status done,failed] [--apply]` | 清理旧任务目录：默认 dry-run 只输出 `candidates`；显式 `--apply` 才删除符合状态（可为 paused 等任意合法状态）与年龄（按 state.updated）的任务目录。逐目录尝试加锁，busy/unreadable/不安全路径跳过并写入 `skipped`；输出 JSON（scanned/candidates/deleted/skipped）；参数错误/目录不存在返回 2 |
 | `events <workdir> [--tail N] [--follow]` | 打印/跟踪事件；`--tail 0` 为全部，默认 20 |
 | `trim-events <workdir> --keep N` | 只保留最近 N 条事件（持锁） |
 | `compact <workdir>` | 压缩 `steps.jsonl`（持锁） |

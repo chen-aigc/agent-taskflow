@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from taskflow import Cache, GoScheduler, PyScheduler, RunStore, Runner, Step, StepResult, WAITING
-from taskflow.state import STATUS_DONE, STATUS_FAILED, STATUS_WAITING
+from taskflow.state import STATUS_DONE, STATUS_FAILED, STATUS_PAUSED, STATUS_WAITING
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -231,6 +231,31 @@ def test_task_timeout_sequential_and_parallel(tmp_path):
     assert stc.status == STATUS_FAILED and stc.error.startswith("任务已取消：不要了")
     assert calls == ["slow"] and "s2" not in stc.steps
 
+    # 并行暂停：暂停请求后不再提交新步骤，等已在跑步骤收尾 → paused；再 run() 补齐剩余
+    par_started = threading.Event()
+    pcalls = []
+
+    def slow_pause_par(p):
+        pcalls.append(1)
+        if len(pcalls) >= 2:
+            par_started.set()
+        time.sleep(0.5)
+        return StepResult(data=1)
+
+    psteps_par = [Step("p%d" % i, slow_pause_par, needs=[]) for i in range(4)]
+    pwd = tmp_path / "w_pause_par"
+    rp = Runner(psteps_par, pwd, max_workers=2, fsync=False)
+    pout = {}
+    pth = threading.Thread(target=lambda: pout.setdefault("st", rp.run()))
+    pth.start()
+    assert par_started.wait(2)
+    RunStore(pwd).request_pause("p")
+    pth.join(timeout=5)
+    stp = pout["st"]
+    assert stp.status == STATUS_PAUSED and len(pcalls) == 2 and len(stp.steps) == 2
+    stp2 = Runner(psteps_par, pwd, max_workers=2, fsync=False).run()
+    assert stp2.status == STATUS_DONE and len(pcalls) == 4 and len(stp2.steps) == 4
+
 
 # --------------------------------------------------------------------------
 # 4) 任务级超时 + job 步骤：取消在途 Go/Python job，快速失败；调度器仍可复用
@@ -269,6 +294,21 @@ def test_task_timeout_hybrid_cancels_inflight_jobs(built, tmp_path):
                          tmp_path / ("w_after_cancel_" + eng), scheduler=sched,
                          max_workers=1, fsync=False).run()
             assert st3.status == STATUS_DONE, (eng, st3.error)
+            # 暂停：在途 job 收尾后置 paused，不再提交依赖步骤；同一调度器 run() 续跑
+            wd_pause_h = tmp_path / ("w_pause_" + eng)
+            psteps_h = [Step("sleep0", None, needs=[], job={"kind": "sleep", "ms": 400}),
+                        Step("sleep1", None, needs=["sleep0"], job={"kind": "sleep", "ms": 5})]
+            out_p = {}
+            rp = Runner(psteps_h, wd_pause_h, scheduler=sched, max_workers=2, fsync=False)
+            pt = threading.Thread(target=lambda: out_p.setdefault("st", rp.run()))
+            pt.start()
+            time.sleep(0.15)
+            RunStore(wd_pause_h).request_pause("p")
+            pt.join(timeout=5)
+            stp = out_p["st"]
+            assert stp.status == STATUS_PAUSED and "sleep1" not in stp.steps, (eng, stp.status, stp.error)
+            stp2 = Runner(psteps_h, wd_pause_h, scheduler=sched, max_workers=2, fsync=False).run()
+            assert stp2.status == STATUS_DONE and "sleep1" in stp2.steps, (eng, stp2.error)
 
 
 # --------------------------------------------------------------------------
@@ -367,6 +407,44 @@ def test_cli_inspect_approve_events_trim_compact(tmp_path):
     st_run = out["st"]
     assert st_run.status == STATUS_FAILED and st_run.error.startswith("任务已取消：停止")
     assert "after" not in st_run.steps
+
+    # pause 运行中任务：CLI 写 .pause；Runner 在步骤间置 paused；resume 后 run() 续跑
+    wd_pause = tmp_path / "w_pause_run"
+    pstarted = threading.Event()
+    prelease = threading.Event()
+    pcalls = []
+
+    def slow_pause(p):
+        pcalls.append("slow")
+        pstarted.set()
+        prelease.wait(3)
+        return StepResult(data="slow-ok")
+
+    def after_pause(p):
+        pcalls.append("after")
+        return StepResult(data="after-ok")
+
+    psteps = [Step("slow", slow_pause, needs=[]), Step("after", after_pause, needs=[])]
+    rp = Runner(psteps, wd_pause, fsync=False)
+    pout = {}
+    pth = threading.Thread(target=lambda: pout.setdefault("st", rp.run()))
+    pth.start()
+    assert pstarted.wait(2)
+    r = _cli(tmp_path, "pause", wd_pause, "--note", "稍后")
+    assert r.returncode == 0 and "暂停请求" in r.stdout
+    prelease.set()
+    pth.join(timeout=5)
+    st_p = pout["st"]
+    assert st_p.status == STATUS_PAUSED and "after" not in st_p.steps and pcalls == ["slow"]
+    # 再次 pause：已 paused 返回 0；resume 置 running；run() 续跑剩余步骤
+    assert _cli(tmp_path, "pause", wd_pause).returncode == 0
+    r = _cli(tmp_path, "resume", wd_pause)
+    assert r.returncode == 0 and "running" in r.stdout
+    st_p2 = Runner(psteps, wd_pause, fsync=False).run()
+    assert st_p2.status == STATUS_DONE and st_p2.steps["after"]["data"] == "after-ok"
+    assert pcalls == ["slow", "after"]
+    assert _cli(tmp_path, "resume", wd_pause).returncode == 1
+    assert _cli(tmp_path, "pause", wd_pause).returncode == 1
 
     # list：只读扫描 runs 目录；--json 与文本输出
     runs_root = tmp_path / "runs-list"

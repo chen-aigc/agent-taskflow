@@ -5,7 +5,8 @@
     pending ──开始──> running ──全部步骤完成──> done
                         │  ├─步骤失败且无降级──> failed
                         │  └─步骤要求人工确认──> waiting ──approve──> running
-                        └─还可以从 done/failed/waiting 里 resume 继续
+                        │  └─pause 请求（在途收尾后）──> paused ──run()──> running
+                        └─还可以从 done/failed/waiting/paused 里 resume 继续
 
 为什么状态要落盘而不是只放内存：
     这是「重启后接着跑」的前提。写盘用原子写（临时文件 + os.replace），
@@ -23,6 +24,7 @@ from pathlib import Path
 STATUS_PENDING = "pending"
 STATUS_RUNNING = "running"
 STATUS_WAITING = "waiting"
+STATUS_PAUSED = "paused"
 STATUS_DONE = "done"
 STATUS_FAILED = "failed"
 
@@ -90,7 +92,7 @@ class TaskState:
             "created": raw.get("created", time.time()),
             "updated": raw.get("updated", time.time()),
         }
-        if d["status"] not in (STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING, STATUS_DONE, STATUS_FAILED):
+        if d["status"] not in (STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING, STATUS_PAUSED, STATUS_DONE, STATUS_FAILED):
             raise ValueError("未知任务状态：%r" % (d["status"],))
         if isinstance(d["cursor"], bool) or not isinstance(d["cursor"], int) or d["cursor"] < 0:
             raise ValueError("cursor 必须是非负整数")
@@ -179,6 +181,7 @@ class RunStore:
         self._io_lock = threading.Lock()   # 并行模式下 event/append 可能从不同线程调用
         self.lock_path = self.root / ".lock"
         self.cancel_path = self.root / ".cancel"
+        self.pause_path = self.root / ".pause"
 
     # ---- 单写者锁：同一 workdir 同时只允许一个 Runner 在跑 ----
     def acquire_lock(self, timeout=0.0):
@@ -256,6 +259,33 @@ class RunStore:
         """删除取消请求文件（幂等；不存在或删除失败都不抛）。"""
         try:
             self.cancel_path.unlink()
+        except OSError:
+            pass
+
+    # ---- 跨进程暂停请求：CLI pause 在锁被占用时写 .pause，Runner 在步骤间/调度循环检查 ----
+    def request_pause(self, note=""):
+        """原子写入暂停请求文件（不要求持有 workdir 锁）；返回写入的请求内容。"""
+        self.root.mkdir(parents=True, exist_ok=True)
+        payload = {"ts": time.time(), "note": str(note or "")}
+        _atomic_write_text(self.pause_path, json.dumps(payload, ensure_ascii=False), fsync=self.fsync)
+        return payload
+
+    def pause_requested(self):
+        """读取暂停请求的 note；没有请求返回 None，文件存在但损坏按空 note 的请求处理。"""
+        if not self.pause_path.exists():
+            return None
+        try:
+            raw = json.loads(self.pause_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return str(raw.get("note") or "")
+        except Exception:  # noqa: BLE001  坏文件按存在暂停请求处理
+            pass
+        return ""
+
+    def clear_pause(self):
+        """删除暂停请求文件（幂等；不存在或删除失败都不抛）。"""
+        try:
+            self.pause_path.unlink()
         except OSError:
             pass
 

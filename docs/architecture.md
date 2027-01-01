@@ -46,7 +46,7 @@ taskflow 的目标是把“多步任务”的重复基础设施从业务代码�
 | 模块 | 职责 |
 |---|---|
 | `runner.py` | `Step` / `StepResult` / `WAITING` / `Runner`；重试、退避、降级、幂等、并行/混血调度、任务级控制 |
-| `state.py` | `TaskState` / `StepState`；`state.json` 原子写、`steps.jsonl` 追加、`events.jsonl`、`.lock`、`.cancel` 取消请求、恢复与压缩 |
+| `state.py` | `TaskState` / `StepState`；`state.json` 原子写、`steps.jsonl` 追加、`events.jsonl`、`.lock`、`.cancel` 取消请求、`.pause` 暂停请求、恢复与压缩 |
 | `cache.py` | `fingerprint` / `chain_fingerprint`；跨 workdir 的 JSONL 动作缓存 |
 | `trace.py` | 运行轨迹（内存 + 可选 JSONL 文件） |
 | `jobs.py` | 内置 job 校验、`JobKind` 注册、normalize / wire 转换、worker 身份指纹 |
@@ -134,7 +134,7 @@ ctx_fp = fingerprint({"context": context})
 
 ## 7. 状态机与人工审批
 
-任务状态（`TaskState.status`）：`pending` / `running` / `waiting` / `done` / `failed`。
+任务状态（`TaskState.status`）：`pending` / `running` / `waiting` / `paused` / `done` / `failed`。
 
 ```text
 pending --run()--> running --全部步骤完成--> done
@@ -142,6 +142,7 @@ pending --run()--> running --全部步骤完成--> done
                        |-- 步骤返回 WAITING --> waiting --approve()--> running --run()--> ...
 done/failed 再次 run()：从 0 重扫，按 key 跳过已完成步骤
 waiting 必须先 approve() 再 run()；未批准直接 run() 返回 waiting（still_waiting），不执行
+running --pause 请求（在途收尾后）--> paused --resume 或直接 run()--> running --run()--> ...
 ```
 
 - `run()` 开始前获取 workdir 独占锁（`.lock`）；`lock_timeout` 控制重试等待；拿锁后重新从磁盘加载最新状态。
@@ -149,7 +150,8 @@ waiting 必须先 approve() 再 run()；未批准直接 run() 返回 waiting（s
 - `waiting` 状态下未 `approve()` 直接 `run()`：只记录 `still_waiting` trace 并返回原状态，不执行。
 - `wait_timeout`（可选）：waiting 超过上限后，下一次 `run()` 或 `approve()` 会将任务置为 `failed`（`等待人工确认超时（Ns）`），不会再批准/继续等待；超时检查不是后台定时器。
 - `approve(note="")`：先获取 workdir 单写者锁并重读磁盘状态（避免调用方持有的 Runner 状态过期），仅当磁盘上的 `status == waiting` 时生效；磁盘状态已被删除/清空时不凭内存旧状态批准（返回 `False`）。批准时把 `waiting_step` 的记录转为 `approved_step`，在 `waiting_input` 写入 `approved=True`、`note`，并把任务状态改回 `running`；不执行步骤，需要下一次 `run()`；返回后释放锁。
-- 外部取消：`CLI cancel` 对运行中任务写 `.cancel` 请求（不要求持有锁），Runner 在步骤间/调度循环轮询并尽快收尾为 `failed`、错误 `任务已取消[：note]`；对 `waiting` 任务（锁空闲）直接置 `failed`。取消是协作式的：顺序模式在当前步结束后停止，并行/混血放弃在跑 Python 线程并取消在途 job；已完成步骤保留，消费请求后删除 `.cancel`。未运行且非 waiting 返回 1。
+- 外部取消：`CLI cancel` 对运行中任务写 `.cancel` 请求（不要求持有锁），Runner 在步骤间/调度循环轮询并尽快收尾为 `failed`、错误 `任务已取消[：note]`；对 `waiting`/`paused` 任务（锁空闲）直接置 `failed`。取消是协作式的：顺序模式在当前步结束后停止，并行/混血放弃在跑 Python 线程并取消在途 job；已完成步骤保留，消费请求后删除 `.cancel`。未运行且非 waiting/paused 返回 1。
+- 外部暂停：`CLI pause` 对运行中任务写 `.pause` 请求，Runner 停止提交新步骤/新 job，等在途步骤/在途 job 收尾后把状态置 `paused`（`error=""`）并写 `paused` 事件 + trace `paused`；失败/WAITING 优先于 `paused`，`cancel` 优先于 `pause`。`CLI resume` 把 `paused` 置回 `running`（不执行步骤）；之后脚本 `run()` 续跑（`paused` 直接 `run()` 也可）。
 - 批准只对下一步中被批准的那个步骤生效；该步骤完成/失败/再次 WAITING 后清除。
 - CLI `approve` 与 `Runner.approve` 同信任边界（workdir 写权限），只是多了单写者锁和状态检查。
 
@@ -166,7 +168,8 @@ waiting 必须先 approve() 再 run()；未批准直接 run() 返回 waiting（s
 | `Step(timeout=秒)` | Python：软超时（抛 `TimeoutError`，后台线程可能继续运行）；job：传 `timeout_ms`，调度器硬超时/杀进程树 |
 | 并行任务超时 | 在跑 Python 线程软放弃（`shutdown(wait=False, cancel_futures=True)`）；顺序模式只在步骤之间检查 deadline |
 | 取消语义 | job 取消后结果 `已取消`；daemon worker 被取消时丢弃并后续重起；Python 步骤无法强杀 |
-| 外部取消（CLI `cancel` / `.cancel` 请求） | 运行中：Runner 在步骤间/调度循环（≤50ms 轮询）检测，状态 `failed`、错误 `任务已取消[：note]`，并行/混血软放弃在跑线程并取消在途 job，已完成步骤保留；waiting（锁空闲）：CLI 直接置 `failed` 并写 `cancelled`+`failed` 事件；未运行且非 waiting 返回 1；请求消费后删除 `.cancel` |
+| 外部取消（CLI `cancel` / `.cancel` 请求） | 运行中：Runner 在步骤间/调度循环（≤50ms 轮询）检测，状态 `failed`、错误 `任务已取消[：note]`，并行/混血软放弃在跑线程并取消在途 job，已完成步骤保留；waiting/paused（锁空闲）：CLI 直接置 `failed` 并写 `cancelled`+`failed` 事件；未运行且非 waiting/paused 返回 1；请求消费后删除 `.cancel` |
+| 外部暂停/恢复（CLI `pause`/`resume` / `.pause` 请求） | 运行中：Runner 停止提交新步骤/新 job，在途步骤/在途 job 收尾后置 `paused`（已完成步骤与审批字段保留，写 `paused` 事件 + trace `paused`）；失败/WAITING 优先于暂停，cancel 优先于 pause；`resume` 把 `paused` 改回 `running`（不执行步骤），之后脚本 `run()` 续跑（`paused` 直接 `run()` 也可）；未运行/等待返回 1 |
 
 ## 9. 失败与恢复语义
 

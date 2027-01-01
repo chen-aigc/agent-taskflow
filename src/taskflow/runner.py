@@ -27,7 +27,7 @@ from .hybrid import normalize_job
 from .jobs import BUILTIN_KINDS, job_key_extra
 from .py_scheduler import PyScheduler
 from .state import (
-    STATUS_DONE, STATUS_FAILED, STATUS_RUNNING, STATUS_WAITING,
+    STATUS_DONE, STATUS_FAILED, STATUS_PAUSED, STATUS_RUNNING, STATUS_WAITING,
     RunStore, StepState, TaskState,
 )
 from .trace import Trace
@@ -317,6 +317,7 @@ class Runner:
             # 取消请求只对本次运行有效：拿到锁后清掉之前残留的 .cancel（运行中 CLI
             # 持锁期间写入的请求发生在清除之后，不会被误清）。
             self.store.clear_cancel()
+            self.store.clear_pause()
             # 等锁期间持有者可能已经完成/推进了任务：拿到锁后必须重新读盘，
             # 否则用 __init__ 时的旧状态会重复执行已完成步骤（lock_timeout>0 时尤其明显）。
             _loaded = self.store.load()
@@ -445,6 +446,14 @@ class Runner:
         self.store.clear_cancel()
         return "任务已取消" + ("：" + note if note else "")
 
+    def _pause_request(self):
+        """检测并消费跨进程暂停请求：有请求返回 note（并删除 .pause），否则 None。"""
+        note = self.store.pause_requested()
+        if note is None:
+            return None
+        self.store.clear_pause()
+        return note
+
     def _wait_timeout_error(self, st):
         """waiting 超过 wait_timeout 时收尾为 failed 并返回错误文案；未超时/非 waiting 返回 None。"""
         if self._wait_timeout is None or st.status != STATUS_WAITING:
@@ -554,6 +563,8 @@ class Runner:
         prefix[0] = ctx_fp
         waiting = None        # (idx, payload)
         failed_error = None
+        paused = False
+        pause_note = ""
         trace = self.trace
 
         def mark_done(idx):
@@ -651,8 +662,13 @@ class Runner:
                         failed_error = cerr
                         pool.abandon = True
                         break
+                if not paused and failed_error is None and waiting is None:
+                    pnote = self._pause_request()
+                    if pnote is not None:
+                        paused = True
+                        pause_note = pnote
                 # 1) 有界提交：就绪队列最多把空位填满；能跳过/缓存命中的直接内联处理（不占 worker）
-                while (failed_error is None and waiting is None and ready
+                while (failed_error is None and waiting is None and not paused and ready
                        and len(pending) < self.max_workers and not self._deadline_hit()):
                     idx = ready.popleft()
                     inline_ready(idx, pool)
@@ -662,7 +678,7 @@ class Runner:
                     break
                 # 2) 没有在跑任务：完成 / 暂停 / 失败 / 死锁
                 if not pending:
-                    if failed_error is not None or waiting is not None or len(done_idx) == n:
+                    if failed_error is not None or waiting is not None or paused or len(done_idx) == n:
                         break
                     if ready:
                         continue
@@ -706,7 +722,7 @@ class Runner:
                     mark_done(idx)
 
         # 4) 收尾
-        if failed_error is None and waiting is None and len(done_idx) < n:
+        if failed_error is None and waiting is None and not paused and len(done_idx) < n:
             failed_error = "并行调度未完成（存在未满足依赖的步骤）"
         if failed_error is not None:
             st.status = STATUS_FAILED
@@ -728,6 +744,14 @@ class Runner:
             st.waiting_input = {**wpayload, "approved": False, "note": ""}
             st.cursor = widx
             self.store.save(st)
+            return st
+        if paused:
+            st.status = STATUS_PAUSED
+            st.cursor = len(done_idx)
+            st.error = ""
+            self.store.save(st)
+            self._emit("paused", task=st.task_id, note=pause_note, done=len(done_idx), total=n)
+            self.trace.log("paused", note=pause_note, done=len(done_idx))
             return st
         st.status = STATUS_DONE
         st.cursor = n
@@ -797,6 +821,8 @@ class Runner:
         prefix[0] = ctx_fp
         waiting = None        # (idx, payload)
         failed_error = None
+        paused = False
+        pause_note = ""
         trace = self.trace
         events = queue_mod.Queue()
         stop_pump = threading.Event()
@@ -1015,6 +1041,11 @@ class Runner:
                             delayed_go.clear()
                             pool.abandon = True
                             break
+                    if not paused and failed_error is None and waiting is None:
+                        pnote = self._pause_request()
+                        if pnote is not None:
+                            paused = True
+                            pause_note = pnote
                     if (self._deadline_hit() and failed_error is None and waiting is None):
                         failed_error = self._timeout_error()
                         self._cancel_pending_jobs(scheduler, pending_go)
@@ -1023,13 +1054,13 @@ class Runner:
                         pool.abandon = True
                         break
                     # 1) 有界提交：Python 步骤 + Go 作业合计最多 max_workers 个在途
-                    while (failed_error is None and waiting is None and ready
+                    while (failed_error is None and waiting is None and not paused and ready
                            and (len(pending_py) + len(pending_go) + len(delayed_go)) < self.max_workers
                            and not self._deadline_hit()):
                         schedule_ready(ready.popleft(), pool)
                     # 2) 没有在跑任务：完成 / 暂停 / 失败 / 死锁
                     if not pending_py and not pending_go:
-                        if failed_error is not None or waiting is not None or len(done_idx) == n:
+                        if failed_error is not None or waiting is not None or paused or len(done_idx) == n:
                             break
                         if ready and not delayed_go:
                             continue
@@ -1130,7 +1161,7 @@ class Runner:
                 pump_thread.join(timeout=1.0)
 
         # 4) 收尾（与并行模式一致）
-        if failed_error is None and waiting is None and len(done_idx) < n:
+        if failed_error is None and waiting is None and not paused and len(done_idx) < n:
             failed_error = "混血调度未完成（存在未满足依赖的步骤）"
         if failed_error is not None:
             st.status = STATUS_FAILED
@@ -1152,6 +1183,14 @@ class Runner:
             st.waiting_input = {**wpayload, "approved": False, "note": ""}
             st.cursor = widx
             self.store.save(st)
+            return st
+        if paused:
+            st.status = STATUS_PAUSED
+            st.cursor = len(done_idx)
+            st.error = ""
+            self.store.save(st)
+            self._emit("paused", task=st.task_id, note=pause_note, done=len(done_idx), total=n)
+            self.trace.log("paused", note=pause_note, done=len(done_idx))
             return st
         st.status = STATUS_DONE
         st.cursor = n
@@ -1210,6 +1249,15 @@ class Runner:
                 self._emit("cancelled", task=st.task_id, step=cur_step, error=cerr)
                 self._emit("failed", task=st.task_id, step=cur_step, error=cerr)
                 self.trace.log("cancel", step=cur_step, error=cerr)
+                return st
+            pnote = self._pause_request()
+            if pnote is not None:
+                cur_step = self.steps[st.cursor].name if st.cursor < len(self.steps) else ""
+                st.status = STATUS_PAUSED
+                st.error = ""
+                self.store.save(st)
+                self._emit("paused", task=st.task_id, step=cur_step, note=pnote)
+                self.trace.log("paused", step=cur_step, note=pnote)
                 return st
             if self._deadline_hit():
                 st.status = STATUS_FAILED

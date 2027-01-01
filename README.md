@@ -146,6 +146,7 @@ with GoScheduler(go_bin, workers=4) as sched:
 ├── events.jsonl    # 运行事件；追加写
 ├── .lock           # 单写者锁文件（OS 锁只在运行期间持有；文件可能保留）
 ├── .cancel         # 可选：CLI cancel 写给运行中任务的取消请求（Runner 消费后删除）
+├── .pause          # 可选：CLI pause 写给运行中任务的暂停请求（Runner 消费后删除）
 ├── cache.jsonl     # 可选动作缓存；由 Runner(cache_dir=...) 指定
 └── trace.jsonl     # 可选轨迹文件；由 Runner(trace_path=...) 指定
 ```
@@ -167,6 +168,8 @@ r.run(timeout=30)      # 覆盖 task_timeout；到点停止提交并取消在途
 python -m taskflow inspect runs/task-1 [--json]
 python -m taskflow approve runs/task-1 --note "可以"
 python -m taskflow cancel  runs/task-1 --note "不需要了"
+python -m taskflow pause   runs/task-1 --note "稍后再继续"
+python -m taskflow resume  runs/task-1
 python -m taskflow list    runs/
 python -m taskflow cache-stats runs/task-1/cache.jsonl [--json]
 python -m taskflow gc runs/ --older-than-days 7 [--status done,failed] [--apply]
@@ -175,13 +178,13 @@ python -m taskflow trim-events runs/task-1 --keep 1000
 python -m taskflow compact runs/task-1
 ```
 
-CLI 只读写 workdir 文件，不执行步骤；`approve`/`cancel`/`trim-events`/`compact` 获取 workdir 锁；`gc` 默认只预览候选，只有显式 `--apply` 才删除符合条件的已结束任务（默认 `done,failed` 且最后更新超过 N 天；busy/unreadable 跳过；删除不可恢复）。`cancel` 对运行中任务写 `.cancel` 请求（Runner 在步骤间/调度循环检查，Python 在跑线程为软放弃；无法强制终止）；对 waiting 任务直接置 `failed`（错误 `任务已取消`）；未运行且非 waiting 返回 1。`list` 只读扫描目录，不影响任务。
+CLI 只读写 workdir 文件，不执行步骤；`approve`/`cancel`/`trim-events`/`compact` 获取 workdir 锁；`gc` 默认只预览候选，只有显式 `--apply` 才删除符合条件的已结束任务（默认 `done,failed` 且最后更新超过 N 天；busy/unreadable 跳过；删除不可恢复）。`cancel` 对运行中任务写 `.cancel` 请求（Runner 在步骤间/调度循环检查，Python 在跑线程为软放弃；无法强制终止）；对 waiting 任务直接置 `failed`（错误 `任务已取消`）；未运行且非 waiting 返回 1。`pause` 对运行中任务写 `.pause` 请求：Runner 停止提交新步骤，等在途步骤收尾后把状态置 `paused`；`resume` 把 `paused` 置回 `running`（再用脚本 `run()` 续跑；`paused` 状态直接 `run()` 也会续跑）。`list` 只读扫描目录，不影响任务。
 
 ## 边界
 
 - **单机单写者**：一个 workdir 同时只允许一个 `Runner`；没有多机/多用户/分布式调度、HTTP API、Web UI、RBAC。
 - **信任模型**：workdir 与 worker 是受信范围；状态/缓存/审批无签名；worker 代码不是沙箱；不强制 CPU/内存/磁盘/GPU 显存配额。
-- **Python 步骤超时/取消是软超时**；外部 `cancel` 为协作式请求（顺序模式在步骤间检查，并行/混血放弃在跑 Python 线程并取消在途 job）；硬超时/进程树回收只针对 Go job / native worker。
+- **Python 步骤超时/取消是软超时**；外部 `cancel` 为协作式请求（顺序模式在步骤间检查，并行/混血放弃在跑 Python 线程并取消在途 job）；`pause` 也是协作式的：停止提交新步骤、等已在跑步骤/在途 job 收尾后进入 `paused`（不会中断在途工作）；硬超时/进程树回收只针对 Go job / native worker。
 - **持久化是文件级**：`fsync=True`（默认）牺牲部分吞吐换取掉电安全；`fsync=False` 可能丢尾部。
 - **大结果内联**：步骤结果写入 journal 并驻留内存，GB 级结果应写文件后传路径。
 - **不做的平台功能**：多租户、跨机调度、调度器 UI、连接器生态、GPU 资源配额。taskflow 的定位是嵌入式执行内核，不是平台替代品。
@@ -197,7 +200,7 @@ src/taskflow/
   jobs.py          JobKind 注册、内置 job 校验、wire 转换、worker 身份
   hybrid.py        GoScheduler / open_scheduler
   py_scheduler.py  PyScheduler（纯 Python 保底）与 daemon 热池
-  cli.py           inspect / approve / cancel / list / events / trim-events / compact
+  cli.py           inspect / approve / cancel / pause / resume / list / cache-stats / gc / events / trim-events / compact
   __main__.py      python -m taskflow
 hybrid/
   go_scheduler/    Go 并发池（内置算子 + native oneshot/daemon）
