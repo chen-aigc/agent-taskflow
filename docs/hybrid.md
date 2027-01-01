@@ -8,7 +8,7 @@
 > - v0.7.0 曾移除 C++ worker 层与外部 worker 接口，结果把通用运行时收窄成三种固定算子；
 > - v0.9.0 恢复 C++ 参考 worker，并升级为 `register_job_kind` 通用扩展点（不是运行期不受信插件）；
 > - **v0.10.0**：常驻 native worker 热池（`mode="daemon"`：ready 握手、JSON Lines 复用、崩溃/超时/洪泛丢弃重起）、**进程树回收**（Windows `taskkill /T /F`；POSIX 进程组）、**worker 身份自动进 key**（`version` 或二进制 sha256 指纹）、**env 注入**（如 `CUDA_VISIBLE_DEVICES`）、GPU worker 模板（PyTorch）与本机限制说明。
-> - **v0.11.0**：运行级控制——`Runner(task_timeout=秒)` / `run(timeout=秒)` + Go 协议 `cancel`（内置/oneshot/daemon 尽快收尾，daemon 被取消即丢弃重起）、`token_budget`/`cost_budget_si`、`on_event` 事件回调、`python -m taskflow` 运维 CLI（inspect/approve/events/trim-events/compact）。
+> - **v0.11.0**：运行级控制——`Runner(task_timeout=秒)` / `run(timeout=秒)` + Go 协议 `cancel`（内置/oneshot/daemon 尽快收尾，daemon 被取消即丢弃重起）、`token_budget`/`cost_budget_si`、`on_event` 事件回调、`python -m taskflow` 运维 CLI（inspect/approve/cancel/list/events/trim-events/compact）。
 > - **v0.15.0**：CUDA C++ worker 真机验证——新增 `hybrid/cpp/cuda_worker.cu` 与 `examples/cuda_worker_demo.py`；Docker Linux 容器（nvcc 12.4.131 + g++-13，RTX 3060 透传）编译运行，PyScheduler 0.546s / Go 池 0.492s，结果正确、幂等复跑 0 提交；ASan/UBSan 用 Docker Linux g++ 14.2 补验证（236 例 bad=0）。
 > - **v0.14.0**：PyTorch CUDA 后端真机验证——独立 GPU venv 的 `torch 2.9.1+cu126` 在 RTX 3060 上跑通 `--backend torch`（Go 池 2.259s / Python 保底 2.238s，幂等复跑 0 提交）；GPU 测试扩到 5 条并按依赖各自 skip（无 GPU 的 CI Linux `116 passed + 5 skipped`）；新增 `docs/verification.md` 全量验证报告。
 > - **v0.13.0**：GPU 真机验证——新增 CuPy daemon worker（无需 nvcc；pip 安装 CuPy + nvidia-cuda-nvrtc/runtime/cublas wheel）；本机 RTX 3060 用 Go 池/Python 保底真跑 `sum_sq`（0.723s / 0.704s、幂等复跑 0 提交、6 job×2 workers 0.698s）；新增 `tests/test_gpu_worker.py` 3 条（无 GPU 自动 skip）与 `docs/gpu_verification.md`。
@@ -343,9 +343,9 @@ hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有
 src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 304 行）
 src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 318 行）
 src/taskflow/py_scheduler.py      PyScheduler（约 738 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
-src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event（约 1,365 行）
-src/taskflow/state.py             状态/journal + journal 兜底恢复（约 499 行）
-src/taskflow/cli.py               运维 CLI（约 287 行；inspect/approve/events/trim-events/compact）
+src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event（约 1,415 行）
+src/taskflow/state.py             状态/journal + journal 兜底恢复（约 527 行）
+src/taskflow/cli.py               运维 CLI（约 370 行；inspect/approve/cancel/list/events/trim-events/compact）
 src/taskflow/__main__.py          `python -m taskflow` 入口（8 行）
 examples/hybrid_demo.py           Go 原生内置 job 演示
 examples/native_worker_demo.py    C++ worker 注册成 job kind（Go 池 / Python 保底）

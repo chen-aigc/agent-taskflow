@@ -161,7 +161,7 @@ register_job_kind(
 RunStore(root, fsync=True)
 ```
 
-属性：`root`、`state_path`、`steps_log_path`、`events_path`、`lock_path`、`fsync`。
+属性：`root`、`state_path`、`steps_log_path`、`events_path`、`lock_path`、`cancel_path`、`fsync`。
 
 | 方法 | 行为 |
 |---|---|
@@ -173,6 +173,9 @@ RunStore(root, fsync=True)
 | `events() -> list[dict]` | 读取合法事件对象行（坏 UTF-8/坏 JSON/非对象行跳过） |
 | `trim_events(keep_last=1000) -> dict` | 只统计/保留合法事件对象，原子重写只保留最近 N 条；返回 `kept/removed/before/after` |
 | `acquire_lock(timeout=0.0)` / `release_lock()` | 单写者文件锁；占用超时抛 `RuntimeError` |
+| `request_cancel(note="")` | 原子写 `.cancel` 取消请求（不要求持锁）；返回请求内容 |
+| `cancel_requested() -> str | None` | 读取取消请求的 note；无请求返回 None，坏文件按空 note 请求处理 |
+| `clear_cancel()` | 删除 `.cancel`（幂等） |
 | `close()` | 关闭 journal/events 句柄并释放锁 |
 
 ### `TaskState` / `StepState`
@@ -207,11 +210,13 @@ Trace(path=None)
 |---|---|
 | `inspect <workdir> [--json]` | 只读查看状态、步骤、成本 |
 | `approve <workdir> --note "..."` | 批准 waiting 步骤（持 workdir 锁）；非 waiting 返回 1 |
+| `cancel <workdir> [--note "..."]` | 运行中任务写 `.cancel` 请求并返回 0；waiting 任务直接置 `failed` 并返回 0；未运行且非 waiting 返回 1；工作目录被其他写者占用且非运行场景不返回 3（运行中写请求即成功） |
+| `list <runs_dir> [--json]` | 只读扫描目录下的任务子目录，输出 workdir/task_id/status/steps/tokens/cost_si/waiting_step/error；目录不存在返回 2 |
 | `events <workdir> [--tail N] [--follow]` | 打印/跟踪事件；`--tail 0` 为全部，默认 20 |
 | `trim-events <workdir> --keep N` | 只保留最近 N 条事件（持锁） |
 | `compact <workdir>` | 压缩 `steps.jsonl`（持锁） |
 
-通用错误：workdir 不存在/非法 → 退出码 2；workdir 被占用 → 3。CLI 不执行步骤；继续执行需调用方的 `Runner.run()`。CLI 与 `Runner.approve` 同信任边界。
+通用错误：workdir 不存在/非法 → 退出码 2；workdir 被占用 → 3（`cancel` 例外：占用即写取消请求返回 0）。CLI 不执行步骤；继续执行需调用方的 `Runner.run()`。CLI 与 `Runner.approve`/`cancel` 同信任边界（workdir 写权限即可取消，无鉴权）。
 
 ## 小型组合示例
 

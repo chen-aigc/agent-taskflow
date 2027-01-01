@@ -178,6 +178,7 @@ class RunStore:
         self._lock_fh = None
         self._io_lock = threading.Lock()   # 并行模式下 event/append 可能从不同线程调用
         self.lock_path = self.root / ".lock"
+        self.cancel_path = self.root / ".cancel"
 
     # ---- 单写者锁：同一 workdir 同时只允许一个 Runner 在跑 ----
     def acquire_lock(self, timeout=0.0):
@@ -230,6 +231,33 @@ class RunStore:
                 fh.close()
             except OSError:
                 pass
+
+    # ---- 跨进程取消请求：CLI cancel 在锁被占用时写 .cancel，Runner 在步骤间/调度循环检查 ----
+    def request_cancel(self, note=""):
+        """原子写入取消请求文件（不要求持有 workdir 锁）；返回写入的请求内容。"""
+        self.root.mkdir(parents=True, exist_ok=True)
+        payload = {"ts": time.time(), "note": str(note or "")}
+        _atomic_write_text(self.cancel_path, json.dumps(payload, ensure_ascii=False), fsync=self.fsync)
+        return payload
+
+    def cancel_requested(self):
+        """读取取消请求的 note；没有请求返回 None，文件存在但损坏按空 note 的请求处理。"""
+        if not self.cancel_path.exists():
+            return None
+        try:
+            raw = json.loads(self.cancel_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return str(raw.get("note") or "")
+        except Exception:  # noqa: BLE001  坏文件按存在取消请求处理
+            pass
+        return ""
+
+    def clear_cancel(self):
+        """删除取消请求文件（幂等；不存在或删除失败都不抛）。"""
+        try:
+            self.cancel_path.unlink()
+        except OSError:
+            pass
 
     # ---- 文件句柄复用（每个 Runner 生命周期内只 open 一次，减少每步 open/close 开销）----
     def _ensure_steps_fh(self):

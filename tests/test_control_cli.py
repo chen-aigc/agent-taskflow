@@ -4,12 +4,13 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from taskflow import GoScheduler, PyScheduler, Runner, Step, StepResult, WAITING
+from taskflow import GoScheduler, PyScheduler, RunStore, Runner, Step, StepResult, WAITING
 from taskflow.state import STATUS_DONE, STATUS_FAILED, STATUS_WAITING
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -176,6 +177,21 @@ def test_task_timeout_sequential_and_parallel(tmp_path):
     with pytest.raises(ValueError):
         Runner([Step("x", lambda p: 1)], tmp_path / "w_bad2").run(timeout=-1)
 
+    # 外部取消请求（.cancel）：顺序模式在当前步结束后、下一步开始前收尾为 failed
+    calls.clear()
+    cdir = tmp_path / "w_cancel_seq"
+    r_cancel = Runner([Step("s1", slow, needs=[]), Step("s2", after, needs=[])],
+                      cdir, fsync=False)
+    out = {}
+    th = threading.Thread(target=lambda: out.setdefault("st", r_cancel.run()))
+    th.start()
+    time.sleep(0.15)
+    RunStore(cdir).request_cancel("不要了")
+    th.join(timeout=5)
+    stc = out["st"]
+    assert stc.status == STATUS_FAILED and stc.error.startswith("任务已取消：不要了")
+    assert calls == ["slow"] and "s2" not in stc.steps
+
 
 # --------------------------------------------------------------------------
 # 4) 任务级超时 + job 步骤：取消在途 Go/Python job，快速失败；调度器仍可复用
@@ -197,6 +213,23 @@ def test_task_timeout_hybrid_cancels_inflight_jobs(built, tmp_path):
             st2 = Runner(steps2, tmp_path / ("w_after_" + eng), scheduler=sched,
                          max_workers=1, fsync=False).run()
             assert st2.status == STATUS_DONE, (eng, st2.error)
+            # 外部取消请求：在途 job 取消、快速返回 failed；同一调度器之后仍可复用
+            wd_cancel = tmp_path / ("w_cancel_" + eng)
+            csteps = [Step("c%d" % i, None, needs=[], job={"kind": "sleep", "ms": 5000})
+                      for i in range(2)]
+            out = {}
+            rc = Runner(csteps, wd_cancel, scheduler=sched, max_workers=2, fsync=False)
+            th = threading.Thread(target=lambda: out.setdefault("st", rc.run()))
+            th.start()
+            time.sleep(0.25)
+            RunStore(wd_cancel).request_cancel("停止")
+            th.join(timeout=5)
+            stc = out["st"]
+            assert stc.status == STATUS_FAILED and stc.error.startswith("任务已取消：停止"), (eng, stc.error)
+            st3 = Runner([Step("quick_ok2", None, needs=[], job={"kind": "sleep", "ms": 5})],
+                         tmp_path / ("w_after_cancel_" + eng), scheduler=sched,
+                         max_workers=1, fsync=False).run()
+            assert st3.status == STATUS_DONE, (eng, st3.error)
 
 
 # --------------------------------------------------------------------------
@@ -260,6 +293,61 @@ def test_cli_inspect_approve_events_trim_compact(tmp_path):
     r = _cli(wd, "compact", wd)
     assert r.returncode == 0 and "steps" in json.loads(r.stdout)
 
+    # cancel waiting：CLI 直接置 failed（无需启动 Runner）；再次 cancel 返回 1
+    wd_wait = tmp_path / "w_wait_cancel"
+    assert Runner([Step("gate", lambda p: WAITING, needs=[])], wd_wait, fsync=False).run().status == STATUS_WAITING
+    r = _cli(tmp_path, "cancel", wd_wait, "--note", "不需要")
+    assert r.returncode == 0 and "已取消等待中的任务" in r.stdout
+    raw = json.loads((wd_wait / "state.json").read_text(encoding="utf-8"))
+    assert raw["status"] == "failed" and raw["error"] == "任务已取消：不需要"
+    assert raw["waiting_step"] == "" and raw["approved_step"] == ""
+    r = _cli(tmp_path, "cancel", wd_wait)
+    assert r.returncode == 1
+
+    # cancel 运行中任务：CLI 只能拿到锁冲突 → 写 .cancel；Runner 在步骤间收尾为 failed
+    wd_run = tmp_path / "w_run_cancel"
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_cancel(p):
+        started.set()
+        release.wait(3)
+        return StepResult(data={"slow": True})
+
+    rr = Runner([Step("slow", slow_cancel, needs=[]),
+                 Step("after", lambda p: StepResult(data={"after": True}), needs=[])],
+                wd_run, fsync=False)
+    out = {}
+    th = threading.Thread(target=lambda: out.setdefault("st", rr.run()))
+    th.start()
+    assert started.wait(2)
+    r = _cli(tmp_path, "cancel", wd_run, "--note", "停止")
+    assert r.returncode == 0 and "取消请求" in r.stdout
+    release.set()
+    th.join(timeout=5)
+    st_run = out["st"]
+    assert st_run.status == STATUS_FAILED and st_run.error.startswith("任务已取消：停止")
+    assert "after" not in st_run.steps
+
+    # list：只读扫描 runs 目录；--json 与文本输出
+    runs_root = tmp_path / "runs-list"
+    wd_done = runs_root / "done-task"
+    wd_wait2 = runs_root / "waiting-task"
+    Runner([Step("a", lambda p: StepResult(data={"v": 1}, tokens=7, cost_si=8), needs=[])],
+           wd_done, fsync=False).run()
+    Runner([Step("gate", lambda p: WAITING, needs=[])], wd_wait2, fsync=False).run()
+    r = _cli(tmp_path, "list", runs_root, "--json")
+    assert r.returncode == 0, r.stderr
+    rows = json.loads(r.stdout)
+    assert [Path(x["workdir"]).name for x in rows] == ["done-task", "waiting-task"]
+    by_name = {Path(x["workdir"]).name: x for x in rows}
+    assert by_name["done-task"]["status"] == "done" and by_name["done-task"]["tokens"] == 7
+    assert by_name["waiting-task"]["status"] == "waiting" and by_name["waiting-task"]["waiting_step"] == "gate"
+    r = _cli(tmp_path, "list", runs_root)
+    assert r.returncode == 0 and "done-task" in r.stdout and "waiting-task" in r.stdout
+    r = _cli(tmp_path, "list", tmp_path / "no-such-runs")
+    assert r.returncode == 2
+
     # 错误路径：不是任务目录 / 不存在
     r = _cli(tmp_path, "inspect", tmp_path / "nope")
     assert r.returncode == 2 and "错误" in r.stderr
@@ -268,3 +356,4 @@ def test_cli_inspect_approve_events_trim_compact(tmp_path):
     # 帮助
     r = _cli(tmp_path, "--help")
     assert r.returncode == 0 and "inspect" in r.stdout and "approve" in r.stdout
+    assert "cancel" in r.stdout and "list" in r.stdout

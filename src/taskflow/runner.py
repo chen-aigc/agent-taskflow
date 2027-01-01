@@ -297,6 +297,9 @@ class Runner:
         self._run_timeout_value = eff
         self.store.acquire_lock(self.lock_timeout)
         try:
+            # 取消请求只对本次运行有效：拿到锁后清掉之前残留的 .cancel（运行中 CLI
+            # 持锁期间写入的请求发生在清除之后，不会被误清）。
+            self.store.clear_cancel()
             # 等锁期间持有者可能已经完成/推进了任务：拿到锁后必须重新读盘，
             # 否则用 __init__ 时的旧状态会重复执行已完成步骤（lock_timeout>0 时尤其明显）。
             _loaded = self.store.load()
@@ -364,6 +367,14 @@ class Runner:
         if self._cost_budget_si is not None and st.total_cost_si() > self._cost_budget_si:
             return "成本超预算：cost_si %d > %d" % (st.total_cost_si(), self._cost_budget_si)
         return None
+
+    def _cancel_error(self):
+        """检测并消费跨进程取消请求：有请求返回统一错误文案（并删除 .cancel），否则 None。"""
+        note = self.store.cancel_requested()
+        if note is None:
+            return None
+        self.store.clear_cancel()
+        return "任务已取消" + ("：" + note if note else "")
 
     @staticmethod
     def _cancel_pending_jobs(scheduler, pending_go):
@@ -542,6 +553,13 @@ class Runner:
 
         with _AbandonablePool(self.max_workers) as pool:
             while True:
+                # 0) 取消请求（外部 CLI 写 .cancel）：软放弃在跑线程，尽快收尾为 failed
+                if failed_error is None and waiting is None:
+                    cerr = self._cancel_error()
+                    if cerr is not None:
+                        failed_error = cerr
+                        pool.abandon = True
+                        break
                 # 1) 有界提交：就绪队列最多把空位填满；能跳过/缓存命中的直接内联处理（不占 worker）
                 while (failed_error is None and waiting is None and ready
                        and len(pending) < self.max_workers and not self._deadline_hit()):
@@ -571,7 +589,10 @@ class Runner:
                     if not finished:
                         continue
                 else:
-                    finished, _ = wait(list(pending.keys()), return_when=FIRST_COMPLETED)
+                    finished, _ = wait(list(pending.keys()), timeout=0.05,
+                                       return_when=FIRST_COMPLETED)
+                    if not finished:
+                        continue
                 for fut in finished:
                     idx, key, payload = pending.pop(fut)
                     step = steps[idx]
@@ -603,6 +624,9 @@ class Runner:
             st.approved_step = ""
             st.waiting_input = {}
             self.store.save(st)
+            if failed_error.startswith("任务已取消"):
+                self._emit("cancelled", task=st.task_id, error=failed_error)
+                self.trace.log("cancel", error=failed_error)
             self._emit("failed", task=st.task_id, error=st.error)
             return st
         if waiting is not None:
@@ -890,6 +914,16 @@ class Runner:
             pump_thread.start()
             try:
                 while True:
+                    # 取消请求（外部 CLI 写 .cancel）：取消在途 job，尽快收尾为 failed
+                    if failed_error is None and waiting is None:
+                        cerr = self._cancel_error()
+                        if cerr is not None:
+                            failed_error = cerr
+                            self._cancel_pending_jobs(scheduler, pending_go)
+                            pending_go.clear()
+                            delayed_go.clear()
+                            pool.abandon = True
+                            break
                     if (self._deadline_hit() and failed_error is None and waiting is None):
                         failed_error = self._timeout_error()
                         self._cancel_pending_jobs(scheduler, pending_go)
@@ -917,12 +951,13 @@ class Runner:
                         remaining = self._deadline - time.monotonic()
                         if remaining <= 0:
                             continue
-                        try:
-                            ev = events.get(timeout=min(0.05, remaining))
-                        except queue_mod.Empty:
-                            continue
+                        wait_s = min(0.05, remaining)
                     else:
-                        ev = events.get()
+                        wait_s = 0.05
+                    try:
+                        ev = events.get(timeout=wait_s)
+                    except queue_mod.Empty:
+                        continue
                     etype = ev[0]
                     if etype == "py":
                         _, idx, key, payload, res, err = ev
@@ -1013,6 +1048,9 @@ class Runner:
             st.approved_step = ""
             st.waiting_input = {}
             self.store.save(st)
+            if failed_error.startswith("任务已取消"):
+                self._emit("cancelled", task=st.task_id, error=failed_error)
+                self.trace.log("cancel", error=failed_error)
             self._emit("failed", task=st.task_id, error=st.error)
             return st
         if waiting is not None:
@@ -1070,6 +1108,18 @@ class Runner:
         chain = self._chain_before(st, ctx_fp) if scheme == 2 else None
 
         while st.cursor < len(self.steps):
+            cerr = self._cancel_error()
+            if cerr is not None:
+                cur_step = self.steps[st.cursor].name if st.cursor < len(self.steps) else ""
+                st.status = STATUS_FAILED
+                st.error = cerr
+                st.approved_step = ""
+                st.waiting_input = {}
+                self.store.save(st)
+                self._emit("cancelled", task=st.task_id, step=cur_step, error=cerr)
+                self._emit("failed", task=st.task_id, step=cur_step, error=cerr)
+                self.trace.log("cancel", step=cur_step, error=cerr)
+                return st
             if self._deadline_hit():
                 st.status = STATUS_FAILED
                 st.error = self._timeout_error()

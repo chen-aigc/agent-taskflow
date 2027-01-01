@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
-"""taskflow 运维 CLI：inspect / approve / events / trim-events / compact。
+"""taskflow 运维 CLI：inspect / approve / cancel / list / events / trim-events / compact。
 
 只读写 workdir 的状态/事件文件，不执行步骤（步骤函数在用户脚本里；继续执行用你自己的脚本再 run()）。
 用法：
     python -m taskflow inspect runs/task-1 [--json]
     python -m taskflow approve runs/task-1 --note "可以"
+    python -m taskflow cancel runs/task-1 --note "不要了"
+    python -m taskflow list runs/
     python -m taskflow events runs/task-1 --tail 20 [--follow]
     python -m taskflow trim-events runs/task-1 --keep 500
     python -m taskflow compact runs/task-1
 也可以安装后直接用 `taskflow ...`（pyproject 的 console script）。
 
-退出码：0 成功；1 approve 时任务不在 waiting；2 workdir/状态/参数错误；3 workdir 被其他写者占用。
+退出码：0 成功；1 approve 时任务不在 waiting，或 cancel 时任务未运行/等待；2 workdir/状态/参数错误；
+3 workdir 被其他写者占用（cancel 遇到占用会写 .cancel 请求并返回 0）。
 """
 import argparse
 import json
@@ -140,6 +143,78 @@ def cmd_approve(args):
         store.close()
 
 
+def cmd_cancel(args):
+    """cancel：运行中任务写 .cancel 请求（Runner 尽快收尾）；waiting 任务直接置 failed。"""
+    try:
+        wd = _need_workdir(args.workdir)
+    except FileNotFoundError as exc:
+        _err(str(exc))
+        return 2
+    store = RunStore(wd)
+    try:
+        try:
+            store.acquire_lock(0.0)
+        except RuntimeError:
+            store.request_cancel(args.note)
+            print("已向运行中的任务发出取消请求（note=%r）；Runner 会在步骤间/调度循环中收尾" % args.note)
+            return 0
+        st = store.load()
+        if st is None:
+            _err("state.json 不存在或无法解析：%s" % wd)
+            return 2
+        if st.status != STATUS_WAITING:
+            print("任务未在运行或等待（当前 %s），无需 cancel" % st.status)
+            return 1
+        step_name = st.waiting_step
+        st.status = "failed"
+        st.error = "任务已取消" + ("：" + args.note if args.note else "")
+        st.waiting_step = ""
+        st.approved_step = ""
+        st.waiting_input = {}
+        store.save(st)
+        store.event("cancelled", task=st.task_id, step=step_name, note=args.note)
+        store.event("failed", task=st.task_id, error=st.error)
+        print("已取消等待中的任务（步骤 %s）" % step_name)
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_list(args):
+    """list：扫描 runs 目录下的任务子目录，输出状态/步骤数/成本总览（只读）。"""
+    root = Path(args.runs_dir)
+    if not root.is_dir():
+        _err("runs 目录不存在：%s" % root)
+        return 2
+    rows = []
+    for wd in sorted(p for p in root.iterdir() if p.is_dir()):
+        if not (wd / "state.json").is_file() and not (wd / "steps.jsonl").is_file():
+            continue
+        st = _load_state(wd)
+        if st is None:
+            rows.append({"workdir": str(wd), "task_id": "", "status": "unreadable", "waiting_step": "",
+                         "cursor": None, "steps": 0, "tokens": 0, "cost_si": 0, "error": ""})
+            continue
+        rows.append({"workdir": str(wd), "task_id": st.task_id, "status": st.status,
+                     "waiting_step": st.waiting_step, "cursor": st.cursor, "steps": len(st.steps),
+                     "tokens": st.total_tokens(), "cost_si": st.total_cost_si(),
+                     "error": st.error or ""})
+    if args.as_json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    if not rows:
+        print("（没有任务目录）")
+        return 0
+    print("%-24s %-12s %-10s %-6s %-8s %-9s %-10s %s"
+          % ("name", "task_id", "status", "steps", "tokens", "cost_si", "waiting", "error"))
+    for r in rows:
+        print("%-24s %-12s %-10s %-6s %-8s %-9s %-10s %s"
+              % (Path(r["workdir"]).name[:24], (r["task_id"] or "")[:12], r["status"],
+                 r["steps"], r["tokens"], r["cost_si"], (r["waiting_step"] or "")[:10],
+                 (r["error"] or "")[:50]))
+    return 0
+
+
 def _event_lines(path, tail):
     """读取 events.jsonl 的可解码非空行；tail>0 时只取末尾 N 行。"""
     if not path.exists():
@@ -254,6 +329,14 @@ def build_parser():
     p.add_argument("workdir")
     p.add_argument("--note", default="", help="批准备注")
     p.set_defaults(func=cmd_approve)
+    p = sub.add_parser("cancel", help="取消运行中的任务（写取消请求）或直接取消 waiting 任务")
+    p.add_argument("workdir")
+    p.add_argument("--note", default="", help="取消原因/备注")
+    p.set_defaults(func=cmd_cancel)
+    p = sub.add_parser("list", help="列出 runs 目录下的任务总览（只读）")
+    p.add_argument("runs_dir", nargs="?", default=".")
+    p.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON")
+    p.set_defaults(func=cmd_list)
     p = sub.add_parser("events", help="打印/跟踪 events.jsonl")
     p.add_argument("workdir")
     p.add_argument("--tail", type=int, default=20, help="只显示最后 N 条（0=全部）；默认 20")

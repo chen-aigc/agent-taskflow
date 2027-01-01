@@ -10,6 +10,7 @@
 ├── steps.jsonl     # 步骤结果 journal（追加写；key_scheme=2）
 ├── events.jsonl    # 运行事件（追加写；flush，不保证 fsync）
 ├── .lock           # 单写者锁文件（OS 文件锁；文件可能保留，锁只在运行期持有）
+├── .cancel         # 可选：跨进程取消请求（CLI cancel → Runner 消费后删除）
 ├── <cache>.jsonl   # 可选：Runner(cache_dir=<file>) 指定的动作缓存
 └── <trace>.jsonl   # 可选：Runner(trace_path=<file>) 指定的轨迹
 ```
@@ -100,7 +101,7 @@
 {"ts": 1798700000.123, "event": "step_ok", "task": "task", "step": "draft", "tokens": 1200, "cost_si": 0, "source": "llm"}
 ```
 
-- `event` 名称来自 Runner 的 `_emit`：`run_start`、`step_ok`、`wait`、`approve`、`done`、`failed`（不同事件携带字段以实际写入为准）。
+- `event` 名称来自 Runner 的 `_emit`：`run_start`、`step_ok`、`wait`、`approve`、`cancelled`、`done`、`failed`（不同事件携带字段以实际写入为准；外部取消时状态为 `failed`，事件同时记录 `cancelled` 与 `failed`，错误 `任务已取消[：note]`）。
 - `Runner(on_event=fn)` 收到与 `events.jsonl` 同名的 `name` 和 `fields`；回调异常只写 trace，不影响任务。
 - `events.jsonl` 使用 append + flush（不额外 fsync）；不是恢复的权威数据源。
 - 读取时跳过坏 UTF-8/坏 JSON/非对象行（`events()` 只返回 dict）；`RunStore.trim_events(keep_last=N)` 同样只统计并保留合法事件对象、原子重写只保留最近 N 条；CLI 命令 `events` / `trim-events`。
@@ -126,7 +127,7 @@
 ### 轨迹（`trace_path`）
 
 - `Trace(path)` 可无文件（只保留内存 `rows`）；有路径时 JSONL 追加。
-- 事件：`step_ok`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等。
+- 事件：`step_ok`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`cancel`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等。
 - `Trace.summary()` 汇总 events/steps/retries/fallbacks/cache_hits/waits/failures。
 - 轨迹不是恢复依据；`trace.rows` 会随进程内存增长，长任务可按需关闭文件路径或控制步数。
 
@@ -135,6 +136,13 @@
 - `RunStore.acquire_lock(timeout)`：Windows `msvcrt.locking` / POSIX `flock` 非阻塞加锁；`timeout>0` 每 50ms 重试，超时抛 `RuntimeError("任务目录正在被另一个 Runner 占用：...")`。
 - 进程崩溃时 OS 自动释放文件锁，不会留下“死锁文件”；锁文件本身可能保留在目录中。
 - POSIX 上删除 `.lock` 后重建可绕过锁（已记录的边界）；不要把 workdir 暴露给不可信写者。
+
+### `.cancel`（跨进程取消请求）
+
+- 由 `python -m taskflow cancel <workdir> [--note ...]` 或 `RunStore.request_cancel(note)` 原子写入；
+  Runner 在 `run()` 开始时清除旧标记，并在顺序步骤间、并行调度循环（≤50ms 轮询）与混血事件循环（≤50ms 轮询）检查。
+- 检测到请求后：状态置 `failed`，`error="任务已取消[：note]"`，清空审批字段；并行/混血软放弃在跑 Python 线程、取消在途 job（与任务超时同一套收尾），已完成步骤保留；消费后删除 `.cancel`。
+- CLI `cancel` 若拿到锁则直接取消 `waiting` 任务（状态置 `failed` 并写事件），否则对运行中任务写请求；任务未运行且非 waiting 返回 1。取消是协作/尽力而为，不能强杀 Python 步骤；顺序模式只能在当前步结束后停止。
 
 ## 5. 恢复流程
 

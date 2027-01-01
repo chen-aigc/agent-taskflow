@@ -1,6 +1,6 @@
 # taskflow 设计说明（单机版，v0.15.0）
 
-> 代码在 `src/taskflow/`；运维 CLI：`python -m taskflow inspect/approve/events/trim-events/compact <workdir>`；普通演示 `python examples/demo.py`；Go 内置 job 演示 `python examples/hybrid_demo.py`；C++ worker 注册成 job kind 的演示 `python examples/native_worker_demo.py`（`--no-go` 走 Python 保底）；GPU 常驻 worker 演示 `python examples/gpu_worker_demo.py --device cuda --backend cupy`（本机 RTX 3060 已验证；需 CuPy + NVIDIA 驱动；无 GPU 可 `--device cpu --backend torch`）；没有 Go 时 job 步骤自动走纯 Python 保底（`PyScheduler`）。
+> 代码在 `src/taskflow/`；运维 CLI：`python -m taskflow inspect/approve/cancel/events/trim-events/compact <workdir>`、`list <runs_dir>`；普通演示 `python examples/demo.py`；Go 内置 job 演示 `python examples/hybrid_demo.py`；C++ worker 注册成 job kind 的演示 `python examples/native_worker_demo.py`（`--no-go` 走 Python 保底）；GPU 常驻 worker 演示 `python examples/gpu_worker_demo.py --device cuda --backend cupy`（本机 RTX 3060 已验证；需 CuPy + NVIDIA 驱动；无 GPU 可 `--device cpu --backend torch`）；没有 Go 时 job 步骤自动走纯 Python 保底（`PyScheduler`）。
 > 定位：**本地优先的单机运行时**，不做多用户/多机/UI/平台能力。
 
 ## 一、要解决的问题
@@ -21,7 +21,7 @@ taskflow 把这四件事做成可复用的本地设施，并补上：
 - **单机并行 + Go 并发**：`Step(needs)` 表达 DAG；内置算子（primes/hash/sleep）由 Go 原生执行，轻量默认。
 - **可替换计算后端（通用性）**：`register_job_kind` 把任意行业 worker（C++ / CUDA / GPU / 任意可执行）注册成 job kind：oneshot（`argv(spec)`，每 job 一进程，一行 JSON）或 daemon（`worker`/`worker_args`，常驻热池长驻复用、模型只加载一次）；Go 池与 Python 保底都支持（硬超时杀**进程树**、输出上限、env 注入）；`version` 或 worker 二进制 sha256 指纹自动进 key（换 worker → 重跑/缓存失效）；内置三件套只是默认示例，编排层不绑定行业。
 - **故障恢复强化（v0.12.0）**：`state.json` 损坏/被删时从 `steps.jsonl` 重放出已完成步骤（tokens/cost 从步骤汇总、task_id 由 Runner 补回），按 key 跳过已完成步骤、只补未完成；journal 坏行/半行/非法 UTF-8 跳过；写失败 fail-fast 抛 OSError；worker 崩溃风暴经 retries→fallback；Go 被杀后新调度器续跑（含 native daemon）。
-- **运行级控制**：`Runner(task_timeout=秒)` / `run(timeout=秒)` 任务 deadline（停止提交新步骤 + 协议 `cancel` 取消在途 job；错误 `任务超时（Ns）`）；`token_budget`/`cost_budget_si` 超预算即 failed；`on_event(name, fields)` 事件回调；`python -m taskflow` 运维 CLI（inspect/approve/events/trim-events/compact）。
+- **运行级控制**：`Runner(task_timeout=秒)` / `run(timeout=秒)` 任务 deadline（停止提交新步骤 + 协议 `cancel` 取消在途 job；错误 `任务超时（Ns）`）；`token_budget`/`cost_budget_si` 超预算即 failed；`on_event(name, fields)` 事件回调；`python -m taskflow` 运维 CLI（inspect/approve/cancel/events/trim-events/compact、list）。
 - **Python 保底**：没有 Go 二进制/工具链时，job 步骤自动用 `PyScheduler`（内置算子同校验/输出/超时，受 GIL 限制；native worker 以子进程方式照常执行）；`open_scheduler()` 在 Go 缺失/启动失败时自动回退。
 
 ## 二、状态机（刻意保持极小）
@@ -44,7 +44,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | `GoScheduler` | Go 并发 worker 池 | 内置 `primes/hash/sleep`（Go 原生）+ 自定义 native worker（argv + JSON，硬超时/输出上限）；由调用方 `with`/`close()` 管理 |
 | `PyScheduler` / `open_scheduler` | 纯 Python 保底 / 自动选择 | 没有 Go 也能跑 job 步骤（内置同输出/同校验/同超时，GIL 慢；native worker 子进程可并行）；`open_scheduler` 优先 Go，缺失或启动失败回退 Python |
 | `JobKind` / `register_job_kind` | 行业扩展点 | 代码级注册自定义 kind：`normalize(job)` 校验白名单 + oneshot `argv(spec)` 或 daemon `worker/worker_args` + `env`/`version`/`startup_timeout_ms`；受信配置，不是运行期插件；worker 身份进 key |
-| `python -m taskflow` CLI | 运维入口 | `inspect`（只读，JSON/文本）、`approve --note`（持单写者锁）、`events --tail/--follow`、`trim-events --keep`、`compact`；不执行步骤，继续跑用你的脚本 |
+| `python -m taskflow` CLI | 运维入口 | `inspect`（只读，JSON/文本）、`approve --note`（持单写者锁）、`cancel --note`（运行中写 `.cancel` 请求；waiting 直接 failed）、`list`（只读扫描 runs 目录）、`events --tail/--follow`、`trim-events --keep`、`compact`；不执行步骤，继续跑用你的脚本 |
 
 ## 四、最小用法
 
@@ -120,7 +120,7 @@ worker 身份           version 或 worker 二进制 sha256 前 16 位进入 key
 任务超时/取消          task_timeout / run(timeout=)；到点停止提交新步骤 + Go 协议 cancel 取消在途 job；并行/混血在跑 Python 线程软放弃；顺序模式步骤间检查；error=任务超时（Ns）；同一调度器可继续用
 成本预算              token_budget / cost_budget_si；run 开始前与步骤落盘后检查累计，超限 → failed（成本超预算：…），不再提交新步骤；在途 job 不追溯取消；预算失败粘性，同预算重跑仍 failed
 事件回调              on_event(name, fields) 同步回调；异常被吞并写 trace（event_callback_error）；不改变 task 结果
-运维 CLI              inspect（只读）/ approve（持锁写批准；非 waiting 返回 1）/ events --tail/--follow / trim-events / compact；错误目录返回码 2
+运维 CLI              inspect（只读）/ approve（持锁写批准；非 waiting 返回 1）/ cancel（运行中写 .cancel；waiting 直接 failed；未运行返回 1）/ list（只读扫描 runs 目录）/ events --tail/--follow / trim-events / compact；错误目录返回码 2
 故障恢复              state.json 损坏/删除 → 从 steps.jsonl 重放已完成步骤并按 key 跳过（不重复执行/扣费）；journal 坏行/半行/非法 UTF-8 跳过；写失败 fail-fast 抛 OSError；崩溃 worker 重起；kill Go 后新调度器续跑 native daemon 作业
 daemon 热池          ok=false 后复用；超时/坏 JSON/崩溃/洪泛丢弃重起；4 并发各占一个 worker；启动超时/坏 ready → 失败；进程树回收（Windows taskkill /T /F，POSIX 进程组）
 Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间占在途名额）→ fallback → failed；queued 步不再提交
@@ -137,7 +137,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 3,813 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 3,974 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
 
@@ -149,7 +149,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 · native worker 边界：argv/spawn 直接 exec 不经 shell；硬超时杀进程树（Windows taskkill /T /F；POSIX 杀进程组；worker 故意 detached 的进程不保证回收）；stdout/常驻响应 ≤ max_output（默认 1MiB/≤64MiB）、stderr ≤64KiB，超限失败；不强制 CPU/内存/磁盘配额（容器/cgroup 或 worker 自限）；不可信输入必须经 normalize 校验后才能进 argv/request
 · daemon 热池：worker 只启动一次（ready 握手 ≤ startup_timeout_ms，默认 30s）；按 (spawn, env, max_output) 分池；空闲 ≤ workers；ok=false 复用，超时/崩溃/坏响应/洪泛丢弃重起；GPU 真机已在本机验证（CuPy、PyTorch CUDA 与 CUDA C++ 三个后端在 RTX 3060 上真实执行；见 docs/gpu_verification.md 与 docs/verification.md）；Windows 原生 nvcc/MSVC 未装，CUDA C++ 在 Docker Linux 容器编译运行；--device cpu smoke 已过
 · Python 步骤 timeout 是软超时（线程不可强杀）；要硬超时请用 job（内置 Go 算子检查 context；native worker 到点杀进程，v0.11 起杀进程树）
-· 任务级超时/取消是尽力而为：并行/混血在跑 Python 线程软放弃（后台可能继续跑完）；顺序模式只在步骤间检查；取消 job 后结果标记「已取消」并丢弃；预算超限不追溯取消在途 job
+· 任务级超时/外部取消是尽力而为：并行/混血在跑 Python 线程软放弃（后台可能继续跑完）；顺序模式只在步骤间检查；取消 job 后结果标记「已取消」并丢弃；预算超限不追溯取消在途 job；外部 cancel 通过 .cancel 请求协作完成（≤50ms 轮询），不能强杀 Python 步骤
 · 运维 CLI 的 approve 与 Runner.approve 同语义（无鉴权，受信本地；持 workdir 单写者锁）；cancel/budget/on_event 不是安全边界
 · Python 保底（PyScheduler）：内置算子无子进程、协作 deadline 超时、受 GIL 限制（hash 10M×10 单作业 Go 0.164s vs Py 8.14s，4 并行 0.163s vs 32.9s）；native worker 以子进程执行、可并行
 · Step.version 是主动失效：不升 version 时改实现仍会命中旧结果/缓存；默认 key 与旧版一致
@@ -164,8 +164,8 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 
 ```
 src/taskflow/__init__.py             导出
-src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,365 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
-src/taskflow/cli.py                  运维 CLI（约 287 行；inspect/approve/events/trim-events/compact；非 UTF-8 代码页输出不崩）
+src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,415 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
+src/taskflow/cli.py                  运维 CLI（约 370 行；inspect/approve/cancel/list/events/trim-events/compact；非 UTF-8 代码页输出不崩）
 src/taskflow/__main__.py             `python -m taskflow` 入口（8 行）
 src/taskflow/state.py                TaskState / RunStore（state.json 原子写 + steps.jsonl journal + events；坏行跳过；state.json 损坏/缺失时从 journal 重放已完成步骤）
 src/taskflow/cache.py                Cache（上限/淘汰/墓碑/compact）
