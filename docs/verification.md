@@ -1,6 +1,6 @@
 # 全量验证报告（v0.15.0）
 
-> 日期：2026-12-31 · 范围：**本机所有能够执行的自动化测试、示例、CLI、安装包、基准、压力、故障注入与 GPU 真机验证**，以及通过 Docker Desktop（Linux 容器、GPU 透传）补齐的 **ASan/UBSan** 与 **CUDA C++（nvcc）** 验证。仍无法执行的项目在文末单独列出，不做「已验证」声明。
+> 日期：2026-12-31（2027-01-01 补充 20+2 分钟浸泡与 `state.json` ENOSPC 注入） · 范围：**本机所有能够执行的自动化测试、示例、CLI、安装包、基准、压力、故障注入与 GPU 真机验证**，以及通过 Docker Desktop（Linux 容器、GPU 透传）补齐的 **ASan/UBSan** 与 **CUDA C++（nvcc）** 验证。仍无法执行的项目在文末单独列出，不做「已验证」声明。
 >
 > 环境：
 > - Windows 11、16 核 CPU、Python 3.12.10、Go 1.23.4、MSYS2 g++ 16.2、NVIDIA RTX 3060 Laptop GPU（6GB）、驱动 616.56（CUDA UMD 13.4）。
@@ -61,6 +61,10 @@
 | `benchmarks/hybrid_soak.py` 2 分钟 chaos（workers=8，seed=99，gate-every 5，chaos-every 30，fsync-every 10） | **120.0s / 920 周期（normal 890 / waiting 153 / chaos 30）/ 18,313 步 / 14,840 Go 作业 / 0 失败**；缓存命中 889；**kill Go 30/30 恢复**；**152.55 步/s**；周期 p50 84.7ms / p95 246.5ms / max 875.0ms / avg 125.5ms；Go RSS 6.3→8.1MB（峰 10.9）；Py 24.2→24.8MB；线程 2–7 |
 
 > 更长的 12 分钟主浸泡 + 2 分钟 chaos 结果仍保留在 `docs/hybrid_soak_long_results.json` / `docs/hybrid_soak_long_chaos_results.json`（v0.12.0 运行：7,393 周期 / 148,892 步 / 0 失败；31/31 kill Go 恢复）。v0.15.0 的改动是新增 CUDA worker 示例与文档，未改运行时代码；基准/浸泡数字沿用 v0.14.0 当前运行时验证结果。
+>
+> **2027-01-01 更长浸泡（当前代码，16 核 Windows）**：20 分钟主浸泡（workers=8，seed=20261231，gate-every 7，chaos-every 2000，fsync-every 20）12,211 周期（normal 12,205 / waiting 1,744 / chaos 6）/ 245,916 步 / 195,400 个 Go 作业 / **0 失败** / kill Go **6/6 恢复** / 缓存命中 12,204 / **204.92 步/秒** / 周期 p50 78.7ms、p95 171.1ms、max 863.4ms / Go RSS 6.3→12.4MB（max 13.1）/ Py RSS 25.9→26.2MB（max 26.5）；2 分钟高频 chaos（seed=99，gate-every 5，chaos-every 30，fsync-every 10）936 周期（normal 905 / waiting 156 / chaos 31）/ 18,628 步 / 15,100 个 Go 作业 / **0 失败** / **kill Go 31/31 恢复** / **155.22 步/秒** / p50 86.2ms、p95 215.6ms、max 867.6ms。结果：`docs/hybrid_soak_20min_results.json`、`docs/hybrid_soak_20min_chaos_results.json`。**仍不是 24h**；断电/真实磁盘满/真实权限错误的长跑故障注入仍未做。
+>
+> **2027-01-01 写失败注入扩展**：`tests/test_fault_injection.py::test_write_failure_fail_fast_then_recover` 增加 `state.json` 模拟 ENOSPC 原子写失败：`OSError` fail-fast、旧 state.json 保持完整、锁释放，恢复后只补未完成步骤。
 
 ## 4. GPU 真机验证汇总
 
@@ -81,7 +85,7 @@
 
 1. **Windows 原生 nvcc/MSVC CUDA 编译**：Windows 侧仍没有 CUDA Toolkit/MSVC；CUDA C++ worker 的编译与运行是在 Docker Linux 容器（nvcc 12.4.131）中完成，GPU 通过 Docker Desktop 透传到 RTX 3060。**CUDA C++ 路径本身已验证**，只是不在 Windows 原生工具链上编译。
 2. **本机 Windows 原生 ASan/UBSan**：MSYS g++ 16.2 缺 `libasan`/`libubsan`；已用 Docker Linux g++ 14.2 完成（236 例 bad=0）。
-3. **24 小时长稳**：未跑 24h；当前代码跑了 2+2 分钟浸泡，另有 v0.12.0 的 12+2 分钟结果保留。断电、真实磁盘满、真实权限错误的长跑故障注入仍未做。
+3. **24 小时长稳**：未跑 24h；当前代码已跑 2+2 分钟与 20+2 分钟浸泡（2027-01-01，20 分钟主浸泡 12,211 周期 / 245,916 步 / 0 失败，6/6 kill Go 恢复；2 分钟 chaos 31/31 恢复），另有 v0.12.0 的 12+2 分钟结果保留。断电、真实磁盘满、真实权限错误的长跑故障注入仍未做（已用 monkeypatch 注入 ENOSPC 验证 state.json 写失败恢复）。
 4. **Linux / macOS 本地运行**：本机为 Windows；Linux 容器用于 ASan/UBSan 与 CUDA C++ 验证，完整 Linux/macOS 测试矩阵由 GitHub Actions CI 覆盖（最新 run 见上）。
 5. **GPU 显存/多卡配额调度**：未实现，也不在本次验证范围；taskflow 只注入 `CUDA_VISIBLE_DEVICES` 并做进程级并发、超时、输出上限与进程树回收。
 6. **CI 中没有 GPU/nvcc**：5 条 Python GPU 用例在 CI 自动 skip；CUDA C++ worker 不在普通 CI 运行；真机结果来自本机 RTX 3060 + Docker GPU 透传实测。

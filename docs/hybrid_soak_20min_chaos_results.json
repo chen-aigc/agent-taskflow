@@ -1,0 +1,435 @@
+{
+  "minutes_requested": 2.0,
+  "elapsed_sec": 120.0,
+  "workers": 8,
+  "seed": 99,
+  "cycles": 936,
+  "normal_cycles": 905,
+  "waiting_cycles": 156,
+  "chaos_cycles": 31,
+  "restarts": 31,
+  "recovered_chaos": 31,
+  "total_steps": 18628,
+  "total_expected_steps": 18256,
+  "total_jobs_submitted": 15100,
+  "cache_hits": 904,
+  "steps_per_sec": 155.22,
+  "cycle_ms": {
+    "p50": 86.2,
+    "p95": 215.6,
+    "max": 867.6,
+    "avg": 124.4,
+    "count": 936
+  },
+  "go_rss_mb": {
+    "samples": 22,
+    "start": 6.4,
+    "end": 9.3,
+    "min": 6.4,
+    "max": 11.0
+  },
+  "py_rss_mb": {
+    "samples": 24,
+    "start": 24.5,
+    "end": 25.0,
+    "min": 24.5,
+    "max": 25.1
+  },
+  "threads_min": 2,
+  "threads_max": 7,
+  "samples": [
+    {
+      "t": 0.0,
+      "go_rss_mb": 6.4,
+      "py_rss_mb": 24.5,
+      "threads": 5,
+      "pumps": 1
+    },
+    {
+      "t": 5.0,
+      "go_rss_mb": 8.3,
+      "py_rss_mb": 24.9,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 10.0,
+      "go_rss_mb": 9.3,
+      "py_rss_mb": 25.0,
+      "threads": 7,
+      "pumps": 1
+    },
+    {
+      "t": 15.0,
+      "go_rss_mb": null,
+      "py_rss_mb": 24.9,
+      "threads": 2,
+      "pumps": 0
+    },
+    {
+      "t": 20.1,
+      "go_rss_mb": 7.7,
+      "py_rss_mb": 25.1,
+      "threads": 7,
+      "pumps": 1
+    },
+    {
+      "t": 25.1,
+      "go_rss_mb": 8.8,
+      "py_rss_mb": 25.1,
+      "threads": 7,
+      "pumps": 1
+    },
+    {
+      "t": 30.1,
+      "go_rss_mb": 10.8,
+      "py_rss_mb": 25.0,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 35.1,
+      "go_rss_mb": 7.0,
+      "py_rss_mb": 25.1,
+      "threads": 5,
+      "pumps": 1
+    },
+    {
+      "t": 40.1,
+      "go_rss_mb": 8.2,
+      "py_rss_mb": 25.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 45.1,
+      "go_rss_mb": 9.1,
+      "py_rss_mb": 25.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 50.1,
+      "go_rss_mb": 10.8,
+      "py_rss_mb": 25.1,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 55.1,
+      "go_rss_mb": 7.3,
+      "py_rss_mb": 25.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 60.1,
+      "go_rss_mb": 8.6,
+      "py_rss_mb": 25.0,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 65.1,
+      "go_rss_mb": 11.0,
+      "py_rss_mb": 25.0,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 70.1,
+      "go_rss_mb": 7.1,
+      "py_rss_mb": 25.0,
+      "threads": 5,
+      "pumps": 1
+    },
+    {
+      "t": 75.1,
+      "go_rss_mb": 8.4,
+      "py_rss_mb": 25.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 80.2,
+      "go_rss_mb": 9.6,
+      "py_rss_mb": 25.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 85.2,
+      "go_rss_mb": 7.1,
+      "py_rss_mb": 25.0,
+      "threads": 5,
+      "pumps": 1
+    },
+    {
+      "t": 90.2,
+      "go_rss_mb": 8.4,
+      "py_rss_mb": 25.1,
+      "threads": 7,
+      "pumps": 1
+    },
+    {
+      "t": 95.2,
+      "go_rss_mb": 9.3,
+      "py_rss_mb": 25.1,
+      "threads": 6,
+      "pumps": 1
+    },
+    {
+      "t": 100.2,
+      "go_rss_mb": 7.1,
+      "py_rss_mb": 25.0,
+      "threads": 5,
+      "pumps": 1
+    },
+    {
+      "t": 105.2,
+      "go_rss_mb": 8.0,
+      "py_rss_mb": 25.0,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 110.2,
+      "go_rss_mb": 9.3,
+      "py_rss_mb": 25.0,
+      "threads": 4,
+      "pumps": 0
+    },
+    {
+      "t": 115.2,
+      "go_rss_mb": null,
+      "py_rss_mb": 25.0,
+      "threads": 2,
+      "pumps": 0
+    }
+  ],
+  "chaos_records": [
+    {
+      "cycle": 30,
+      "sec": 0.853,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 60,
+      "sec": 0.854,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 90,
+      "sec": 0.864,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 120,
+      "sec": 0.852,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 150,
+      "sec": 0.852,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 180,
+      "sec": 0.868,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 210,
+      "sec": 0.851,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 240,
+      "sec": 0.853,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 270,
+      "sec": 0.854,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 300,
+      "sec": 0.852,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 330,
+      "sec": 0.852,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 360,
+      "sec": 0.847,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 390,
+      "sec": 0.855,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 420,
+      "sec": 0.852,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 450,
+      "sec": 0.854,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 480,
+      "sec": 0.855,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 510,
+      "sec": 0.851,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 540,
+      "sec": 0.85,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 570,
+      "sec": 0.855,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 600,
+      "sec": 0.85,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 630,
+      "sec": 0.841,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 660,
+      "sec": 0.842,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 690,
+      "sec": 0.852,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 720,
+      "sec": 0.864,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 750,
+      "sec": 0.855,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 780,
+      "sec": 0.855,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 810,
+      "sec": 0.863,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 840,
+      "sec": 0.843,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 870,
+      "sec": 0.851,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 900,
+      "sec": 0.855,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    },
+    {
+      "cycle": 930,
+      "sec": 0.851,
+      "done_before_kill": 0,
+      "recovered": true,
+      "recovered_steps": 12
+    }
+  ],
+  "expected": {
+    "hash_small": "4ce4713a407b2125",
+    "hash_big": "58c16223072b1225",
+    "primes": 78498
+  },
+  "failures": []
+}

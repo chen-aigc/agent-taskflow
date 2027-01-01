@@ -70,7 +70,7 @@
 | 失败后继续提交合法 job | 正常成功（worker 池不受影响） | 同左 | 同上 |
 | state.json 损坏/删除 | 从 steps.jsonl 重放已完成步骤（按 key 跳过、不重复执行；tokens/cost 从步骤汇总）；无 journal 时当无状态 | 同左 | `test_fault_injection.py::test_corrupt_or_deleted_state_json_recovers_from_journal` |
 | journal 坏行 | 半行/非法 UTF-8/坏 JSON/结构不对只跳过该行；已完成不重跑；DONE compact 清掉坏行 | 同左 | `test_fault_injection.py::test_journal_bad_lines_only_skip_bad_rows` |
-| 写失败（journal 只读） | fail-fast 抛 OSError；恢复权限后续跑只补未完成步骤（不重跑已完成） | 同左 | `test_fault_injection.py::test_write_failure_fail_fast_then_recover` |
+| 写失败（journal 只读 / state.json 模拟 ENOSPC） | fail-fast 抛 OSError；旧 state.json 保持完整、锁释放；恢复权限/磁盘后续跑只补未完成步骤（不重跑已完成） | 同左 | `test_fault_injection.py::test_write_failure_fail_fast_then_recover` |
 | worker 崩溃风暴 | 每次 attempt 重起都崩 → retries→fallback（attempts=3、source=fallback、trace 2 次 retry）；后续 kind 正常 | 同左 | `test_fault_injection.py::test_worker_crash_storm_retries_then_fallback` |
 | kill Go（native daemon 作业） | 任务 failed（Go 调度器意外退出）；新调度器同 workdir 恢复 done、source=native:slow_d | 同左 | `test_fault_injection.py::test_kill_go_during_native_daemon_and_resume` |
 | C++ 参考 worker 参数 fuzz | 不适用 | 本地 96 例 bad=0；CI ASan/UBSan 200 例 + GLIBCXX 加固 200 例 | `benchmarks/hybrid_cpp_fuzz.py` |

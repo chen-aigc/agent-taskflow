@@ -204,6 +204,15 @@
 
 结果：`docs/hybrid_soak_long_results.json`、`docs/hybrid_soak_long_chaos_results.json`。仍为单机本地长跑（12+2 分钟），不是 24h；断电/磁盘满/权限错误未做长跑故障注入。
 
+### 更长浸泡（2027-01-01，本机 16 核 Windows）
+
+| 浸泡 | 周期 | 步 / 作业 | 结果 |
+|---|---|---|---|
+| **20 分钟主浸泡**（workers=8，seed=20261231，gate-every 7，chaos-every 2000，fsync-every 20） | 12,211（normal 12,205 / waiting 1,744 / chaos 6） | 245,916 步 / 195,400 个 Go 作业 | **0 失败**；kill Go **6/6 恢复**；缓存命中 12,204；restarts 6；**204.92 步/秒**；周期 p50 78.7ms / p95 171.1ms / max 863.4ms / avg 96.1ms；Go RSS 6.3→12.4MB（max 13.1）；Py RSS 25.9→26.2MB（max 26.5）；线程 2..7 |
+| **2 分钟高频 chaos**（workers=8，seed=99，gate-every 5，chaos-every 30，fsync-every 10） | 936（normal 905 / waiting 156 / chaos 31） | 18,628 步 / 15,100 个 Go 作业 | **0 失败**；**kill Go 31/31 恢复**；缓存命中 904；restarts 31；**155.22 步/秒**；周期 p50 86.2ms / p95 215.6ms / max 867.6ms / avg 124.4ms；Go RSS 6.4→9.3MB（max 11.0）；Py RSS 24.5→25.0MB（max 25.1）；线程 2..7 |
+
+结果：`docs/hybrid_soak_20min_results.json`、`docs/hybrid_soak_20min_chaos_results.json`。仍为单机本机（Windows 16 核）运行，**不是 24h**；断电/真实磁盘满/真实权限错误的长跑故障注入仍未做（已增加 `state.json` 模拟 ENOSPC 写失败的单元故障注入，见 `test_fault_injection.py`）。
+
 ## 五·十、本地极限基准（v0.7.0，2026-12-31，本机 16 核）
 
 `python benchmarks/local_extreme.py --out docs/local_extreme_results.json`（`fsync=False`；7 场景 0 失败）：

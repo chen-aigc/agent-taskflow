@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """故障注入测试：state.json 损坏/删除、journal 坏行、worker 崩溃风暴、写入失败、kill Go（native daemon）。"""
+import errno
 import json
 import os
 import stat
@@ -150,7 +151,7 @@ def test_worker_crash_storm_retries_then_fallback(tmp_path):
 # --------------------------------------------------------------------------
 # 4) 写失败（journal 只读）：fail-fast 抛 OSError；恢复权限后续跑不重跑已完成步骤
 # --------------------------------------------------------------------------
-def test_write_failure_fail_fast_then_recover(tmp_path):
+def test_write_failure_fail_fast_then_recover(tmp_path, monkeypatch):
     wd = tmp_path / "w"
     calls = []
     st = Runner([_mk("a", calls)], wd, fsync=False).run()
@@ -166,6 +167,31 @@ def test_write_failure_fail_fast_then_recover(tmp_path):
     st2 = Runner([_mk("a", calls), _mk("b", calls)], wd, fsync=False).run()
     assert st2.status == STATUS_DONE and calls == ["b"], "权限恢复后应跳过 a、只补跑 b"
     assert st2.steps["a"]["data"] == {"s": "a"} and st2.steps["b"]["data"] == {"s": "b"}
+
+    # 模拟磁盘满（ENOSPC）：state.json 原子写失败 → OSError fail-fast；
+    # 旧 state.json 保持完整、锁已释放；恢复正常后重跑只补未完成步骤
+    import taskflow.state as state_mod
+
+    real_write = state_mod._atomic_write_text
+    calls2 = []
+    wd2 = tmp_path / "w_enospc"
+    st0 = Runner([_mk("a", calls2)], wd2, fsync=False).run()
+    assert st0.status == STATUS_DONE and calls2 == ["a"]
+    old_state_text = (wd2 / "state.json").read_text(encoding="utf-8")
+
+    def boom(path, text, fsync=True):
+        if str(path).endswith("state.json"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(path, text, fsync=fsync)
+
+    monkeypatch.setattr(state_mod, "_atomic_write_text", boom)
+    with pytest.raises(OSError) as excinfo:
+        Runner([_mk("a", calls2), _mk("b", calls2)], wd2, fsync=False).run()
+    assert excinfo.value.errno == errno.ENOSPC
+    assert (wd2 / "state.json").read_text(encoding="utf-8") == old_state_text, "state.json 原子写失败不得损坏旧文件"
+    monkeypatch.setattr(state_mod, "_atomic_write_text", real_write)
+    st3 = Runner([_mk("a", calls2), _mk("b", calls2)], wd2, fsync=False).run()
+    assert st3.status == STATUS_DONE and calls2 == ["a", "b"], "恢复后应跳过已完成的 a，只补跑 b"
 
 
 # --------------------------------------------------------------------------
