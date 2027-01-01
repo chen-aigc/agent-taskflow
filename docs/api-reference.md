@@ -21,7 +21,7 @@ Step(
     needs=None, job=None, timeout=None,
     retry_delay=0.0, retry_backoff=2.0, retry_max_delay=30.0, retry_jitter=0.0,
     version=None, token_budget=None, cost_budget_si=None, when=None,
-    fanout=None, fanout_workers=None, subflow=None,
+    fanout=None, fanout_workers=None, subflow=None, process=False,
 )
 ```
 
@@ -34,7 +34,7 @@ Step(
 | `retries` | `>=0` 整数；最多尝试 `1 + retries` 次 |
 | `fallback` | 可调用；所有重试都失败后以同一 payload 调用一次；受同一 `timeout` 限制 |
 | `cache` | `bool`；为真且 Runner 配了缓存时按 key 复用结果；只对纯/幂等且贵的步骤开启 |
-| `timeout` | 正数秒或 `None`；Python 步骤软超时；job 步骤作为硬超时 `timeout_ms` 下发 |
+| `timeout` | 正数秒或 `None`；Python 步骤默认软超时；`process=True` 时为子进程硬超时；job 步骤作为硬超时 `timeout_ms` 下发 |
 | `retry_delay` / `retry_max_delay` | 非负数秒；退避基数与上限 |
 | `retry_backoff` | `>=1` 的数；默认 2.0 |
 | `retry_jitter` | `[0,1]`；在计算出的延迟上乘 `1 + U(-jitter, jitter)`，结果不小于 0 |
@@ -42,6 +42,7 @@ Step(
 | `token_budget` | 非负整数或 `None`；单步结果 `tokens` 超限 → 任务 `failed`（错误 `步骤 <name> 超预算：tokens X > Y`）；具有粘性（同预算重跑仍 failed），不进入 key |
 | `cost_budget_si` | 非负整数或 `None`；单步 `cost_si` 超限同理（错误 `步骤 <name> 超预算：cost_si X > Y`） |
 | `when` | 可调用 `cond(payload) -> bool` 或 `None`；为假时本步不执行，记录 `ok=True`、`skipped=True`、`source="skipped"`、`data=None`、成本 0 的已完成条目（下游 prior 取到 `None`）；条件异常按普通步骤异常进入重试/降级/失败；**不参与 key**（条件应由 payload 确定，否则放进 `version`/`context`）；缓存命中时不再求值 |
+| `process` | `bool`（默认 `False`）；为真时普通 Python 步骤在独立子进程执行（`python -m taskflow.runner`）：`fn` 必须可 pickle（模块级函数，不能是闭包/lambda/`__main__` 内定义），`payload` 也须可 pickle；`Step.timeout` 到点、任务级 deadline、`.cancel` 或 Runner 收尾都会杀掉子进程树（硬超时/硬取消）；支持返回 `StepResult`/普通值/`WAITING`，异常类型尽量保留（未知类型为 `RuntimeError`）；不能与 `job`/`fanout`/`subflow` 同用；`fallback` 仍在主进程按软超时执行 |
 | `fanout` | 可调用 `items_fn(payload) -> list/tuple` 或 `None`；运行时按原 payload 计算 items，并对每个 item 并发调用 `fn`（item 级 payload = 原 payload + `item`/`index`/`total`）；结果按 items 顺序聚合为 `data` 列表，`tokens`/`cost_si` 求和，`source="fanout"`；空 items → `data=[]`；items 超过 10000 抛 `ValueError`；任一 item 异常/`WAITING` 使整个步骤按 `retries` 重试、再走 `fallback`/失败（整批仍是单个幂等步骤，key/journal/cache 原子覆盖，重试会重跑全部 items）；不能与 `job` 同用 |
 | `fanout_workers` | 正整数或 `None`；fan-out 内并发线程数，默认 `min(len(items), max(1, os.cpu_count()))`；`fn` 需线程安全 |
 | `subflow` | `Step` 列表或可调用 `spec(payload) -> list[Step]`；列表须非空、≤1000 个、名称唯一；不能与 `fn`/`job`/`fanout` 同用。父步骤内运行嵌套 `Runner`（目录 `<workdir>/subflows/wf-<sha1(step.name)[:12]>/`，独立 state/journal/trace/cache/锁）；子 Runner 的 context = 父 payload 去掉 `approved`/`note`/`override`（即父 context + prior），子步骤用 `q["context"]["prior"]` 读取父依赖结果；结果 `data={子步骤名: data}`、`tokens`/`cost_si` 为子任务累计、`source="subflow"`；子工作流 `WAITING` 向上传播，父步骤 `approve(note, by)` 后重入时把审批（note/by）转发给子 Runner；子失败抛异常按父步骤 `retries`/`fallback`/失败处理；父步骤幂等复跑不再执行子工作流；子 job 步骤由子 Runner 自动 PyScheduler 运行；`Step.timeout` 作为子任务 `task_timeout` |
@@ -138,7 +139,7 @@ GoScheduler(go_bin, workers=None, cwd=None, env=None, startup_timeout=10.0, job_
 - `job_timeout_ms`：默认 job 超时毫秒；`Step.timeout` 可覆盖。
 - `daemon_idle_ms`：非负整数，默认 `0`（关闭）；常驻 worker 空闲超过该毫秒数时自动 graceful shutdown（下次 job 新起 worker）；>0 时通过 `-daemon-idle-ms` 传给 Go 调度器。
 - 属性：`backend="go"`、`workers`、`submitted`（已提交 job 数）。
-- 方法：`submit(job_id, kind, spec)`（阻塞背压）、`get_event(timeout=None)`、`cancel(job_id)`、`close(timeout=5.0)`；支持 `with`。
+- 方法：`submit(job_id, kind, spec)`（阻塞背压）、`get_event(timeout=None)`、`cancel(job_id)`、`resize(workers)`（1..1024 整数；运行期动态调整 worker 数，更新 `workers` 属性并返回它）、`close(timeout=5.0)`；支持 `with`。
 
 ### `PyScheduler`
 
@@ -147,7 +148,7 @@ PyScheduler(workers=None, job_timeout_ms=600_000, daemon_idle_ms=0)
 ```
 
 - 属性：`backend="python"`、`workers`、`submitted`。
-- 方法同 `GoScheduler`：`submit(job_id, kind, spec)`、`get_event(timeout=None)`、`cancel(job_id)`、`close(timeout=5.0)`；支持 `with`。
+- 方法同 `GoScheduler`：`submit(job_id, kind, spec)`、`get_event(timeout=None)`、`cancel(job_id)`、`resize(workers)`、`close(timeout=5.0)`；支持 `with`。
 - 内置 `primes/hash/sleep` 为 Python 实现（受 GIL 限制）；native worker 以子进程/daemon 热池运行，可并行。
 - `daemon_idle_ms`：非负整数，默认 `0`；空闲超时后空闲 worker 被 shutdown（等待 1s 未退再杀进程树），下次 job 自动重起。
 - `Runner` 未传 scheduler 且有 job 步骤时自动使用本类（本次 run 结束自动关闭）。
@@ -161,7 +162,7 @@ open_scheduler(go_bin=None, workers=None, job_timeout_ms=600_000, python_fallbac
 - `go_bin` 指向存在文件 → 尝试 `GoScheduler`；启动失败且 `python_fallback=True` → 回退 `PyScheduler`（`fallback_reason` 保存原因）。
 - `go_bin` 为 `None`/不存在 → `PyScheduler`；`python_fallback=False` 时抛 `FileNotFoundError`/启动异常。
 - 运行期回退：外部 `GoScheduler` 进程意外退出（EOF）时，`Runner` 首次自动创建 `PyScheduler` 接管：重启事件泵、重提交在途 job（**至少一次**语义，已完成步骤不重跑）、写 `scheduler_fallback` 事件与 trace；回退后再次退出才使任务 `failed`。回退调度器由 Runner 收尾关闭；非 Go backend 的调度器退出仍按原 fail-closed 处理。
-- 返回对象有 `backend`（`"go"`/`"python"`）、`workers`、`submit`/`get_event`/`cancel`/`close`；回退时有 `fallback_reason`；`daemon_idle_ms` 同时传给 Go/Python 调度器。
+- 返回对象有 `backend`（`"go"`/`"python"`）、`workers`、`submit`/`get_event`/`cancel`/`resize`/`close`；回退时有 `fallback_reason`；`daemon_idle_ms` 同时传给 Go/Python 调度器。
 
 ## Job kind 注册
 

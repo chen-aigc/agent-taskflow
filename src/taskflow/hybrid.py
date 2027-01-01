@@ -212,6 +212,17 @@ class GoScheduler:
                 raise RuntimeError("Go 调度器未运行")
             self._write({"op": "cancel", "id": job_id})
 
+    def resize(self, workers):
+        """动态调整 Go 调度器 worker 数（1..1024）；新提交的 job 使用新并发度，返回更新后的 workers。"""
+        if isinstance(workers, bool) or not isinstance(workers, int) or not (1 <= workers <= 1024):
+            raise ValueError("workers 必须是 1..1024 的整数：%r" % (workers,))
+        with self._send_lock:
+            if self._closed or self._proc is None or self._proc.poll() is not None:
+                raise RuntimeError("Go 调度器未运行")
+            self._write({"op": "resize", "workers": workers})
+            self.workers = workers
+        return self.workers
+
     def ping(self, timeout=5.0):
         """同步 ping（测试用）；期间若收到 result 消息会放回队列尾部（可能乱序）。"""
         with self._send_lock:

@@ -274,6 +274,40 @@ def test_daemon_worker_reuse_parallel_and_env(kinds, worker, built, tmp_path):
             # 不支持的协议版本：job 失败并给出协议版本错误
             badp = _one(sched, "badp", {"kind": "py_daemon_bad", "mode": "calc", "n": 1})
             assert badp["ok"] is False and "协议版本" in badp["error"], (eng, badp)
+            # 动态扩缩容 resize：增到 4 实际并行；缩到 1 实际串行；非法参数 ValueError
+            def _collect(ids):
+                got = {}
+                while len(got) < len(ids):
+                    ev = sched.get_event(timeout=15.0)
+                    assert ev is not None, (eng, ids, got)
+                    if ev.get("op") == "result" and ev.get("id") in ids:
+                        got[ev["id"]] = ev
+                return got
+
+            for badn in (0, -1, True, 1.5, "2", 1025):
+                with pytest.raises(ValueError):
+                    sched.resize(badn)
+            sched.resize(4)
+            assert sched.ping()["workers"] == 4, eng
+            t0 = time.perf_counter()
+            ids_up = ["up_%d" % i for i in range(4)]
+            for jid in ids_up:
+                sched.submit_job(jid, {"kind": "sleep", "ms": 250})
+            up_res = _collect(ids_up)
+            dt_up = time.perf_counter() - t0
+            assert all(up_res[jid].get("ok") for jid in ids_up), (eng, up_res)
+            assert dt_up < 0.9, "%s resize(4) 应并行约 0.25s，实际 %.3fs" % (eng, dt_up)
+            sched.resize(1)
+            assert sched.ping()["workers"] == 1, eng
+            time.sleep(0.3)   # 等空闲 worker 消费 retire 令牌
+            t0 = time.perf_counter()
+            ids_dn = ["dn_%d" % i for i in range(4)]
+            for jid in ids_dn:
+                sched.submit_job(jid, {"kind": "sleep", "ms": 200})
+            dn_res = _collect(ids_dn)
+            dt_dn = time.perf_counter() - t0
+            assert all(dn_res[jid].get("ok") for jid in ids_dn), (eng, dn_res)
+            assert dt_dn >= 0.65, "%s resize(1) 应串行约 0.8s，实际 %.3fs" % (eng, dt_dn)
     # 空闲回收：daemon_idle_ms 超时后空闲 worker 被关闭，下一次 job 新起 PID
     for eng, make in (("python", lambda: PyScheduler(workers=1, daemon_idle_ms=120)),
                       ("go", lambda: GoScheduler(built["go"], workers=1, daemon_idle_ms=120))):

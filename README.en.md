@@ -19,6 +19,8 @@ Ordinary scripts lose progress when they crash, rerun expensive calls after a re
 - **Human-in-the-loop**: a step returns `WAITING`; approve/reject from Python or CLI, optionally replacing the approved step's result (`approve(..., data=...)`) with an audit trail
 - **Budgets**: task-level and per-step `token_budget` / `cost_budget_si`
 - **Replaceable executors**: Go scheduler with native built-in jobs; daemon worker pool with idle reaping, process-tree cleanup, streaming `progress` / `heartbeat` / `partial` events; automatic runtime fallback to the pure-Python scheduler if the Go process dies
+- **Runtime scaling**: `GoScheduler.resize(n)` / `PyScheduler.resize(n)` (1..1024) adjust worker count without restarting the scheduler
+- **Optional process isolation**: `Step(..., process=True)` runs a plain Python step in a child process so timeout / task deadline / `.cancel` kill the process tree; the callable must be picklable (module-level function)
 - **Observability & notification**: events, trace, `metrics()`, Prometheus text export, CLI metrics, and webhook notifications for wait/approve/reject events
 - **Local-first cache**: JSONL action cache with TTL/LRU/FIFO/size limits and `cache-prune`
 

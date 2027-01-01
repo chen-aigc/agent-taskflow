@@ -29,6 +29,28 @@ from taskflow import (  # noqa: E402
 from taskflow.state import STATUS_DONE, STATUS_FAILED, STATUS_RUNNING, STATUS_WAITING  # noqa: E402
 
 
+def _proc_step_ok(payload):
+    """Step(process=True) 测试用模块级函数（必须可 pickle）。"""
+    return StepResult(data={"sum": payload["prior"]["seed"] + 1}, tokens=3, cost_si=4,
+                      source="process-step")
+
+
+def _proc_step_sleep(payload):
+    """写 PID 后长睡，用于验证超时/取消会杀掉子进程。"""
+    import os
+    import time
+    with open(payload["context"]["path"], "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
+    time.sleep(30)
+    return StepResult(data="late")
+
+
+def _proc_step_waiting(payload):
+    if not payload.get("approved"):
+        return WAITING
+    return StepResult(data="process-approved")
+
+
 def test_state_atomic_roundtrip(tmp_path):
     store = RunStore(tmp_path)
     st = TaskState(task_id="t1", status=STATUS_RUNNING, cursor=2)
@@ -246,6 +268,79 @@ def test_runner_runs_steps_in_order(tmp_path):
     st_sbad = Runner([Step("wf", subflow=lambda p: "nope", retries=0, needs=[])],
                      tmp_path / "w_sub_bad", fsync=False).run()
     assert st_sbad.status == STATUS_FAILED and "Step 的 list/tuple" in st_sbad.error
+
+    # 进程级硬超时/取消（Step.process=True）：独立子进程运行，超时或 .cancel 时杀子进程树
+    wd_proc = tmp_path / "w_proc"
+    st_proc = Runner([Step("seed", lambda p: StepResult(data=41), needs=[]),
+                      Step("calc", _proc_step_ok, needs=["seed"], process=True)],
+                     wd_proc, fsync=False).run()
+    assert st_proc.status == STATUS_DONE, st_proc.error
+    assert st_proc.steps["calc"]["data"] == {"sum": 42}
+    assert st_proc.steps["calc"]["tokens"] == 3 and st_proc.steps["calc"]["cost_si"] == 4
+    assert st_proc.steps["calc"]["source"] == "process-step"
+
+    def _pid_alive(pid):
+        if os.name == "nt":
+            r = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid], capture_output=True,
+                               text=True, encoding="utf-8", errors="replace")
+            return str(pid) in (r.stdout or "")
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    pid_file = tmp_path / "proc_timeout_pid.txt"
+    t0 = time.perf_counter()
+    st_pt = Runner([Step("slow", _proc_step_sleep, needs=[], process=True, timeout=1.5, retries=0)],
+                   tmp_path / "w_proc_timeout", context={"path": str(pid_file)}, fsync=False).run()
+    dt_pt = time.perf_counter() - t0
+    assert st_pt.status == STATUS_FAILED and "步骤超时" in (st_pt.error or "") and dt_pt < 5.0
+    assert pid_file.is_file(), "子进程应在超时前写出 PID"
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    time.sleep(0.2)
+    assert not _pid_alive(pid), "超时后子进程应被杀死（pid=%d）" % pid
+
+    # 外部 .cancel：运行中的进程步骤被硬取消（子进程被杀、任务 failed）
+    pid_file2 = tmp_path / "proc_cancel_pid.txt"
+    wd_pc = tmp_path / "w_proc_cancel"
+    r_pc = Runner([Step("slow", _proc_step_sleep, needs=[], process=True)],
+                  wd_pc, context={"path": str(pid_file2)}, fsync=False)
+    box_pc = {}
+    th_pc = threading.Thread(target=lambda: box_pc.setdefault("st", r_pc.run()))
+    th_pc.start()
+    wait_until = time.time() + 8
+    while time.time() < wait_until and not pid_file2.is_file():
+        time.sleep(0.05)
+    assert pid_file2.is_file(), "子进程未在预期时间启动"
+    RunStore(wd_pc).request_cancel("stop")
+    th_pc.join(timeout=8)
+    st_pc = box_pc.get("st")
+    assert st_pc is not None and st_pc.status == STATUS_FAILED and "任务已取消" in (st_pc.error or "")
+    pid2 = int(pid_file2.read_text(encoding="utf-8"))
+    time.sleep(0.2)
+    assert not _pid_alive(pid2), "取消后子进程应被杀死（pid=%d）" % pid2
+
+    # process 步骤支持 WAITING 审批
+    wd_pw = tmp_path / "w_proc_wait"
+    r_pw = Runner([Step("gate", _proc_step_waiting, needs=[], process=True)], wd_pw, fsync=False)
+    assert r_pw.run().status == STATUS_WAITING
+    assert r_pw.approve("ok", by="alice") is True
+    st_pw = r_pw.run()
+    assert st_pw.status == STATUS_DONE and st_pw.steps["gate"]["data"] == "process-approved"
+
+    # 参数/边界：process 非 bool、与 job/fanout/subflow 互斥；不可 pickle 的 lambda 按步骤失败处理
+    with pytest.raises(ValueError):
+        Step("bad", _proc_step_ok, process="yes")
+    with pytest.raises(ValueError):
+        Step("bad", _proc_step_ok, job={"kind": "sleep", "ms": 1}, process=True)
+    with pytest.raises(ValueError):
+        Step("bad", _proc_step_ok, fanout=lambda p: [1], process=True)
+    with pytest.raises(ValueError):
+        Step("bad", _proc_step_ok, subflow=[Step("a", lambda p: 1)], process=True)
+    st_pbad = Runner([Step("bad", lambda p: StepResult(data=1), needs=[], process=True, retries=0)],
+                     tmp_path / "w_proc_bad", fsync=False).run()
+    assert st_pbad.status == STATUS_FAILED and "可 pickle" in (st_pbad.error or "")
     assert st.total_tokens() == 20
 
 

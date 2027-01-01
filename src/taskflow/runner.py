@@ -17,8 +17,13 @@
 import hashlib
 import json
 import os
+import pickle
 import queue
 import random
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -27,7 +32,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from .cache import Cache, chain_fingerprint, fingerprint
 from .hybrid import normalize_job
 from .jobs import BUILTIN_KINDS, job_key_extra
-from .py_scheduler import PyScheduler
+from .py_scheduler import PyScheduler, _kill_process_tree, _popen_group_kwargs
 from .state import (
     STATUS_DONE, STATUS_FAILED, STATUS_PAUSED, STATUS_RUNNING, STATUS_WAITING,
     RunStore, StepState, TaskState,
@@ -217,7 +222,7 @@ class Step:
                  needs=None, job=None, timeout=None, retry_delay=0.0, retry_backoff=2.0,
                  retry_max_delay=30.0, retry_jitter=0.0, version=None,
                  token_budget=None, cost_budget_si=None, when=None,
-                 fanout=None, fanout_workers=None, subflow=None):
+                 fanout=None, fanout_workers=None, subflow=None, process=False):
         self.name = name
         self.fn = fn
         # 混血步骤：fn=None + job={kind: cpp|go|sleep, ...}，由 Runner 提交给 Go 并发池执行；
@@ -299,6 +304,12 @@ class Step:
             if not callable(subflow):
                 _normalize_subflow_steps(subflow)
         self.subflow = subflow
+        # 进程级隔离：在独立子进程运行 fn，超时/取消可杀子进程树（fn 必须可 pickle）
+        if not isinstance(process, bool):
+            raise ValueError("Step.process 必须是 bool：%r" % (process,))
+        if process and (job is not None or fanout is not None or subflow is not None):
+            raise ValueError("Step.process 只能用于普通 Python 步骤（不能与 job/fanout/subflow 同用）")
+        self.process = process
 
     def __repr__(self):
         return "Step(%r)" % self.name
@@ -381,6 +392,7 @@ class Runner:
         self.scheduler = scheduler
         self._auto_scheduler = None
         self._fallback_scheduler = None
+        self._abort_event = threading.Event()
         if on_event is not None and not callable(on_event):
             raise ValueError("on_event 必须是可调用对象或 None：%r" % (on_event,))
         self._on_event = on_event
@@ -458,6 +470,7 @@ class Runner:
         self._run_timeout_value = eff
         self.store.acquire_lock(self.lock_timeout)
         try:
+            self._abort_event.clear()
             self._start_event_worker()
             # 取消请求只对本次运行有效：拿到锁后清掉之前残留的 .cancel（运行中 CLI
             # 持锁期间写入的请求发生在清除之后，不会被误清）。
@@ -1966,7 +1979,9 @@ class Runner:
             try:
                 if when is not None and not when(payload):
                     return SKIPPED
-                if getattr(step, "subflow", None) is not None:
+                if getattr(step, "process", False):
+                    out = self._execute_process(step.fn, payload, getattr(step, "timeout", None))
+                elif getattr(step, "subflow", None) is not None:
                     out = self._execute_subflow(step, payload)
                 elif getattr(step, "fanout", None) is not None:
                     out = self._execute_fanout(step, payload)
@@ -1994,6 +2009,96 @@ class Runner:
                     sr.attempts = attempts
                     return sr
                 raise
+
+    def _execute_process(self, fn, payload, timeout):
+        """在独立子进程中执行 fn(payload)（Step.process=True）：硬超时/取消时杀子进程树。"""
+        tmpdir = tempfile.mkdtemp(prefix="tf_step_")
+        in_path = os.path.join(tmpdir, "in.pkl")
+        out_path = os.path.join(tmpdir, "out.pkl")
+        err_path = os.path.join(tmpdir, "stderr.txt")
+        proc = None
+        err_fh = None
+        try:
+            try:
+                with open(in_path, "wb") as fh:
+                    pickle.dump((fn, payload), fh, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    "Step(process=True) 的函数/参数必须可 pickle（请用模块级函数，避免闭包/lambda）：%s"
+                    % str(exc)[:200])
+            pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            env = dict(os.environ)
+            old_pp = env.get("PYTHONPATH", "")
+            child_paths = [pkg_parent] + [p for p in sys.path if p]
+            if old_pp:
+                child_paths.append(old_pp)
+            env["PYTHONPATH"] = os.pathsep.join(child_paths)
+            err_fh = open(err_path, "wb")
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "taskflow.runner", in_path, out_path],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_fh,
+                env=env, **_popen_group_kwargs())
+            deadline = (time.monotonic() + timeout) if timeout is not None else None
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                kill_reason = None
+                if deadline is not None and time.monotonic() >= deadline:
+                    kill_reason = TimeoutError("步骤超时（%gs）" % timeout)
+                elif self._abort_event.is_set() or self.store.cancel_requested() is not None:
+                    kill_reason = RuntimeError("任务已取消")
+                elif self._deadline is not None and self._deadline_hit():
+                    kill_reason = TimeoutError(self._timeout_error())
+                if kill_reason is not None:
+                    _kill_process_tree(proc)
+                    try:
+                        proc.wait(timeout=5.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise kill_reason
+                time.sleep(0.05)
+            if rc != 0:
+                tail = ""
+                try:
+                    with open(err_path, "r", encoding="utf-8", errors="replace") as fh:
+                        tail = fh.read()[-500:].strip()
+                except OSError:
+                    pass
+                raise RuntimeError("Step 子进程退出（rc=%s）：%s" % (rc, tail or "无 stderr"))
+            if not os.path.isfile(out_path):
+                raise RuntimeError("Step 子进程未返回结果（rc=0）")
+            with open(out_path, "rb") as fh:
+                res = pickle.load(fh)
+            if not res.get("ok"):
+                etype = res.get("error_type") or "RuntimeError"
+                emsg = res.get("error_message") or ""
+                cls = {"ValueError": ValueError, "TypeError": TypeError, "TimeoutError": TimeoutError,
+                       "KeyError": KeyError, "RuntimeError": RuntimeError}.get(etype)
+                if cls is not None:
+                    raise cls(emsg)
+                raise RuntimeError("%s: %s" % (etype, emsg))
+            kind = res.get("kind")
+            if kind == "waiting":
+                return WAITING
+            if kind == "step_result":
+                return StepResult(data=res.get("data"), tokens=res.get("tokens", 0),
+                                  cost_si=res.get("cost_si", 0), ok=bool(res.get("ok_flag", True)),
+                                  error=res.get("error", ""), source=res.get("source", ""))
+            return res.get("data")
+        finally:
+            if proc is not None and proc.poll() is None:
+                try:
+                    _kill_process_tree(proc)
+                    proc.wait(timeout=2.0)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                if err_fh is not None:
+                    err_fh.close()
+            except Exception:  # noqa: BLE001
+                pass
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     def _execute_subflow(self, step, payload):
         """执行子工作流：在 <workdir>/subflows/wf-<hash>/ 下跑嵌套 Runner，聚合子步骤结果。
@@ -2100,6 +2205,7 @@ class Runner:
 
     def _close(self):
         """关闭 cache/trace/store 句柄并释放 workdir 锁（可重复调用；外部 scheduler 不关闭）。"""
+        self._abort_event.set()
         self._stop_event_worker()
         fb = self._fallback_scheduler
         if fb is not None:
@@ -2141,3 +2247,39 @@ class Runner:
     def metrics_prometheus(self):
         """返回 Prometheus 文本格式指标（基于 metrics() 快照）。"""
         return render_prometheus(self.metrics())
+
+
+def _step_worker_main(argv=None):
+    """Step(process=True) 的子进程入口：python -m taskflow.runner <in.pkl> <out.pkl>。
+
+    只负责 unpickle (fn, payload)、调用 fn(payload) 并把结果写回 out.pkl；
+    不写任务状态/事件（主进程仍是唯一写者）。WAITING 哨兵与 StepResult 会转成可跨进程数据。
+    """
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if len(argv) != 2:
+        raise SystemExit("usage: python -m taskflow.runner <in.pkl> <out.pkl>")
+    in_path, out_path = argv
+    from taskflow.runner import StepResult as _SR, WAITING as _WAITING
+    try:
+        with open(in_path, "rb") as fh:
+            fn, payload = pickle.load(fh)
+        value = fn(payload)
+        if value is _WAITING:
+            res = {"ok": True, "kind": "waiting"}
+        elif isinstance(value, _SR):
+            res = {"ok": True, "kind": "step_result", "data": value.data, "tokens": value.tokens,
+                   "cost_si": value.cost_si, "ok_flag": value.ok, "error": value.error,
+                   "source": value.source}
+        else:
+            res = {"ok": True, "kind": "raw", "data": value}
+    except BaseException as exc:  # noqa: BLE001  把异常类型/消息交回父进程重建
+        res = {"ok": False, "error_type": type(exc).__name__, "error_message": str(exc)}
+    try:
+        with open(out_path, "wb") as fh:
+            pickle.dump(res, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    except BaseException:
+        raise SystemExit(3)
+
+
+if __name__ == "__main__":
+    _step_worker_main()

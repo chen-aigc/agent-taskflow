@@ -130,7 +130,7 @@ ctx_fp = fingerprint({"context": context})
 2. 任一次返回 `WAITING` 立即返回 `WAITING`，不消耗重试、不触发 fallback。
 3. 抛异常时：如果还有重试机会，计算延迟并重试；否则若有 `fallback`，调用 `fallback(payload)`；否则向上抛出，Runner 将任务置为 `failed`。
 4. 延迟公式：`min(retry_max_delay, retry_delay * retry_backoff ** (attempt - 1))`；若 `retry_jitter > 0`，再乘 `1 + U(-jitter, jitter)`。
-5. Python 步骤每次 `fn` / `fallback` 的调用受 `Step.timeout` 软超时保护；job 步骤的 `Step.timeout` 作为 wire 的 `timeout_ms` 传给调度器，由其在硬超时到点时取消/杀进程树。
+5. Python 步骤每次 `fn` / `fallback` 的调用默认受 `Step.timeout` 软超时保护；`Step(process=True)` 时 `fn` 在独立子进程执行，到点杀子进程树（硬超时），`fallback` 仍在主进程软超时；job 步骤的 `Step.timeout` 作为 wire 的 `timeout_ms` 传给调度器，由其在硬超时到点时取消/杀进程树。
 6. `fallback` 与 `fn` 使用同一份 payload，并受同一个 `timeout` 限制；`fallback` 返回的 `StepResult` 若没有设置 `source`，Runner 会补为 `"fallback"`。
 
 ## 7. 状态机与人工审批
@@ -167,7 +167,7 @@ running --pause 请求（在途收尾后）--> paused --resume 或直接 run()--
 | `metrics()` | 返回 JSON 可序列化指标快照：`task_id/status/steps_planned/steps_recorded/steps_ok/tokens/cost_si/duration_s/trace`（trace 汇总受 `trace_max_rows` 影响） |
 | `on_event=fn` / `on_event_async` | `fn(name, fields)` 默认同步调用；`on_event_async=True` 时 `run()` 内后台线程按序派发（不阻塞调度），结束/关闭前排队并排空，`run()` 外事件回退同步；事件同时追加到 `events.jsonl`；回调异常被吞并写入 trace `event_callback_error`，不影响任务 |
 | `events_max` / `trace_max_rows` | `events_max=N`：每累计 N 条新事件自动裁剪 `events.jsonl` 到最近 N 条（两次裁剪间最多约 2×）；`trace_max_rows=N`：内存 `trace.rows` 只保留最近 N 条（文件仍完整） |
-| `Step(timeout=秒)` | Python：软超时（抛 `TimeoutError`，后台线程可能继续运行）；job：传 `timeout_ms`，调度器硬超时/杀进程树 |
+| `Step(timeout=秒)` | Python：默认软超时（抛 `TimeoutError`，后台线程可能继续运行）；`Step(process=True)`：子进程硬超时/杀进程树；job：传 `timeout_ms`，调度器硬超时/杀进程树 |
 | 并行任务超时 | 在跑 Python 线程软放弃（`shutdown(wait=False, cancel_futures=True)`）；顺序模式只在步骤之间检查 deadline |
 | 取消语义 | job 取消后结果 `已取消`；daemon worker 被取消时丢弃并后续重起；Python 步骤无法强杀 |
 | 外部取消（CLI `cancel` / `.cancel` 请求） | 运行中：Runner 在步骤间/调度循环（≤50ms 轮询）检测，状态 `failed`、错误 `任务已取消[：note]`，并行/混血软放弃在跑线程并取消在途 job，已完成步骤保留；waiting/paused（锁空闲）：CLI 直接置 `failed` 并写 `cancelled`+`failed` 事件；未运行且非 waiting/paused 返回 1；请求消费后删除 `.cancel` |
@@ -196,7 +196,7 @@ running --pause 请求（在途收尾后）--> paused --resume 或直接 run()--
 2. **状态与缓存无签名**：有 workdir 写权限即可伪造结果/审批/缓存；workdir 必须私有。
 3. **worker 是受信代码**：`register_job_kind` 的 `normalize`/`argv`/`worker` 与业务同级信任，不是运行期不受信插件；不提供 OS 沙箱/降权。
 4. **进程树回收是尽力而为**：Windows 使用 `taskkill /T /F`，POSIX 使用进程组；worker 故意 detached 的孙进程不保证回收。
-5. **Python 步骤不可强杀**：`Step.timeout` 是软超时；后台线程可能继续执行并产生副作用。
+5. **Python 步骤默认可强杀性有限**：`Step.timeout` 默认是软超时，后台线程可能继续执行并产生副作用；需要硬超时/硬取消时用 `Step(process=True)`（子进程隔离、可杀进程树，`fn` 须可 pickle）或 job 步骤。
 6. **资源配额**：只限制并发数、超时、输出上限；不强制 CPU/内存/磁盘/GPU 显存配额。
 7. **大结果**：步骤结果内联进 journal 与内存；GB 级结果应写文件后传路径。
 8. **不承诺跨平台锁安全**：Windows/ POSIX 锁实现不同；POSIX `.lock` 被删除可绕过单写者保护。

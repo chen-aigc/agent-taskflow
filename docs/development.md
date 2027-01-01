@@ -73,7 +73,7 @@ python scripts/prepush_check.py
 ### 4.3 并发与超时
 
 - Runner 主流程单线程处理状态；并行/混血中的 worker 只通过事件队列回传结果。
-- Python 步骤 timeout 是软超时（线程不能强杀）；不要把它描述为硬超时；需要硬超时/进程树回收时使用 job 步骤/native worker。
+- Python 步骤 timeout 默认是软超时（线程不能强杀）；不要把它描述为硬超时。`Step(process=True)` 提供子进程级硬超时/取消（杀进程树，`fn` 须可 pickle）；job 步骤/native worker 也提供硬超时/进程树回收。
 - 任务级取消/超时、重试/退避、预算检查要区分“顺序”和“并行/混血”路径；两条路径的 key 必须保持一致。
 
 ### 4.4 worker 协议

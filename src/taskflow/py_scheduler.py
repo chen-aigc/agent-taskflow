@@ -736,6 +736,8 @@ class PyScheduler:
         self.submitted = 0
         self._closed = False
         self._stop = object()
+        self._retire = object()
+        self._resize_lock = threading.Lock()
         self._jobs = queue.Queue(maxsize=QUEUE_MAX)
         self._events = queue.Queue()
         self.daemon_idle_ms = daemon_idle_ms
@@ -753,7 +755,7 @@ class PyScheduler:
         """PyScheduler 工作线程循环：取队列中的 job 执行并回传结果事件；遇停止哨兵退出。"""
         while True:
             item = self._jobs.get()
-            if item is self._stop:
+            if item is self._stop or item is self._retire:
                 return
             job_id, kind, spec, cancel = item
 
@@ -818,6 +820,26 @@ class PyScheduler:
         if self._closed:
             raise RuntimeError("PyScheduler 已关闭")
         return {"op": "pong", "workers": self.workers}
+
+    def resize(self, workers):
+        """动态调整 worker 数：增加立即启动新线程；减少向队列投放 retire 令牌（空闲 worker 立即退出）。"""
+        if isinstance(workers, bool) or not isinstance(workers, int) or not (1 <= workers <= 1024):
+            raise ValueError("workers 必须是 1..1024 的整数：%r" % (workers,))
+        with self._resize_lock:
+            if self._closed:
+                raise RuntimeError("PyScheduler 已关闭")
+            current = sum(1 for t in self._threads if t.is_alive())
+            if workers > current:
+                for i in range(workers - current):
+                    t = threading.Thread(target=self._worker,
+                                         name="taskflow-py-worker-extra-%d" % i, daemon=True)
+                    t.start()
+                    self._threads.append(t)
+            elif workers < current:
+                for _ in range(current - workers):
+                    self._jobs.put(self._retire)
+            self.workers = workers
+        return self.workers
 
     @property
     def alive(self):

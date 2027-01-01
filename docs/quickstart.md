@@ -146,6 +146,7 @@ python -m taskflow events runs/approval --tail 20
 
 ## 7. 下一步
 
+- 需要 Python 步骤硬超时/硬取消：`Step("name", module_level_fn, process=True, timeout=30)`（`fn` 必须可 pickle、模块级函数，见 [api-reference.md](api-reference.md) `process` 参数）；调度器可运行期 `resize(n)` 动态扩缩容
 - 真实场景模板（LLM 多步、批量文件、子流程 + 通知）：[recipes.md](recipes.md)
 - 条件分支 `Step.when`、动态 `Step.fanout`、子工作流 `Step.subflow`：见 [api-reference.md](api-reference.md) 与 [recipes.md](recipes.md)
 - 并行与混血执行：`Runner(..., max_workers=N, scheduler=GoScheduler(...))`；无 scheduler 时 job 步骤自动走 `PyScheduler`

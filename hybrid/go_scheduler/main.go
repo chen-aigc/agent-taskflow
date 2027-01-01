@@ -49,10 +49,11 @@ import (
 )
 
 type request struct {
-	Op   string          `json:"op"`
-	ID   string          `json:"id"`
-	Kind string          `json:"kind"`
-	Spec json.RawMessage `json:"spec"`
+	Op      string          `json:"op"`
+	ID      string          `json:"id"`
+	Kind    string          `json:"kind"`
+	Spec    json.RawMessage `json:"spec"`
+	Workers int             `json:"workers"`
 }
 
 type job struct {
@@ -169,6 +170,7 @@ func main() {
 	daemonMaxIdle = *workers
 
 	jobs := make(chan job, 1024)
+	retire := make(chan struct{}, 1024)
 	var runMu sync.Mutex
 	running := map[string]context.CancelFunc{}
 	var outMu sync.Mutex
@@ -182,27 +184,40 @@ func main() {
 	}
 
 	var wg sync.WaitGroup
-	for i := 0; i < *workers; i++ {
+	workerCount := 0
+	startWorker := func() {
 		wg.Add(1)
+		workerCount++
 		go func() {
 			defer wg.Done()
-			for j := range jobs {
-				res := runJob(j, func(op string, data json.RawMessage) {
-					write(map[string]any{"op": op, "id": j.ID, "kind": j.Kind, "data": data})
-				})
-				// 先摘掉取消句柄再写结果：Runner 收到结果后可能立刻用同一 id 重试提交
-				runMu.Lock()
-				if c, ok := running[j.ID]; ok {
-					c()
-					delete(running, j.ID)
+			for {
+				select {
+				case <-retire:
+					return
+				case j, ok := <-jobs:
+					if !ok {
+						return
+					}
+					res := runJob(j, func(op string, data json.RawMessage) {
+						write(map[string]any{"op": op, "id": j.ID, "kind": j.Kind, "data": data})
+					})
+					// 先摘掉取消句柄再写结果：Runner 收到结果后可能立刻用同一 id 重试提交
+					runMu.Lock()
+					if c, ok := running[j.ID]; ok {
+						c()
+						delete(running, j.ID)
+					}
+					runMu.Unlock()
+					write(res)
 				}
-				runMu.Unlock()
-				write(res)
 			}
 		}()
 	}
+	for i := 0; i < *workers; i++ {
+		startWorker()
+	}
 
-	fmt.Fprintf(os.Stderr, "[go_scheduler] workers=%d pid=%d\n", *workers, os.Getpid())
+	fmt.Fprintf(os.Stderr, "[go_scheduler] workers=%d pid=%d\n", workerCount, os.Getpid())
 
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
@@ -218,7 +233,24 @@ func main() {
 		}
 		switch req.Op {
 		case "ping":
-			write(map[string]any{"op": "pong", "workers": *workers})
+			write(map[string]any{"op": "pong", "workers": workerCount})
+		case "resize":
+			n := req.Workers
+			if n < 1 || n > 1024 {
+				write(map[string]any{"op": "protocol_error", "line": "resize workers 必须在 1..1024"})
+				continue
+			}
+			if n > workerCount {
+				for i := workerCount; i < n; i++ {
+					startWorker()
+				}
+			} else if n < workerCount {
+				for i := n; i < workerCount; i++ {
+					retire <- struct{}{}
+				}
+				workerCount = n
+			}
+			fmt.Fprintf(os.Stderr, "[go_scheduler] resize workers=%d\n", workerCount)
 		case "submit":
 			if req.ID == "" {
 				write(result{Op: "result", ID: req.ID, Kind: req.Kind, OK: false,

@@ -45,6 +45,7 @@ English overview: [README.en.md](README.en.md)
 ## 核心特性
 
 - **步骤与 DAG**：`Step(name, fn, needs=[...])`；顺序、单机并行、以及 Python 步骤 + job 混血执行；`Step(..., when=cond)` 条件为假时跳过并记录 `source="skipped"`（data=None），下游照常执行；`Step(..., fanout=items_fn, fanout_workers=N)` 在运行时按 payload 展开 items 并并发 map（每个 item 的 payload 附 `item`/`index`/`total`），按序聚合为 data 列表（`source="fanout"`，整批仍是单个幂等步骤）；`Step(subflow=...)` 在步骤内运行嵌套子工作流（独立子目录状态，结果聚合为 `{子步骤名: data}`，`source="subflow"`，审批可向上透传）。
+- **进程级隔离（可选）**：`Step(..., process=True)` 把普通 Python 步骤放到独立子进程执行：`timeout` / 任务级 deadline / `.cancel` / Runner 收尾都会杀掉子进程树（硬超时/硬取消）；`fn` 必须是可 pickle 的模块级函数（不能是闭包、lambda 或运行脚本 `__main__` 里的函数）。
 - **幂等**：步骤 key 由步骤名、context、依赖结果指纹、`Step.version` 以及（job 步骤）规范化 job 规格与 worker 身份组成；已完成步骤按 key 跳过。
 - **持久化**：`state.json` 原子写 + `steps.jsonl` 追加 journal；崩溃后从磁盘状态/键恢复；`state.json` 损坏时从 journal 重放。
 - **重试与降级**：`retries`、`retry_delay/backoff/max_delay/jitter`、`fallback`、WAITING 人工审批。
@@ -150,7 +151,7 @@ with GoScheduler(go_bin, workers=4) as sched:
 
 - `needs` 只能引用列表中更早的步骤；重名、重复依赖在 `Runner` 初始化时拒绝。
 - 失败或 WAITING 后不再提交新步骤，等待在途步骤收尾；已完成步骤始终落 journal。
-- `Step.timeout` 对 Python 是软超时（抛 `TimeoutError`，线程可能继续运行）；对 job 是硬超时（到点取消/杀进程树）。
+- `Step.timeout` 默认对 Python 是软超时（抛 `TimeoutError`，线程可能继续运行）；`Step(process=True)` 时是子进程硬超时（到点杀子进程树）；对 job 是硬超时（到点取消/杀进程树）。
 - 任务级超时/预算/审批等边界见 [docs/architecture.md](docs/architecture.md)。
 
 ## 持久化目录
@@ -203,7 +204,7 @@ CLI 只读写 workdir 文件，不执行步骤；`approve`/`cancel`/`trim-events
 
 - **单机单写者**：一个 workdir 同时只允许一个 `Runner`；没有多机/多用户/分布式调度、HTTP API、Web UI、RBAC。
 - **信任模型**：workdir 与 worker 是受信范围；状态/缓存/审批无签名；worker 代码不是沙箱；不强制 CPU/内存/磁盘/GPU 显存配额。
-- **Python 步骤超时/取消是软超时**；外部 `cancel` 为协作式请求（顺序模式在步骤间检查，并行/混血放弃在跑 Python 线程并取消在途 job）；`pause` 也是协作式的：停止提交新步骤、等已在跑步骤/在途 job 收尾后进入 `paused`（不会中断在途工作）；硬超时/进程树回收只针对 Go job / native worker。
+- **Python 步骤默认超时/取消是软超时**；`Step(process=True)` 用独立子进程提供硬超时/硬取消（杀子进程树，`fn` 须可 pickle，不适用于闭包/lambda/`__main__` 函数）；外部 `cancel` 为协作式请求（顺序模式在步骤间检查，并行/混血放弃在跑 Python 线程并取消在途 job）；`pause` 也是协作式的：停止提交新步骤、等已在跑步骤/在途 job 收尾后进入 `paused`（不会中断在途工作）；硬超时/进程树回收同样覆盖 Go job / native worker。调度器支持运行期 `resize(n)` 动态扩缩容（Go/Python 双引擎）。
 - **持久化是文件级**：`fsync=True`（默认）牺牲部分吞吐换取掉电安全；`fsync=False` 可能丢尾部。
 - **大结果内联**：步骤结果写入 journal 并驻留内存，GB 级结果应写文件后传路径。
 - **不做的平台功能**：多租户、跨机调度、调度器 UI、连接器生态、GPU 资源配额。taskflow 的定位是嵌入式执行内核，不是平台替代品。

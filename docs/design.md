@@ -17,7 +17,7 @@
 taskflow 把这四件事做成可复用的本地设施，并补上：
 
 - **幂等 + 版本失效**：同输入跳过；`Step(version="v2")` 主动失效。
-- **超时 + 退避**：Go job 硬超时（context 检查）、Python 软超时；指数退避/封顶/抖动。
+- **超时 + 退避**：Go job 硬超时（context 检查）、Python 默认软超时（`Step(process=True)` 为子进程硬超时/硬取消）；指数退避/封顶/抖动。
 - **单机并行 + Go 并发**：`Step(needs)` 表达 DAG；内置算子（primes/hash/sleep）由 Go 原生执行，轻量默认。
 - **可替换计算后端（通用性）**：`register_job_kind` 把任意行业 worker（C++ / CUDA / GPU / 任意可执行）注册成 job kind：oneshot（`argv(spec)`，每 job 一进程，一行 JSON）或 daemon（`worker`/`worker_args`，常驻热池长驻复用、模型只加载一次）；Go 池与 Python 保底都支持（硬超时杀**进程树**、输出上限、env 注入）；`version` 或 worker 二进制 sha256 指纹自动进 key（换 worker → 重跑/缓存失效）；内置三件套只是默认示例，编排层不绑定行业。
 - **故障恢复强化（v0.12.0）**：`state.json` 损坏/被删时从 `steps.jsonl` 重放出已完成步骤（tokens/cost 从步骤汇总、task_id 由 Runner 补回），按 key 跳过已完成步骤、只补未完成；journal 坏行/半行/非法 UTF-8 跳过；写失败 fail-fast 抛 OSError；worker 崩溃风暴经 retries→fallback；Go 被杀后新调度器续跑（含 native daemon）。
@@ -107,7 +107,7 @@ worker 契约：argv 入口、stdout 一行 JSON、退出码 0；错误写 stder
 输入/上下文变了     自动重跑（不复用过期结果）
 步骤异常            按 retries 重试（可选 retry_delay/backoff/max_delay/jitter）；仍失败则 fallback；没有 → failed
 每步超时            Go job：Go 端硬超时（primes 检查 context / hash 每 65536 次检查 / sleep 可取消），覆盖 job_timeout_ms
-                    Python 步骤：软超时（daemon 线程 join；无法强杀，后台可能跑完）；超时走重试/降级/failed
+                    Python 步骤：默认软超时（daemon 线程 join；无法强杀，后台可能跑完）；`Step(process=True)` 在独立子进程执行，超时/取消/任务结束杀子进程树（硬超时）；超时走重试/降级/failed
 返回 WAITING        状态落盘并退出；approve() 后继续；批准只对当步生效、不传染
 条件分支              Step(when=cond)：False 时跳过并记 ok=True/skipped=True/source=skipped/data=None 的已完成条目；下游取 None；when 异常走重试/降级；不参与 key（复跑不再求值）；缓存命中不求值
 动态 fan-out          Step(fanout=items_fn, fanout_workers=N)：运行时按 payload 展开 items，并发调用 fn（payload 附 item/index/total），按序聚合 data 列表（source=fanout，tokens/cost 求和）；空 items→[]；任一 item 异常/WAITING 外层重试/降级；整批是单个幂等/缓存单元；仅 Python 步骤
@@ -147,7 +147,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 5,334 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 5,509 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
 
@@ -158,8 +158,8 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 · 计算后端 = 内置 primes/hash/sleep（Go 原生/Python 保底）+ 代码级注册的 native worker（C++/CUDA/GPU/任意可执行）；worker 的 normalize/argv 是受信业务代码（与业务同级信任），不是运行期不受信插件；低层 submit/stdin 可传任意 argv，只对可信调用方开放
 · native worker 边界：argv/spawn 直接 exec 不经 shell；硬超时杀进程树（Windows taskkill /T /F；POSIX 杀进程组；worker 故意 detached 的进程不保证回收）；stdout/常驻响应 ≤ max_output（默认 1MiB/≤64MiB）、stderr ≤64KiB，超限失败；不强制 CPU/内存/磁盘配额（容器/cgroup 或 worker 自限）；不可信输入必须经 normalize 校验后才能进 argv/request
 · daemon 热池：worker 只启动一次（ready 握手 ≤ startup_timeout_ms，默认 30s）；按 (spawn, env, max_output) 分池；空闲 ≤ workers；ok=false 复用，超时/崩溃/坏响应/洪泛丢弃重起；GPU 真机已在本机验证（CuPy、PyTorch CUDA 与 CUDA C++ 三个后端在 RTX 3060 上真实执行；见 docs/gpu_verification.md 与 docs/verification.md）；Windows 原生 nvcc/MSVC 未装，CUDA C++ 在 Docker Linux 容器编译运行；--device cpu smoke 已过
-· Python 步骤 timeout 是软超时（线程不可强杀）；要硬超时请用 job（内置 Go 算子检查 context；native worker 到点杀进程，v0.11 起杀进程树）
-· 任务级超时/外部取消/暂停是尽力而为：并行/混血在跑 Python 线程软放弃（后台可能继续跑完）；顺序模式只在步骤间检查；取消 job 后结果标记「已取消」并丢弃；预算超限会软放弃在跑 Python 线程并取消在途 job（Python 线程不可强杀）；外部 cancel/pause 通过 .cancel/.pause 请求协作完成（≤50ms 轮询），不能强杀 Python 步骤；pause 要等在途步骤/job 收尾后才置 paused；wait_timeout 不是后台定时器，只在下次 run()/approve() 检查
+· Python 步骤 timeout 默认是软超时（线程不可强杀）；要硬超时可用 `Step(process=True)`（子进程隔离、杀进程树，`fn` 须可 pickle）或 job（内置 Go 算子检查 context；native worker 到点杀进程，v0.11 起杀进程树）
+· 任务级超时/外部取消/暂停是尽力而为：并行/混血在跑 Python 线程软放弃（后台可能继续跑完）；顺序模式只在步骤间检查；取消 job 后结果标记「已取消」并丢弃；预算超限会软放弃在跑 Python 线程并取消在途 job（Python 线程不可强杀）；外部 cancel/pause 通过 .cancel/.pause 请求协作完成（≤50ms 轮询），不能强杀普通 Python 步骤（`Step(process=True)` 例外：会被杀子进程树）；pause 要等在途步骤/job 收尾后才置 paused；wait_timeout 不是后台定时器，只在下次 run()/approve() 检查
 · 运维 CLI 的 approve 与 Runner.approve 同语义（无鉴权，受信本地；持 workdir 单写者锁）；cancel/budget/on_event 不是安全边界
 · Python 保底（PyScheduler）：内置算子无子进程、协作 deadline 超时、受 GIL 限制（hash 10M×10 单作业 Go 0.164s vs Py 8.14s，4 并行 0.163s vs 32.9s）；native worker 以子进程执行、可并行
 · Step.version 是主动失效：不升 version 时改实现仍会命中旧结果/缓存；默认 key 与旧版一致
@@ -174,15 +174,15 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 
 ```
 src/taskflow/__init__.py             导出
-src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 2,143 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
+src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 2,285 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
 src/taskflow/cli.py                  运维 CLI（约 781 行；inspect/metrics/approve/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact；非 UTF-8 代码页输出不崩）
 src/taskflow/__main__.py             `python -m taskflow` 入口（8 行）
 src/taskflow/state.py                TaskState / RunStore（state.json 原子写 + steps.jsonl journal + events；坏行跳过；state.json 损坏/缺失时从 journal 重放已完成步骤）
 src/taskflow/cache.py                Cache（上限/FIFO-LRU/TTL/单条上限/墓碑/compact，约 248 行）
 src/taskflow/trace.py                Trace（JSONL；max_rows 内存上限，约 66 行）
 src/taskflow/jobs.py                 内置 job 校验 + JobKind 注册表 / job_to_wire（约 305 行；oneshot/daemon、env、version/指纹、key 身份）
-src/taskflow/hybrid.py               GoScheduler / open_scheduler / 协议翻译（约 324 行；内置 primes/hash/sleep + native worker + cancel 协议）
-src/taskflow/py_scheduler.py         PyScheduler（约 849 行；纯 Python 保底：内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消 + 协作超时）
+src/taskflow/hybrid.py               GoScheduler / open_scheduler / 协议翻译（约 335 行；内置 primes/hash/sleep + native worker + cancel/resize 协议）
+src/taskflow/py_scheduler.py         PyScheduler（约 871 行；纯 Python 保底：内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消 + 协作超时 + resize）
 hybrid/go_scheduler/main.go          Go 并发池 + 内置 primes/hash/sleep + native oneshot 执行（argv/超时/进程树/输出上限/env）
 hybrid/go_scheduler/daemon.go        native daemon 热池（ready 握手/spawn/复用/超时丢弃/关闭）
 hybrid/go_scheduler/proc_windows.go / proc_unix.go   进程树回收（taskkill /T /F 或 POSIX 进程组）

@@ -103,7 +103,7 @@
 
 **(d) 锁文件删除**：Windows 上持锁中无法删除 `.lock`（`WinError 32`），第二 Runner 仍被拒；POSIX 上 `flock` 跟随 inode，删除重建可绕过——`test_security_posix_lock_unlink_is_known_trust_boundary` 在 Linux CI 上实测通过（第二 Runner 并发完成）。锁只防误并发，不是安全边界。
 
-**(e) Python 步骤 `timeout` 是软超时**：daemon 线程 `join(timeout)`，超时后抛 `TimeoutError` 走重试/降级，但线程无法强杀，可能继续修改外部状态；需要硬超时/可杀请用 job（内置检查 context / native worker 杀进程）。
+**(e) Python 步骤 `timeout` 默认是软超时**：daemon 线程 `join(timeout)`，超时后抛 `TimeoutError` 走重试/降级，但线程无法强杀，可能继续修改外部状态；需要硬超时/可杀可用 `Step(process=True)`（独立子进程 + 杀进程树，`fn` 须可 pickle；这不是安全沙箱，子进程仍以同一用户权限运行、可访问同一文件系统）或 job（内置检查 context / native worker 杀进程）。
 
 **(f) `Step.version` 是主动失效**：不升 version 时改实现仍命中旧结果/缓存；key 用截断 SHA-1，只用于幂等/缓存，不是 MAC。
 
