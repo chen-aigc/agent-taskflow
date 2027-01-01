@@ -128,7 +128,7 @@ worker 身份           version 或 worker 二进制 sha256 前 16 位进入 key
 可观测性保留          events_max 自动裁剪 events.jsonl（每 N 条触发，最多约 2×）；trace_max_rows 限制内存 trace.rows 最近 N 条（文件仍完整）
 运维 CLI              inspect（只读）/ approve（持锁写批准+approved_by；非 waiting 返回 1）/ reject（持锁拒绝 waiting→failed；非 waiting 返回 1）/ cancel（运行中写 .cancel；waiting/paused 直接 failed；未运行返回 1）/ pause（运行中写 .pause；已 paused 返回 0）/ resume（paused→running）/ list（只读扫描 runs 目录）/ cache-stats（只读）/ cache-prune（缓存清理，默认预览）/ gc（默认预览；--apply 删除符合状态/年龄的旧任务，busy 跳过）/ events --tail/--follow / trim-events / compact；错误目录返回码 2
 故障恢复              state.json 损坏/删除 → 优先从 state.json.bak 恢复任务级字段并叠加 journal；备份也坏 → 从 steps.jsonl 重放步骤（任务级丢失）；按 key 跳过已完成（不重复执行/扣费）；journal 坏行/半行/非法 UTF-8 跳过；写失败 fail-fast 抛 OSError；崩溃 worker 重起；kill Go 后新调度器续跑 native daemon 作业
-daemon 热池          ok=false 后复用；超时/坏 JSON/崩溃/洪泛丢弃重起；4 并发各占一个 worker；启动超时/坏 ready → 失败；进程树回收（Windows taskkill /T /F，POSIX 进程组）；可选 daemon_idle_ms 空闲回收（默认 0 关闭）
+daemon 热池          ok=false 后复用；超时/坏 JSON/崩溃/洪泛丢弃重起；4 并发各占一个 worker；启动超时/坏 ready → 失败；进程树回收（Windows taskkill /T /F，POSIX 进程组）；可选 daemon_idle_ms 空闲回收（默认 0 关闭）；daemon worker 可选 progress 行转发为 step_progress 事件/trace
 Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间占在途名额）→ fallback → failed；queued 步不再提交
 坏编码/代理项       journal/events/cache 非法 UTF-8 行只跳过；步骤名/needs/task_id/context 含未配对代理项初始化即 ValueError
 ```
@@ -143,7 +143,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 4,815 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 4,848 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
 
@@ -170,15 +170,15 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 
 ```
 src/taskflow/__init__.py             导出
-src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,760 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
+src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,768 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
 src/taskflow/cli.py                  运维 CLI（约 694 行；inspect/approve/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact；非 UTF-8 代码页输出不崩）
 src/taskflow/__main__.py             `python -m taskflow` 入口（8 行）
 src/taskflow/state.py                TaskState / RunStore（state.json 原子写 + steps.jsonl journal + events；坏行跳过；state.json 损坏/缺失时从 journal 重放已完成步骤）
 src/taskflow/cache.py                Cache（上限/FIFO-LRU/TTL/单条上限/墓碑/compact，约 248 行）
 src/taskflow/trace.py                Trace（JSONL；max_rows 内存上限，约 66 行）
-src/taskflow/jobs.py                 内置 job 校验 + JobKind 注册表 / job_to_wire（约 304 行；oneshot/daemon、env、version/指纹、key 身份）
+src/taskflow/jobs.py                 内置 job 校验 + JobKind 注册表 / job_to_wire（约 305 行；oneshot/daemon、env、version/指纹、key 身份）
 src/taskflow/hybrid.py               GoScheduler / open_scheduler / 协议翻译（约 324 行；内置 primes/hash/sleep + native worker + cancel 协议）
-src/taskflow/py_scheduler.py         PyScheduler（约 802 行；纯 Python 保底：内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消 + 协作超时）
+src/taskflow/py_scheduler.py         PyScheduler（约 826 行；纯 Python 保底：内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消 + 协作超时）
 hybrid/go_scheduler/main.go          Go 并发池 + 内置 primes/hash/sleep + native oneshot 执行（argv/超时/进程树/输出上限/env）
 hybrid/go_scheduler/daemon.go        native daemon 热池（ready 握手/spawn/复用/超时丢弃/关闭）
 hybrid/go_scheduler/proc_windows.go / proc_unix.go   进程树回收（taskkill /T /F 或 POSIX 进程组）

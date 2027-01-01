@@ -15,6 +15,7 @@
   · 常驻模式 worker/worker_args：worker 只启动一次，协议为 JSON Lines：
         启动 → 打印 {"op":"ready"}
         请求 → {"op":"run","id":"<job id>","spec":{...规范字段...}}
+        进度（可选）→ {"op":"progress","id":"<job id>","data":<任意 JSON>}（0..N 条，随后仍须一条 result）
         响应 → {"op":"result","id":"<job id>","ok":true,"data":<任意 JSON>} 或 ok=false,error=...
         关闭 → {"op":"shutdown"}
     同一 worker 顺序处理多个 job（模型/显存初始化只做一次），Go 池与 Python 保底都维护热池。

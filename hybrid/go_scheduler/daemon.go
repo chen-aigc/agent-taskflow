@@ -348,7 +348,7 @@ func closeAllDaemons() {
 }
 
 // runDaemonJob 执行一个常驻 worker job（由 runNative 在 spec.mode == "daemon" 时调用）。
-func runDaemonJob(jobID, kind string, ns *nativeSpec, ctx context.Context) (string, error) {
+func runDaemonJob(jobID, kind string, ns *nativeSpec, ctx context.Context, progress func(json.RawMessage)) (string, error) {
 	if ctx != nil && ctx.Err() == context.Canceled {
 		return "", errors.New("已取消")
 	}
@@ -403,18 +403,39 @@ func runDaemonJob(jobID, kind string, ns *nativeSpec, ctx context.Context) (stri
 	timer := time.NewTimer(time.Duration(tms) * time.Millisecond)
 	defer timer.Stop()
 	var msg lineMsg
-	select {
-	case msg = <-w.lines:
-	case <-timer.C:
-		discardDaemon(w)
-		return "", fmt.Errorf("native 超时（%dms）", tms)
-	case <-ctx.Done():
-		if ctx.Err() == context.Canceled {
+	for {
+		select {
+		case msg = <-w.lines:
+		case <-timer.C:
 			discardDaemon(w)
-			return "", errors.New("已取消")
+			return "", fmt.Errorf("native 超时（%dms）", tms)
+		case <-ctx.Done():
+			if ctx.Err() == context.Canceled {
+				discardDaemon(w)
+				return "", errors.New("已取消")
+			}
+			discardDaemon(w)
+			return "", fmt.Errorf("native 超时（%dms）", tms)
 		}
-		discardDaemon(w)
-		return "", fmt.Errorf("native 超时（%dms）", tms)
+		if msg.err != nil {
+			break
+		}
+		// 可选流式进度：{"op":"progress","id":<job id>,"data":<任意 JSON>}；不消耗额外超时
+		var ev struct {
+			Op   string          `json:"op"`
+			ID   string          `json:"id"`
+			Data json.RawMessage `json:"data"`
+		}
+		if e := json.Unmarshal([]byte(msg.line), &ev); e != nil || ev.Op != "progress" {
+			break
+		}
+		if ev.ID != jobID || len(ev.Data) == 0 || !json.Valid(ev.Data) {
+			discardDaemon(w)
+			return "", errors.New("native worker progress 消息非法或 id 不匹配")
+		}
+		if progress != nil {
+			progress(ev.Data)
+		}
 	}
 	if msg.err != nil {
 		tail := strings.TrimSpace(w.stderr.String())

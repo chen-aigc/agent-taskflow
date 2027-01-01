@@ -35,7 +35,7 @@
 - **幂等**：步骤 key 由步骤名、context、依赖结果指纹、`Step.version` 以及（job 步骤）规范化 job 规格与 worker 身份组成；已完成步骤按 key 跳过。
 - **持久化**：`state.json` 原子写 + `steps.jsonl` 追加 journal；崩溃后从磁盘状态/键恢复；`state.json` 损坏时从 journal 重放。
 - **重试与降级**：`retries`、`retry_delay/backoff/max_delay/jitter`、`fallback`、WAITING 人工审批。
-- **执行层可替换**：Go 原生内置 `primes/hash/sleep`、native worker（oneshot / daemon 热池，支持 `daemon_idle_ms` 空闲回收）；无 Go 时自动回退 `PyScheduler`。
+- **执行层可替换**：Go 原生内置 `primes/hash/sleep`、native worker（oneshot / daemon 热池，支持 `daemon_idle_ms` 空闲回收与可选 `progress` 流式进度）；无 Go 时自动回退 `PyScheduler`。
 - **运行控制**：`task_timeout` / `run(timeout=)`、任务级 `token_budget` / `cost_budget_si`（`Step` 亦支持单步预算）、`wait_timeout` 等待超时、`on_event` 回调（可选异步 `on_event_async`）、`events_max` / `trace_max_rows` 保留上限、`metrics()` 指标快照；`python -m taskflow` 运维 CLI（含 `cache-stats`）。
 - **可选 GPU/native 计算**：C++ worker、CuPy、PyTorch CUDA、CUDA C++ 参考 worker；核心不依赖这些库。
 

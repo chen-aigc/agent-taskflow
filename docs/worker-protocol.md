@@ -94,6 +94,7 @@ Python 侧 `GoScheduler` 通过 stdin/stdout JSON Lines 与常驻 Go 进程通�
 - 提交：`{"op":"submit","id":"<id>","kind":"<kind>","spec":{...}}`；队列容量 1024，满时阻塞提交（背压）。
 - 取消：`{"op":"cancel","id":"<id>"}`；无响应，结果最终回 `{"ok":false,"error":"已取消"}`。
 - 结果：每个 submit 恰好一个 `{"op":"result","id":"...","ok":true,"kind":"...","output":"<一行 JSON 字符串>","error":"","exit_code":0,"elapsed_ms":N}` 或 `ok:false` 带错误。
+- 进度（可选）：daemon worker 的 `{"op":"progress","id":"<job id>","data":<任意 JSON>}` 行被转发为 `{"op":"progress","id":"...","kind":"...","data":...}` 事件；`GoScheduler.get_event()` 与 `PyScheduler.get_event()` 返回相同外形；`Runner` 收到后写 `step_progress` 事件 + trace。进度行不替代 result、不重置 job 超时；progress 的 id 不匹配或 data 非法按坏响应丢弃 worker 并报错。
 - 关闭：`{"op":"shutdown"}`。Go 进程的日志只写 stderr；客户端保留 stderr 尾部用于报错（最多 200 行）。
 - `GoScheduler` 由调用方管理生命周期（`with`/`close()`）；同一时刻只应服务一个 `Runner`；Runner 不关闭外部 scheduler。
 
@@ -124,6 +125,7 @@ Python 侧 `GoScheduler` 通过 stdin/stdout JSON Lines 与常驻 Go 进程通�
 |---|---|
 | worker → 调度器（启动后） | `{"op":"ready"}` |
 | 调度器 → worker（job） | `{"op":"run","id":"<job id>","spec":{...规范化 job 字段...}}` |
+| worker → 调度器（进度，可选 0..N 条） | `{"op":"progress","id":"<job id>","data":<任意 JSON>}` |
 | worker → 调度器（成功） | `{"op":"result","id":"<job id>","ok":true,"data":<任意 JSON>}` |
 | worker → 调度器（业务错误） | `{"op":"result","id":"<job id>","ok":false,"error":"<消息>"}` |
 | 调度器 → worker（关闭） | `{"op":"shutdown"}` |
@@ -132,6 +134,7 @@ Python 侧 `GoScheduler` 通过 stdin/stdout JSON Lines 与常驻 Go 进程通�
 - `id` 必须原样回传；`spec` 是 `normalize(job)` 后的字段（可能包含 `kind` 与业务字段；示例 worker 读取 `mode`/`n` 等）。
 - `ready` 必须在 `startup_timeout_ms` 内收到；否则启动失败（`native worker 启动失败`/超时类错误）。
 - 每个 `run` 恰好一个 `result`；一个 worker 内 job **串行**处理。
+- 可选进度：在 `run` 与 `result` 之间可输出 0..N 条 `progress` 行；`id` 必须匹配当前 job，`data` 必须为合法 JSON；每行仍受 `max_output` 行上限约束；进度不消耗额外超时（同一个 job deadline）；`ok:false`/result 之后不应再发旧 job 的 progress。oneshot worker 仍只输出一行结果，不支持 progress。
 - 收到 `shutdown` 应退出 0；调度器关闭时先 graceful shutdown，超时未退再杀进程树。
 
 ### 6.2 热池生命周期
@@ -171,7 +174,7 @@ Python 侧 `GoScheduler` 通过 stdin/stdout JSON Lines 与常驻 Go 进程通�
 编写新的 native/GPU worker 时：
 
 - [ ] oneshot：stdout 只输出一行结果 JSON；成功退出 0；错误写 stderr 并非 0 退出；不通过 shell 执行。
-- [ ] daemon：启动后打印 `{"op":"ready"}`；逐行读取 stdin；原样回传 `id`；`ok:false` 后保持服务；`shutdown` 优雅退出；协议行外内容只写 stderr。
+- [ ] daemon：启动后打印 `{"op":"ready"}`；逐行读取 stdin；原样回传 `id`；`ok:false` 后保持服务；`shutdown` 优雅退出；协议行外内容只写 stderr；可选在 `result` 前输出 `progress` 行（同样原样回传 `id`）。
 - [ ] 结果确定性：不包含耗时、PID、随机数或运行环境变化字段（`device` 名称最好稳定；不要放 GPU 内存剩余等动态值）。
 - [ ] 所有输入字段都由 `normalize` 白名单校验；不要信任外部拼接的 argv/spec。
 - [ ] 超时要能取消/退出（或由调度器杀进程树）；GPU 初始化放在 `ready` 之前，失败立即退出并写 stderr。

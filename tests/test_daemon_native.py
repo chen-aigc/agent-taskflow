@@ -56,6 +56,9 @@ def main():
         if mode == "mark":
             with open(spec["path"], "a", encoding="utf-8") as fh:
                 fh.write("run\n")
+        if mode == "progress":
+            for i in range(2):
+                print(json.dumps({"op": "progress", "id": rid, "data": {"i": i}}), flush=True)
         data = {"pid": os.getpid(), "mode": mode, "n": spec.get("n"),
                 "env": {"TF_TEST_ENV": os.environ.get("TF_TEST_ENV"),
                         "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES")}}
@@ -186,6 +189,25 @@ def test_daemon_worker_reuse_parallel_and_env(kinds, worker, built, tmp_path):
             pids = {st.steps["s%d" % i]["data"]["pid"] for i in range(4)}
             assert len(pids) == 4, "%s 并发应使用 4 个 worker：%r" % (eng, pids)
             assert all(st.steps["s%d" % i]["source"] == "native:py_daemon" for i in range(4))
+            # 流式 progress：daemon worker 在结果前打印 progress 行，调度器转发、Runner 写 step_progress 事件/trace
+            sched.submit_job("prog1", {"kind": "py_daemon", "mode": "progress", "n": 1})
+            pevs = []
+            while True:
+                ev = sched.get_event(timeout=20.0)
+                assert ev is not None
+                pevs.append(ev)
+                if ev.get("op") == "result":
+                    break
+            assert pevs[-1].get("op") == "result" and pevs[-1].get("id") == "prog1" and pevs[-1].get("ok") is True
+            prog_data = [e.get("data") for e in pevs if e.get("op") == "progress"]
+            assert prog_data == [{"i": 0}, {"i": 1}], (eng, pevs)
+            rp = Runner([Step("jp", None, needs=[], job={"kind": "py_daemon", "mode": "progress", "n": 3})],
+                        tmp_path / ("w_prog_" + eng), scheduler=sched, max_workers=1, fsync=False)
+            stp = rp.run()
+            assert stp.status == STATUS_DONE, (eng, stp.error)
+            prows = [row for row in rp.trace.rows if row.get("event") == "step_progress"]
+            assert [row.get("data") for row in prows] == [{"i": 0}, {"i": 1}], (eng, rp.trace.rows)
+            assert all(row.get("step") == "jp" for row in prows)
     # 空闲回收：daemon_idle_ms 超时后空闲 worker 被关闭，下一次 job 新起 PID
     for eng, make in (("python", lambda: PyScheduler(workers=1, daemon_idle_ms=120)),
                       ("go", lambda: GoScheduler(built["go"], workers=1, daemon_idle_ms=120))):
