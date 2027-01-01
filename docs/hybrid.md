@@ -186,6 +186,7 @@ steps = [Step("g", None, needs=[], timeout=120, retries=2,
 | 任务级超时/取消 | `Runner(task_timeout=秒)` / `r.run(timeout=秒)`：到点停止提交新步骤 + 调 `scheduler.cancel(job_id)`（Go 协议 `cancel` / PyScheduler 取消事件）：内置算子协作检查、oneshot 杀进程树、daemon 取消当前 job 并丢弃 worker（后续重起）；结果 `已取消`；并行/混血在跑 Python 线程软放弃（`ThreadPoolExecutor.shutdown(wait=False, cancel_futures=True)`）；顺序模式在步骤间检查；任务 `failed`，error=`任务超时（Ns）`；同一调度器之后仍可用 |
 | 等待超时 | `Runner(wait_timeout=秒)`：waiting 超过上限后，下一次 run()/approve() 收尾 failed（错误 `等待人工确认超时（Ns）`）；基于进入 waiting 的 state.updated；非后台定时器 |
 | 成本预算 | `Runner(token_budget=..., cost_budget_si=...)` 与 `Step(token_budget=..., cost_budget_si=...)`：run 开始前与步骤落盘后累计/单步超限 → `failed`（`成本超预算：tokens X > Y` / `cost_si X > Y` 或 `步骤 <name> 超预算：...`），不再提交新步骤；并行/混血软放弃在跑 Python 线程并取消在途 job，尽快收尾（Python 线程不可强杀）；预算失败粘性，同预算重跑仍 failed，提高预算后新建 Runner 可恢复；未超限正常 done |
+| 指标/通知 | `Runner.metrics()/metrics_prometheus()`；CLI `metrics <workdir> [--format json|prometheus] [--out FILE]`；`Runner(notify_url=..., notify_timeout=5.0, notify_events=...)` 默认在 wait/approve/rejected POST JSON webhook，失败只写 trace notify_error |
 | 事件回调 | `Runner(on_event=fn)`：`fn(name, fields)` 收到 run_start/step_ok/wait/done/failed 等（与 events.jsonl 同名字段）；默认同步，`on_event_async=True` 在 run() 内后台线程按序派发并在结束前排空；回调抛异常被吞并写 trace（`event_callback_error`），不影响任务；`events_max` 自动裁剪事件、`trace_max_rows` 限制内存轨迹 |
 | 运维 CLI | `python -m taskflow inspect [--json] / approve --note --by / reject --note --by / cancel --note / pause --note / resume / list / cache-stats / cache-prune / gc / events --tail --follow / trim-events --keep / compact`；只读写 workdir 文件，不执行步骤；approve/trim/compact 持单写者锁（占用时退出码 3）；cancel 对运行中写 .cancel、waiting 直接 failed、非运行/等待返回 1；非 waiting 的 approve 退出码 1，错误目录退出码 2 |
 | 条件跳过 | `Step(..., when=cond)`：`cond(payload)` 为假时不执行/不提交 job，记录 `ok=True`/`skipped=True`/`source="skipped"`/`data=None` 的已完成条目（下游 prior 取 None）；条件异常按 job 失败走 retry/fallback；不参与 key；幂等复跑按 key 跳过不再求值 |
@@ -350,9 +351,9 @@ hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有
 src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 305 行）
 src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 324 行）
 src/taskflow/py_scheduler.py      PyScheduler（约 849 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
-src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event + Step.when + 审批人工覆盖 + 动态 fan-out + 子工作流 + 协议 v2 事件 + Go 崩溃回退（约 2,048 行）
+src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event + Step.when + 审批人工覆盖 + 动态 fan-out + 子工作流 + 协议 v2 事件 + Go 崩溃回退 + 指标/通知（约 2,143 行）
 src/taskflow/state.py             状态/journal + journal 兜底恢复 + state.json.bak（约 567 行）
-src/taskflow/cli.py               运维 CLI（约 716 行；inspect/approve（--data/--data-file）/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact）
+src/taskflow/cli.py               运维 CLI（约 781 行；inspect/metrics/approve（--data/--data-file）/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact）
 src/taskflow/__main__.py          `python -m taskflow` 入口（8 行）
 examples/hybrid_demo.py           Go 原生内置 job 演示
 examples/native_worker_demo.py    C++ worker 注册成 job kind（Go 池 / Python 保底）

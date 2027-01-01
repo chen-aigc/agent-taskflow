@@ -18,7 +18,7 @@ from .jobs import (
     JobKind, get_job_kind, list_job_kinds, register_job_kind, unregister_job_kind,
 )
 from .py_scheduler import PyScheduler
-from .runner import Runner, Step, StepResult, WAITING
+from .runner import Runner, Step, StepResult, WAITING, render_prometheus
 from .state import RunStore, TaskState
 from .trace import Trace
 
@@ -39,4 +39,5 @@ __all__ = [
     "Trace",
     "WAITING",
     "unregister_job_kind",
+    "render_prometheus",
 ]

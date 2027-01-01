@@ -520,6 +520,21 @@ def test_cli_inspect_approve_events_trim_compact(tmp_path):
     r = _cli(wd, "inspect", wd)
     assert r.returncode == 0 and "status=waiting" in r.stdout and "gate" in r.stdout
 
+    # metrics：只读导出（JSON / Prometheus 文本 / --out 原子写文件）
+    r = _cli(wd, "metrics", wd)
+    assert r.returncode == 0, r.stderr
+    met = json.loads(r.stdout)
+    assert met["status"] == "waiting" and met["steps_recorded"] == 1 and met["steps_ok"] == 1
+    assert met["tokens"] == 10 and met["cost_si"] == 20 and met["trace"]["waits"] >= 1
+    r = _cli(wd, "metrics", wd, "--format", "prometheus")
+    assert r.returncode == 0 and 'taskflow_tokens_total{task_id="task",status="waiting"} 10' in r.stdout
+    assert "# TYPE taskflow_tokens_total counter" in r.stdout and "taskflow_waits_total{" in r.stdout
+    out_metrics = tmp_path / "metrics.prom"
+    r = _cli(wd, "metrics", wd, "--format", "prometheus", "--out", str(out_metrics))
+    assert r.returncode == 0 and out_metrics.read_text(encoding="utf-8") == r.stdout
+    assert not out_metrics.with_name(out_metrics.name + ".tmp").exists()
+    assert _cli(wd, "metrics", tmp_path / "nope").returncode == 2
+
     # approve --note --by：审批人记录进 waiting_input 与事件
     r = _cli(wd, "approve", wd, "--note", "可以", "--by", "alice")
     assert r.returncode == 0 and "已批准步骤 gate" in r.stdout

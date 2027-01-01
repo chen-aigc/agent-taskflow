@@ -115,7 +115,7 @@
 
 **(k) 故障恢复边界**：`state.json` 损坏/缺失时优先从 `state.json.bak` 恢复任务级字段并叠加 `steps.jsonl` 重放步骤；备份也不可用时 task 级 status/waiting/审批字段不恢复；`state.json.bak` 与 state 同信任边界（无签名，可伪造，需 workdir 私有）；按 key 跳过依赖 context/步骤定义未变；journal 被清空/全坏时重跑；`RunStore.load()` 对「无 journal 且无有效备份的坏 state」仍返回 None；写失败（只读/磁盘满/权限）fail-fast 抛 OSError，不自动重试；磁盘满/掉电/权限错误未做长跑故障注入（只读文件写失败、state/journal 损坏、worker 崩溃、kill Go 已测）。
 
-**(j) CLI / 运行控制不是安全边界**：`python -m taskflow approve` 与 `Runner.approve()` 同语义（无鉴权、持 workdir 单写者锁；有写权限者可直接改 state.json 伪造批准，见 (a)）；`task_timeout`/`budget`/`cancel` 是最佳努力（并行/混血在跑 Python 线程软放弃；顺序模式在步骤间检查；预算超限会软放弃在跑 Python 线程并取消在途 job（Python 不可强杀））；`on_event` 回调在 Runner 线程同步执行，回调抛异常被吞并写 trace；CLI 不执行步骤代码。
+**(j) CLI / 运行控制不是安全边界**：`python -m taskflow approve` 与 `Runner.approve()` 同语义（无鉴权、持 workdir 单写者锁；有写权限者可直接改 state.json 伪造批准，见 (a)）；`task_timeout`/`budget`/`cancel` 是最佳努力（并行/混血在跑 Python 线程软放弃；顺序模式在步骤间检查；预算超限会软放弃在跑 Python 线程并取消在途 job（Python 不可强杀））；`on_event` 回调在 Runner 线程同步执行，回调抛异常被吞并写 trace；CLI 不执行步骤代码。`notify_url` 是受信配置：Runner 会把事件 JSON（event/task/step/note/by/error 等）POST 到该 URL，不发送 workdir 文件内容或环境变量；webhook 失败只写 trace `notify_error`；使用明文 http 时通知内容在网络中可见，跨主机/不可信网络应使用 https 并在接收端鉴权。
 
 ## 四、建议（部署/使用时）
 

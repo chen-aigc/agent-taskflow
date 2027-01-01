@@ -74,6 +74,7 @@ Runner(
     events_max=None, trace_max_rows=None, on_event_async=False,
     wait_timeout=None,
     cache_max_entry_bytes=None, cache_ttl_seconds=None, cache_policy="fifo",
+    notify_url=None, notify_timeout=5.0, notify_events=None,
 )
 ```
 
@@ -99,6 +100,9 @@ Runner(
 | `trace_max_rows` | 正整数或 `None`（默认不限制）；只保留内存 `trace.rows` 最近 N 条（文件仍完整；`summary()` 基于保留的 rows） |
 | `cost_budget_si` / `token_budget` | 非负整数或 `None`；`run()` 开始前与每步落盘后检查累计值，超限 → failed（`成本超预算：...`）；并行/混血超限时软放弃在跑 Python 线程并取消在途 job，尽快收尾；已超限时同一预算重跑仍 failed（不执行步骤），新建 Runner 提高预算后可恢复。规则同样适用于 `Step(token_budget=.../cost_budget_si=...)` 单步预算 |
 | `task_timeout` | 正数秒或 `None`；任务级 deadline；`run(timeout=)` 可覆盖 |
+| `notify_url` | `http(s)://` URL 或 `None`；配置后在 `notify_events` 事件发生时 POST JSON（`{"event":..., "task":..., ...事件字段}`，含 `step`/`note`/`by`/`error` 等）；失败/非 2xx 只写 trace `notify_error`（含 `notify_event`/`url`/`error`），不阻塞、不影响任务结果 |
+| `notify_timeout` | 正数秒，默认 `5.0`；每个 webhook 请求超时 |
+| `notify_events` | 事件名列表/元组或 `None`；默认 `("wait", "approve", "rejected")`；可另行包含 `done`/`failed`/`paused`/`cancelled` 等 |
 | `wait_timeout` | 正数秒或 `None`；WAITING 等待人工确认的最长时间（以进入 waiting 时写入的 `state.updated` 计时）；超时后下一次 `run()` 或 `Runner.approve()` 把任务收尾为 `failed`，错误 `等待人工确认超时（Ns）`，清空 waiting/审批字段并写 `failed` 事件 + trace `wait_timeout` |
 
 初始化异常：`ValueError`/`TypeError`（步骤名/needs/job/回调/预算/超时/context 非法）；`job` 校验发生在 `Step` 构造时。
@@ -113,6 +117,7 @@ Runner(
 | `result_of(name)` | 返回该步骤 `data`；不存在返回 `None` |
 | `cost_summary() -> dict` | `{"tokens": int, "cost_si": int, "steps": int, "status": str}` |
 | `metrics() -> dict` | JSON 可序列化指标快照：`task_id/status/steps_planned/steps_recorded/steps_ok/tokens/cost_si/duration_s/trace`（`trace` 为 `Trace.summary()`，受 `trace_max_rows` 影响） |
+| `metrics_prometheus() -> str` | 把 `metrics()` 渲染为 Prometheus 文本暴露格式（`taskflow_steps_planned/steps_recorded/steps_ok/tokens_total/cost_si_total/duration_seconds` 与 `taskflow_events_total/retries_total/fallbacks_total/cache_hits_total/waits_total/failures_total`，标签 `task_id`/`status`；标签值转义 `\`/`"`/换行） |
 | 属性 `state` | 当前 `TaskState` |
 | 属性 `store` / `cache` / `trace` | `RunStore` / `Cache|None` / `Trace` |
 
@@ -234,6 +239,7 @@ Trace(path=None, max_rows=None)
 | 命令 | 说明 |
 |---|---|
 | `inspect <workdir> [--json]` | 只读查看状态、步骤、成本 |
+| `metrics <workdir> [--format json\|prometheus] [--out FILE]` | 只读导出指标（默认 JSON；prometheus 为文本暴露格式）；`--out` 原子写入文件；workdir/状态不可读返回 2 |
 | `approve <workdir> --note "..." [--by "..."] [--data JSON \| --data-file FILE] [--source manual]` | 批准 waiting 步骤（持 workdir 锁）；写 `approved_by`、事件/trace 记录 `by`；非 waiting 返回 1。`--data`/`--data-file` 提供人工修改后的步骤结果 JSON（二者互斥；坏 JSON/文件不可读返回 2 且不改状态），下一次 `run()` 不执行该步，直接以该值作为结果（`source=manual`、`manual_by`/`manual_note` 留痕） |
 | `reject <workdir> --note "..." [--by "..."]` | 拒绝 waiting 步骤（持 workdir 锁）：置 `failed`（错误 `人工拒绝[：note]`）并清空审批字段；写 `rejected`+`failed` 事件；非 waiting 返回 1 |
 | `cancel <workdir> [--note "..."]` | 运行中任务写 `.cancel` 请求并返回 0；waiting 或 paused 任务直接置 `failed` 并返回 0；未运行且非 waiting/paused 返回 1；工作目录被其他写者占用且非运行场景不返回 3（运行中写请求即成功） |

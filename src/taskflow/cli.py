@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""taskflow 运维 CLI：inspect / approve / reject / cancel / pause / resume / list / cache-stats / cache-prune / gc / events / trim-events / compact。
+"""taskflow 运维 CLI：inspect / metrics / approve / reject / cancel / pause / resume / list / cache-stats / cache-prune / gc / events / trim-events / compact。
 
 只读写 workdir 的状态/事件文件，不执行步骤（步骤函数在用户脚本里；继续执行用你自己的脚本再 run()）。
 用法：
     python -m taskflow inspect runs/task-1 [--json]
+    python -m taskflow metrics runs/task-1 [--format json|prometheus] [--out FILE]
     python -m taskflow approve runs/task-1 --note "可以" --by "alice"
     python -m taskflow approve runs/task-1 --note "改好了" --by "alice" --data '{"text":"人工修订"}'
     python -m taskflow reject runs/task-1 --note "退回修改" --by "alice"
@@ -24,12 +25,14 @@
 """
 import argparse
 import json
+import os
 import shutil
 import sys
 import time
 from pathlib import Path
 
 from .cache import Cache
+from .runner import render_prometheus
 from .state import (
     STATUS_DONE, STATUS_FAILED, STATUS_PAUSED, STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING, RunStore,
 )
@@ -117,6 +120,63 @@ def cmd_inspect(args):
             print("%-24s %-4s %-4s %-8s %-10s %-18s %s"
                   % (s["name"][:24], "yes" if s["ok"] else "no", s["attempts"], s["tokens"],
                      s["cost_si"], (s["source"] or "")[:18], (s["error"] or "")[:60]))
+    return 0
+
+
+def cmd_metrics(args):
+    """metrics：导出任务指标（JSON 或 Prometheus 文本；只读，不执行步骤；--out 原子写文件）。"""
+    try:
+        wd = _need_workdir(args.workdir)
+    except FileNotFoundError as exc:
+        _err(str(exc))
+        return 2
+    store = RunStore(wd)
+    try:
+        st = store.load()
+        events = store.events()
+    finally:
+        store.close()
+    if st is None:
+        _err("state.json 不存在或无法解析：%s" % wd)
+        return 2
+    recorded = [e for e in (st.steps or {}).values() if isinstance(e, dict)]
+    ok = sum(1 for e in recorded if e.get("ok"))
+    try:
+        duration = max(0.0, float(st.updated or 0) - float(st.created or 0))
+    except (TypeError, ValueError):
+        duration = 0.0
+    counts = {"retry": 0, "fallback": 0, "cache_hit": 0, "wait": 0, "failed": 0}
+    for e in events:
+        if isinstance(e, dict) and e.get("event") in counts:
+            counts[e["event"]] += 1
+    metrics = {
+        "task_id": st.task_id, "status": st.status,
+        "steps_planned": len(recorded), "steps_recorded": len(recorded), "steps_ok": ok,
+        "tokens": st.total_tokens(), "cost_si": st.total_cost_si(),
+        "duration_s": round(duration, 3),
+        "trace": {"events": len(events), "retries": counts["retry"],
+                  "fallbacks": counts["fallback"], "cache_hits": counts["cache_hit"],
+                  "waits": counts["wait"], "failures": counts["failed"]},
+    }
+    if args.format == "prometheus":
+        text = render_prometheus(metrics)
+    else:
+        text = json.dumps(metrics, ensure_ascii=False, indent=2) + "\n"
+    if args.out:
+        out = Path(args.out)
+        tmp = out.with_name(out.name + ".tmp")
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, out)
+        except OSError as exc:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            _err("写入 --out 失败：%s" % str(exc)[:200])
+            return 2
+    print(text, end="")
     return 0
 
 
@@ -639,6 +699,11 @@ def build_parser():
     p.add_argument("workdir")
     p.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON")
     p.set_defaults(func=cmd_inspect)
+    p = sub.add_parser("metrics", help="导出任务指标（JSON / Prometheus 文本；只读，不执行步骤）")
+    p.add_argument("workdir")
+    p.add_argument("--format", choices=["json", "prometheus"], default="json", help="输出格式（默认 json）")
+    p.add_argument("--out", default=None, help="原子写入指定文件（可选；prometheus 文本可配 node exporter textfile）")
+    p.set_defaults(func=cmd_metrics)
     p = sub.add_parser("approve", help="批准处于 waiting 的人工确认步骤")
     p.add_argument("workdir")
     p.add_argument("--note", default="", help="批准备注")

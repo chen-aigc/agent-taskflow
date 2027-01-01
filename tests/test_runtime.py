@@ -6,9 +6,11 @@
     或者跳过逻辑有 bug，表现是「重复执行/漏执行」—— 这类问题在生产里
     就是重复扣费或数据错乱，必须用测试钉死。
 """
+import http.server
 import json
 import os
 import subprocess
+import socket
 import sys
 import threading
 import time
@@ -22,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from taskflow import (  # noqa: E402
-    Cache, RunStore, Runner, Step, StepResult, TaskState, Trace, WAITING,
+    Cache, RunStore, Runner, Step, StepResult, TaskState, Trace, WAITING, render_prometheus,
 )
 from taskflow.state import STATUS_DONE, STATUS_FAILED, STATUS_RUNNING, STATUS_WAITING  # noqa: E402
 
@@ -430,6 +432,72 @@ def test_runner_human_in_the_loop(tmp_path):
     # 非 waiting 状态 approve(data=...) 返回 False
     assert r_ov.approve("x", data="y") is False
 
+    # 审批 webhook 通知：wait/approve/rejected POST JSON（默认事件），失败只写 trace、不阻塞任务
+    notified = []
+
+    class _NotifyHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(n)
+            try:
+                notified.append(json.loads(body.decode("utf-8")))
+            except Exception:  # noqa: BLE001
+                notified.append({"raw": body.decode("utf-8", "replace")})
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _NotifyHandler)
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        hook_url = "http://127.0.0.1:%d/hook" % srv.server_address[1]
+        wd_nt = tmp_path / "runner_notify"
+        r_nt = Runner([Step("confirm", needs_approval)], wd_nt, notify_url=hook_url, notify_timeout=2.0)
+        assert r_nt.run().status == STATUS_WAITING
+        assert any(e.get("event") == "wait" and e.get("step") == "confirm" and e.get("task") == "task"
+                   for e in notified)
+        assert r_nt.approve("通知同意", by="nina") is True
+        assert any(e.get("event") == "approve" and e.get("by") == "nina" and e.get("note") == "通知同意"
+                   for e in notified)
+        assert r_nt.run().status == STATUS_DONE
+        wd_nt2 = tmp_path / "runner_notify_rej"
+        r_nt2 = Runner([Step("confirm", needs_approval)], wd_nt2, notify_url=hook_url, notify_timeout=2.0)
+        assert r_nt2.run().status == STATUS_WAITING
+        assert r_nt2.reject("不行", by="bob") is True
+        assert any(e.get("event") == "rejected" and e.get("by") == "bob" for e in notified)
+        assert not any(e.get("event") == "done" for e in notified)   # 默认不通知 done
+        # notify_events 可定制
+        wd_nt3 = tmp_path / "runner_notify_custom"
+        r_nt3 = Runner([Step("x", lambda p: StepResult(data=1), needs=[])], wd_nt3,
+                       notify_url=hook_url, notify_events=("done",), notify_timeout=2.0)
+        assert r_nt3.run().status == STATUS_DONE
+        assert any(e.get("event") == "done" for e in notified)
+        # 通知失败不阻塞任务：不可达 URL 只写 trace notify_error
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        dead_port = sock.getsockname()[1]
+        sock.close()
+        wd_nt4 = tmp_path / "runner_notify_bad"
+        r_nt4 = Runner([Step("confirm", needs_approval)], wd_nt4,
+                       notify_url="http://127.0.0.1:%d/hook" % dead_port, notify_timeout=0.3)
+        assert r_nt4.run().status == STATUS_WAITING
+        assert any(row.get("event") == "notify_error" for row in r_nt4.trace.rows)
+        with pytest.raises(ValueError):
+            Runner([], tmp_path / "w_nt_bad", notify_url="ftp://x")
+        with pytest.raises(ValueError):
+            Runner([], tmp_path / "w_nt_bad2", notify_url=hook_url, notify_timeout=0)
+        with pytest.raises(ValueError):
+            Runner([], tmp_path / "w_nt_bad3", notify_events="wait")
+        with pytest.raises(ValueError):
+            Runner([], tmp_path / "w_nt_bad4", notify_events=[123])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
     # 子工作流审批：子 gate WAITING → 父步骤 WAITING；父 approve(note, by) 后重跑把审批转发给子 Runner
     wd_subw = tmp_path / "subflow_wait"
     sub_gate_payloads = []
@@ -576,6 +644,12 @@ def test_cache_and_trace(tmp_path):
     assert m["status"] == "done" and m["steps_planned"] == 1 and m["steps_recorded"] == 1 and m["steps_ok"] == 1
     assert m["tokens"] == 4 and m["cost_si"] == 5 and m["trace"]["steps"] == 1 and m["duration_s"] >= 0
     json.dumps(m)
+    prom = r_met.metrics_prometheus()
+    assert 'taskflow_steps_planned{task_id="task",status="done"} 1' in prom
+    assert 'taskflow_tokens_total{task_id="task",status="done"} 4' in prom
+    assert "# TYPE taskflow_tokens_total counter" in prom and prom.endswith("\n")
+    esc = render_prometheus({"task_id": 'a"b\nc', "status": "x", "steps_planned": 2, "trace": {}})
+    assert 'taskflow_steps_planned{task_id="a\\"b\\nc",status="x"} 2' in esc
 
 
 # --------------------------------------------------------------------------

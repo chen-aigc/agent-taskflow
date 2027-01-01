@@ -21,6 +21,7 @@ import queue
 import random
 import threading
 import time
+import urllib.request
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from .cache import Cache, chain_fingerprint, fingerprint
@@ -55,6 +56,55 @@ def _add_step_version(base, step):
     if v is not None:
         base["version"] = v
     return base
+
+
+def _prom_escape(value):
+    """转义 Prometheus 标签值中的反斜杠/双引号/换行。"""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _prom_num(value, default=0.0):
+    """把指标值规范为数字（bool/非法值按 default）。"""
+    if isinstance(value, bool):
+        return float(default)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def render_prometheus(metrics):
+    """把 metrics() 快照渲染为 Prometheus 文本暴露格式（0.0.4）。"""
+    m = metrics if isinstance(metrics, dict) else {}
+    label = 'task_id="%s",status="%s"' % (_prom_escape(m.get("task_id", "")),
+                                         _prom_escape(m.get("status", "")))
+    out = []
+
+    def emit(name, help_text, value, mtype="gauge"):
+        out.append("# HELP taskflow_%s %s" % (name, help_text))
+        out.append("# TYPE taskflow_%s %s" % (name, mtype))
+        out.append("taskflow_%s{%s} %s" % (name, label, value))
+
+    def as_int(v):
+        return int(_prom_num(v))
+
+    emit("steps_planned", "Planned steps in this run", as_int(m.get("steps_planned")))
+    emit("steps_recorded", "Steps recorded in state/journal", as_int(m.get("steps_recorded")))
+    emit("steps_ok", "Steps recorded with ok=true", as_int(m.get("steps_ok")))
+    emit("tokens_total", "Total tokens recorded", as_int(m.get("tokens")), "counter")
+    emit("cost_si_total", "Total cost in 1e-6 CNY", as_int(m.get("cost_si")), "counter")
+    emit("duration_seconds", "Task duration in seconds", _prom_num(m.get("duration_s")))
+    tr = m.get("trace") if isinstance(m.get("trace"), dict) else {}
+    for key, name, help_text in (
+            ("events", "events_total", "Trace summary events"),
+            ("retries", "retries_total", "Trace summary retries"),
+            ("fallbacks", "fallbacks_total", "Trace summary fallbacks"),
+            ("cache_hits", "cache_hits_total", "Trace summary cache hits"),
+            ("waits", "waits_total", "Trace summary waits"),
+            ("failures", "failures_total", "Trace summary failures")):
+        if key in tr:
+            emit(name, help_text, as_int(tr.get(key)), "counter")
+    return "\n".join(out) + "\n"
 
 
 def _retry_delay_for(step, failed_attempt):
@@ -283,7 +333,8 @@ class Runner:
                  max_workers=None, scheduler=None, on_event=None, cost_budget_si=None,
                  token_budget=None, task_timeout=None, events_max=None,
                  trace_max_rows=None, on_event_async=False, wait_timeout=None,
-                 cache_max_entry_bytes=None, cache_ttl_seconds=None, cache_policy="fifo"):
+                 cache_max_entry_bytes=None, cache_ttl_seconds=None, cache_policy="fifo",
+                 notify_url=None, notify_timeout=5.0, notify_events=None):
         self.steps = list(steps)
         seen = set()
         for s in self.steps:
@@ -357,6 +408,23 @@ class Runner:
                                          or wait_timeout <= 0):
             raise ValueError("wait_timeout 必须是正数（秒）或 None：%r" % (wait_timeout,))
         self._wait_timeout = float(wait_timeout) if wait_timeout is not None else None
+        # 审批/任务通知 webhook：默认在 wait/approve/rejected 时 POST JSON；失败只写 trace
+        if notify_url is not None:
+            if not isinstance(notify_url, str) or not notify_url.startswith(("http://", "https://")):
+                raise ValueError("notify_url 必须是 http(s):// URL 或 None：%r" % (notify_url,))
+        if (isinstance(notify_timeout, bool) or not isinstance(notify_timeout, (int, float))
+                or notify_timeout <= 0):
+            raise ValueError("notify_timeout 必须是正数（秒）：%r" % (notify_timeout,))
+        if notify_events is None:
+            notify_events = ("wait", "approve", "rejected")
+        elif isinstance(notify_events, str) or not isinstance(notify_events, (list, tuple)):
+            raise ValueError("notify_events 必须是事件名列表/元组或 None：%r" % (notify_events,))
+        notif_events = tuple(notify_events)
+        if any(not isinstance(e, str) or not e for e in notif_events):
+            raise ValueError("notify_events 只能包含非空字符串：%r" % (notify_events,))
+        self._notify_url = notify_url
+        self._notify_timeout = float(notify_timeout)
+        self._notify_events = frozenset(notif_events)
         self._deadline = None
         self._run_timeout_value = None
         self._has_jobs = any(getattr(s, "job", None) is not None for s in self.steps)
@@ -463,6 +531,7 @@ class Runner:
                         pass
                 self._events_since_trim = 0
         cb = self._on_event
+        self._notify(name, fields)
         if cb is None:
             return
         if self._event_queue is not None:
@@ -480,6 +549,28 @@ class Runner:
         except Exception as exc:  # noqa: BLE001  回调异常不影响任务
             try:
                 self.trace.log("event_callback_error", event_name=name, error=str(exc)[:200])
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _notify(self, name, fields):
+        """审批/任务 webhook 通知：POST JSON；失败/非 2xx 只写 trace notify_error，不影响任务。"""
+        url = self._notify_url
+        if url is None or name not in self._notify_events:
+            return
+        payload = {"event": name, "task": fields.get("task", self.task_id)}
+        payload.update(fields)
+        try:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                url, data=body, method="POST",
+                headers={"Content-Type": "application/json", "User-Agent": "taskflow-notify"})
+            with urllib.request.urlopen(req, timeout=self._notify_timeout) as resp:
+                code = getattr(resp, "status", 200) or 200
+            if code >= 400:
+                raise RuntimeError("HTTP %d" % code)
+        except Exception as exc:  # noqa: BLE001  通知失败不影响任务
+            try:
+                self.trace.log("notify_error", notify_event=name, url=url, error=str(exc)[:200])
             except Exception:  # noqa: BLE001
                 pass
 
@@ -2046,3 +2137,7 @@ class Runner:
                 "steps_planned": len(self.steps), "steps_recorded": len(recorded),
                 "steps_ok": ok, "tokens": st.total_tokens(), "cost_si": st.total_cost_si(),
                 "duration_s": round(duration, 3), "trace": self.trace.summary()}
+
+    def metrics_prometheus(self):
+        """返回 Prometheus 文本格式指标（基于 metrics() 快照）。"""
+        return render_prometheus(self.metrics())
