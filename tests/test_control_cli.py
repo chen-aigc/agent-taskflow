@@ -265,13 +265,23 @@ def test_task_timeout_sequential_and_parallel(tmp_path):
     # 外部取消请求（.cancel）：顺序模式在当前步结束后、下一步开始前收尾为 failed
     calls.clear()
     cdir = tmp_path / "w_cancel_seq"
-    r_cancel = Runner([Step("s1", slow, needs=[]), Step("s2", after, needs=[])],
+    cstarted = threading.Event()
+    crelease = threading.Event()
+
+    def slow_cancel_seq(p):
+        calls.append("slow")
+        cstarted.set()
+        crelease.wait(3)
+        return StepResult(data={"slow": True})
+
+    r_cancel = Runner([Step("s1", slow_cancel_seq, needs=[]), Step("s2", after, needs=[])],
                       cdir, fsync=False)
     out = {}
     th = threading.Thread(target=lambda: out.setdefault("st", r_cancel.run()))
     th.start()
-    time.sleep(0.15)
+    assert cstarted.wait(2), "步骤未开始，无法测试取消"
     RunStore(cdir).request_cancel("不要了")
+    crelease.set()
     th.join(timeout=5)
     stc = out["st"]
     assert stc.status == STATUS_FAILED and stc.error.startswith("任务已取消：不要了")
@@ -330,8 +340,12 @@ def test_task_timeout_hybrid_cancels_inflight_jobs(built, tmp_path):
             out = {}
             rc = Runner(csteps, wd_cancel, scheduler=sched, max_workers=2, fsync=False)
             th = threading.Thread(target=lambda: out.setdefault("st", rc.run()))
+            before_sub = sched.submitted
             th.start()
-            time.sleep(0.25)
+            wait_until = time.time() + 5
+            while sched.submitted < before_sub + 1 and time.time() < wait_until:
+                time.sleep(0.01)
+            assert sched.submitted >= before_sub + 1, (eng, "job 未提交，无法测试取消")
             RunStore(wd_cancel).request_cancel("停止")
             th.join(timeout=5)
             stc = out["st"]
@@ -342,15 +356,19 @@ def test_task_timeout_hybrid_cancels_inflight_jobs(built, tmp_path):
             assert st3.status == STATUS_DONE, (eng, st3.error)
             # 暂停：在途 job 收尾后置 paused，不再提交依赖步骤；同一调度器 run() 续跑
             wd_pause_h = tmp_path / ("w_pause_" + eng)
-            psteps_h = [Step("sleep0", None, needs=[], job={"kind": "sleep", "ms": 400}),
+            psteps_h = [Step("sleep0", None, needs=[], job={"kind": "sleep", "ms": 1200}),
                         Step("sleep1", None, needs=["sleep0"], job={"kind": "sleep", "ms": 5})]
             out_p = {}
             rp = Runner(psteps_h, wd_pause_h, scheduler=sched, max_workers=2, fsync=False)
             pt = threading.Thread(target=lambda: out_p.setdefault("st", rp.run()))
+            before_sub = sched.submitted
             pt.start()
-            time.sleep(0.15)
+            wait_until = time.time() + 5
+            while sched.submitted < before_sub + 1 and time.time() < wait_until:
+                time.sleep(0.01)
+            assert sched.submitted >= before_sub + 1, (eng, "job 未提交，无法测试暂停")
             RunStore(wd_pause_h).request_pause("p")
-            pt.join(timeout=5)
+            pt.join(timeout=6)
             stp = out_p["st"]
             assert stp.status == STATUS_PAUSED and "sleep1" not in stp.steps, (eng, stp.status, stp.error)
             stp2 = Runner(psteps_h, wd_pause_h, scheduler=sched, max_workers=2, fsync=False).run()
