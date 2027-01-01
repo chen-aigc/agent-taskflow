@@ -61,15 +61,29 @@ def check_docs():
     for f in files:
         s = f.read_text(encoding="utf-8")
         base = f.parent
-        for m in re.finditer(r"\[[^\]]*\]\(([^)]+)\)", s):
-            t = m.group(1).strip()
-            if t.startswith(("http://", "https://")):
+        # 逐行扫描并跳过围栏代码块/行内代码，避免把示例里的 [x](y) 误判为坏链接
+        in_fence = False
+        for line in s.splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith(("```", "~~~")):
+                in_fence = not in_fence
                 continue
-            path = t.split("#")[0]
-            if not path:
+            if in_fence:
                 continue
-            if not (base / path).resolve().exists():
-                bad.append("%s -> %s" % (f.relative_to(ROOT), t))
+            line = re.sub(r"`[^`]*`", "", line)
+            for m in re.finditer(r"!?\[[^\]]*\]\(([^)]*)\)", line):
+                t = m.group(1).strip()
+                if t.startswith("<") and ">" in t:
+                    t = t[1:t.index(">")].strip()
+                else:
+                    t = t.split()[0] if t.split() else ""
+                if not t or t.startswith(("http://", "https://", "mailto:", "tel:")):
+                    continue
+                path = t.split("#")[0]
+                if not path:
+                    continue
+                if not (base / path).resolve().exists():
+                    bad.append("%s -> %s" % (f.relative_to(ROOT), t))
         if s.count("```") % 2 != 0:
             bad.append("%s: unbalanced code fence" % f.relative_to(ROOT))
     if bad:
@@ -93,6 +107,7 @@ def main():
     args = ap.parse_args()
 
     failed = []
+    skipped = []
     if not check_git_whitespace():
         failed.append("git whitespace")
     if not check_docs():
@@ -106,10 +121,12 @@ def main():
             failed.append("pytest")
     else:
         print("\n== pytest ==\n  [SKIP] --skip-tests", flush=True)
+        skipped.append("pytest (--skip-tests)")
 
     go = shutil.which("go")
     if args.skip_go or not go:
         print("\n== Go ==\n  [SKIP] %s" % ("--skip-go" if args.skip_go else "go not found"), flush=True)
+        skipped.append("go vet/test (%s)" % ("--skip-go" if args.skip_go else "go not found"))
     else:
         r = run_step("go vet", [go, "vet", "-C", "hybrid/go_scheduler", "./..."])
         if r not in (0, None):
@@ -119,6 +136,8 @@ def main():
             failed.append("go test")
 
     print("\n===== pre-push check summary =====")
+    if skipped:
+        print("SKIPPED (not run):", ", ".join(skipped))
     if failed:
         print("FAILED:", ", ".join(failed))
         print("Do not push until fixed.")

@@ -10,6 +10,7 @@
 - **内核代码注释**：为 CLI 子命令、Cache/Trace/JobKind 公共方法、Runner 运行控制/并行 key/查询方法与内部闭包、RunStore 存储与恢复方法、GoScheduler/PyScheduler 关键方法与内部辅助函数补充 docstring（核心 10 个模块函数/类 docstring 已全覆盖）；`docs/development.md` 增加注释与 docstring 约定。
 - **架构图同步**：`docs/architecture.{html,png}` 与 `docs/hybrid_architecture.{html,png}` 重渲染，同步最新源码行数（共 3,813 行；runner 1,365、state 499、cache 191、trace 61、jobs 304、hybrid 318、py_scheduler 738、cli 287）；主架构图第 ④ 节标题缩短为“核心四模块 + 执行层”以消除与右侧说明的重叠，并更新预算粘性/approve 持锁重读等语义；`design.md`/`hybrid.md` 文件清单行数同步。
 - **损坏数据容错补强**：`Cache._load()` 跳过合法 JSON 但非对象/不可哈希 key 的行（原会在 `TypeError` 处让 Runner 初始化失败）；`TaskState.total_tokens()/total_cost_si()` 对损坏的非数值字段按 0 跳过（原会在任务收尾/预算检查时抛 `ValueError`）；`RunStore.events()`/`trim_events()` 只接受 JSON 对象事件行；`Runner.approve()` 在磁盘状态已被删除/清空时不再凭内存旧 waiting 状态批准并重建 `state.json`。回归断言并入 `test_runtime.py::test_state_atomic_roundtrip`、`test_runner_human_in_the_loop` 与 `test_hybrid_security.py::test_security_invalid_utf8_events_and_cache_are_skipped`。
+- **推送前检查脚本完善**：`scripts/prepush_check.py` 的摘要单列 `SKIPPED`（未运行的 pytest/Go 不再看起来像全过）；文档链接检查跳过围栏/行内代码，支持 `<路径>` 与带标题链接，忽略 `mailto:`/`tel:`。
 - 文档同步：architecture / api-reference / state-and-recovery / design / hybrid / security 更新相应语义。
 
 ## v0.15.0（2026-12-31）CUDA C++ worker 真机验证 + ASan/UBSan 补验证

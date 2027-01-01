@@ -44,7 +44,7 @@ go test -C hybrid/go_scheduler -race -count=1 ./...
 python scripts/prepush_check.py
 ```
 
-脚本执行：git whitespace 检查（工作区/index/最近提交）、全部文档的本地链接与代码块配对检查、`pytest tests -q`、`go vet` + `go test`（本机有 Go 时；没有则跳过提示）。仅文档修改可快速跑 `--skip-tests`，但仍须检查链接/代码块，并在 push 后确认三平台 CI；检查未通过不推送。
+脚本执行：git whitespace 检查（工作区/index/最近提交）、全部文档的本地链接与代码块配对检查、`pytest tests -q`、`go vet` + `go test`（本机有 Go 时；没有则跳过提示）。仅文档修改可快速跑 `--skip-tests`，但仍须检查链接/代码块，并在 push 后确认三平台 CI；检查未通过不推送。摘要会单列 `SKIPPED`（未运行的检查），不要把 SKIPPED 当成通过；文档链接扫描会跳过围栏/行内代码，并支持 `<路径>` 与带标题的链接。
 
 ## 3. 临时产物与工作区清理
 
