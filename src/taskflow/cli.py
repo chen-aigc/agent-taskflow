@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""taskflow 运维 CLI：inspect / approve / cancel / list / events / trim-events / compact。
+"""taskflow 运维 CLI：inspect / approve / cancel / list / cache-stats / events / trim-events / compact。
 
 只读写 workdir 的状态/事件文件，不执行步骤（步骤函数在用户脚本里；继续执行用你自己的脚本再 run()）。
 用法：
@@ -7,6 +7,7 @@
     python -m taskflow approve runs/task-1 --note "可以"
     python -m taskflow cancel runs/task-1 --note "不要了"
     python -m taskflow list runs/
+    python -m taskflow cache-stats runs/task-1/cache.jsonl [--json]
     python -m taskflow events runs/task-1 --tail 20 [--follow]
     python -m taskflow trim-events runs/task-1 --keep 500
     python -m taskflow compact runs/task-1
@@ -21,6 +22,7 @@ import sys
 import time
 from pathlib import Path
 
+from .cache import Cache
 from .state import STATUS_WAITING, RunStore
 
 
@@ -215,6 +217,32 @@ def cmd_list(args):
     return 0
 
 
+def cmd_cache_stats(args):
+    """cache-stats：只读查看缓存文件条目数/字节数（不修改文件，不写锁）。"""
+    p = Path(args.cache_file)
+    if not p.is_file():
+        _err("缓存文件不存在：%s" % p)
+        return 2
+    try:
+        c = Cache(p)
+        try:
+            n = len(c.data)
+            max_entries = c.max_entries
+        finally:
+            c.close()
+    except Exception as exc:  # noqa: BLE001
+        _err("缓存文件无法读取：%s" % exc)
+        return 2
+    info = {"path": str(p), "entries": n, "bytes": p.stat().st_size, "max_entries": max_entries}
+    if args.as_json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        print("path=%s  entries=%d  bytes=%d  max_entries=%s"
+              % (p, info["entries"], info["bytes"],
+                 max_entries if max_entries is not None else "none"))
+    return 0
+
+
 def _event_lines(path, tail):
     """读取 events.jsonl 的可解码非空行；tail>0 时只取末尾 N 行。"""
     if not path.exists():
@@ -337,6 +365,10 @@ def build_parser():
     p.add_argument("runs_dir", nargs="?", default=".")
     p.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON")
     p.set_defaults(func=cmd_list)
+    p = sub.add_parser("cache-stats", help="只读查看动作缓存文件条目数/字节数")
+    p.add_argument("cache_file")
+    p.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON")
+    p.set_defaults(func=cmd_cache_stats)
     p = sub.add_parser("events", help="打印/跟踪 events.jsonl")
     p.add_argument("workdir")
     p.add_argument("--tail", type=int, default=20, help="只显示最后 N 条（0=全部）；默认 20")

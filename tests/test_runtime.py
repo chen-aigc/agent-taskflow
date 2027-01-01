@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -175,6 +176,25 @@ def test_runner_human_in_the_loop(tmp_path):
     assert gone_runner.approve("同意") is False
     assert not (gone_dir / "state.json").exists()
 
+    # wait_timeout：等待超过上限后 run()/approve() 收尾为 failed（错误含“等待人工确认超时”）
+    to_dir = tmp_path / "wait_timeout"
+    r_to = Runner([Step("confirm", needs_approval)], to_dir, wait_timeout=0.1)
+    assert r_to.run().status == STATUS_WAITING
+    time.sleep(0.15)
+    st_to = Runner([Step("confirm", needs_approval)], to_dir, wait_timeout=0.1).run()
+    assert st_to.status == STATUS_FAILED and st_to.error.startswith("等待人工确认超时")
+    assert st_to.waiting_step == "" and st_to.approved_step == ""
+    to_dir2 = tmp_path / "wait_timeout_approve"
+    r_to2 = Runner([Step("confirm", needs_approval)], to_dir2, wait_timeout=0.1)
+    assert r_to2.run().status == STATUS_WAITING
+    time.sleep(0.15)
+    assert Runner([Step("confirm", needs_approval)], to_dir2, wait_timeout=0.1).approve("迟了") is False
+    raw_to = json.loads((to_dir2 / "state.json").read_text(encoding="utf-8"))
+    assert raw_to["status"] == "failed" and raw_to["error"].startswith("等待人工确认超时")
+    for bad in (0, -1, True, "5"):
+        with pytest.raises(ValueError):
+            Runner([], tmp_path / "w_to_bad", wait_timeout=bad)
+
 
 def test_runner_crash_then_resume(tmp_path):
     """模拟「第一步完成后进程崩溃」：新 Runner 应从第二步继续，不重跑第一步。"""
@@ -242,6 +262,16 @@ def test_cache_and_trace(tmp_path):
     assert rcap.run().status == STATUS_DONE and len(rcap.trace.rows) <= 1
     with pytest.raises(ValueError):
         Runner([], tmp_path / "w_tbad", trace_max_rows=0)
+
+    # metrics()：JSON 可序列化指标快照（状态/步数/成本/trace 汇总）
+    r_met = Runner([Step("a", lambda p: StepResult(data=1, tokens=4, cost_si=5))],
+                   tmp_path / "w_metrics", fsync=False)
+    st_met = r_met.run()
+    m = r_met.metrics()
+    assert st_met.status == STATUS_DONE
+    assert m["status"] == "done" and m["steps_planned"] == 1 and m["steps_recorded"] == 1 and m["steps_ok"] == 1
+    assert m["tokens"] == 4 and m["cost_si"] == 5 and m["trace"]["steps"] == 1 and m["duration_s"] >= 0
+    json.dumps(m)
 
 
 # --------------------------------------------------------------------------

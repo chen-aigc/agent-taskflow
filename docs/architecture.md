@@ -147,6 +147,7 @@ waiting 必须先 approve() 再 run()；未批准直接 run() 返回 waiting（s
 - `run()` 开始前获取 workdir 独占锁（`.lock`）；`lock_timeout` 控制重试等待；拿锁后重新从磁盘加载最新状态。
 - `run()` 从 `done` 再次调用时清空 cursor/批准状态，从 0 重扫；已完成步骤靠 key 跳过，新增步骤继续执行。
 - `waiting` 状态下未 `approve()` 直接 `run()`：只记录 `still_waiting` trace 并返回原状态，不执行。
+- `wait_timeout`（可选）：waiting 超过上限后，下一次 `run()` 或 `approve()` 会将任务置为 `failed`（`等待人工确认超时（Ns）`），不会再批准/继续等待；超时检查不是后台定时器。
 - `approve(note="")`：先获取 workdir 单写者锁并重读磁盘状态（避免调用方持有的 Runner 状态过期），仅当磁盘上的 `status == waiting` 时生效；磁盘状态已被删除/清空时不凭内存旧状态批准（返回 `False`）。批准时把 `waiting_step` 的记录转为 `approved_step`，在 `waiting_input` 写入 `approved=True`、`note`，并把任务状态改回 `running`；不执行步骤，需要下一次 `run()`；返回后释放锁。
 - 外部取消：`CLI cancel` 对运行中任务写 `.cancel` 请求（不要求持有锁），Runner 在步骤间/调度循环轮询并尽快收尾为 `failed`、错误 `任务已取消[：note]`；对 `waiting` 任务（锁空闲）直接置 `failed`。取消是协作式的：顺序模式在当前步结束后停止，并行/混血放弃在跑 Python 线程并取消在途 job；已完成步骤保留，消费请求后删除 `.cancel`。未运行且非 waiting 返回 1。
 - 批准只对下一步中被批准的那个步骤生效；该步骤完成/失败/再次 WAITING 后清除。
@@ -158,6 +159,8 @@ waiting 必须先 approve() 再 run()；未批准直接 run() 返回 waiting（s
 |---|---|
 | `Runner(task_timeout=秒)` / `run(timeout=秒)` | 到 deadline 后停止提交新步骤；取消在途 job（`scheduler.cancel(job_id)`）；结束状态 `failed`，`error="任务超时（Ns）"`；`run(timeout=)` 覆盖构造参数；同一 scheduler 之后仍可复用 |
 | `token_budget` / `cost_budget_si` | `run()` 开始前与每步落盘后都检查累计值；超限即 `failed`（`成本超预算：...`）并停止提交新步骤；不追溯取消在途步骤。预算失败具有粘性：同一预算再次 `run()` 仍直接 failed，不会把已超限任务跳过步骤后标成 done；只有新建 Runner 提高预算才可继续 |
+| `wait_timeout` | 状态为 `waiting` 且距进入等待（`state.updated`）超过该秒数时，下一次 `run()` 或 `Runner.approve()` 收尾为 `failed`，`error="等待人工确认超时（Ns）"`，清空 waiting/审批字段并写 `failed` 事件 + trace `wait_timeout`；未超时行为不变；不是后台定时器 |
+| `metrics()` | 返回 JSON 可序列化指标快照：`task_id/status/steps_planned/steps_recorded/steps_ok/tokens/cost_si/duration_s/trace`（trace 汇总受 `trace_max_rows` 影响） |
 | `on_event=fn` / `on_event_async` | `fn(name, fields)` 默认同步调用；`on_event_async=True` 时 `run()` 内后台线程按序派发（不阻塞调度），结束/关闭前排队并排空，`run()` 外事件回退同步；事件同时追加到 `events.jsonl`；回调异常被吞并写入 trace `event_callback_error`，不影响任务 |
 | `events_max` / `trace_max_rows` | `events_max=N`：每累计 N 条新事件自动裁剪 `events.jsonl` 到最近 N 条（两次裁剪间最多约 2×）；`trace_max_rows=N`：内存 `trace.rows` 只保留最近 N 条（文件仍完整） |
 | `Step(timeout=秒)` | Python：软超时（抛 `TimeoutError`，后台线程可能继续运行）；job：传 `timeout_ms`，调度器硬超时/杀进程树 |

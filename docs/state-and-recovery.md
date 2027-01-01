@@ -104,6 +104,7 @@
 - `event` 名称来自 Runner 的 `_emit`：`run_start`、`step_ok`、`wait`、`approve`、`cancelled`、`done`、`failed`（不同事件携带字段以实际写入为准；外部取消时状态为 `failed`，事件同时记录 `cancelled` 与 `failed`，错误 `任务已取消[：note]`）。
 - `Runner(on_event=fn)` 收到与 `events.jsonl` 同名的 `name` 和 `fields`；回调异常只写 trace，不影响任务；默认同步，`on_event_async=True` 在 `run()` 内异步按序派发并在结束前排空。
 - `events.jsonl` 使用 append + flush（不额外 fsync）；不是恢复的权威数据源。
+- `Runner(wait_timeout=秒)` 的等待超时在下一次 `run()`/`Runner.approve()` 触发时写 `failed` 事件（trace 记录 `wait_timeout`），不会由后台线程主动写。
 - 读取时跳过坏 UTF-8/坏 JSON/非对象行（`events()` 只返回 dict）；`RunStore.trim_events(keep_last=N)` 同样只统计并保留合法事件对象、原子重写只保留最近 N 条；CLI 命令 `events` / `trim-events`。
 - 长期运行任务可按需 trim，或构造 `Runner(..., events_max=N)` 自动裁剪（每累计 N 条新事件重写为最近 N 条；两次裁剪间最多约 2×；失败只写 trace `events_trim_error`）。
 
@@ -127,7 +128,7 @@
 ### 轨迹（`trace_path`）
 
 - `Trace(path, max_rows=None)` 可无文件（只保留内存 `rows`）；有路径时 JSONL 追加。`max_rows` 限制内存只保留最近 N 条（文件仍完整；`summary()` 基于保留的 rows）。
-- 事件：`step_ok`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`cancel`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等。
+- 事件：`step_ok`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`cancel`、`wait_timeout`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等。
 - `Trace.summary()` 汇总 events/steps/retries/fallbacks/cache_hits/waits/failures。
 - 轨迹不是恢复依据；`trace.rows` 默认随进程内存增长，长任务可用 `Trace(max_rows=...)` / `Runner(trace_max_rows=...)` 限制，或关闭文件路径/控制步数。
 

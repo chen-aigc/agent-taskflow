@@ -189,7 +189,7 @@ benchmarks/hybrid_security_probe.py 信任边界 PoC（审批/journal/cache 伪�
 benchmarks/hybrid_cpp_fuzz.py      C++ 参考 worker 参数 fuzz（可配 ASan/UBSan）
 docs/hybrid_security_results.json  最近一次探针结果
 src/taskflow/jobs.py               内置 job 校验 + JobKind 注册表（oneshot/daemon normalize/argv/worker/env/version/job_to_wire）
-src/taskflow/cli.py                 运维 CLI（inspect/approve/cancel/list/events/trim-events/compact；持锁/只读边界见三.7.j）
+src/taskflow/cli.py                 运维 CLI（inspect/approve/cancel/list/cache-stats/events/trim-events/compact；持锁/只读边界见三.7.j）
 src/taskflow/state.py                RunStore：state 损坏/缺失时从 steps.jsonl 重放已完成步骤（见三.7.k）
 src/taskflow/hybrid.py             job 协议 / job_to_wire；GoScheduler / open_scheduler
 src/taskflow/py_scheduler.py       PyScheduler（纯 Python 保底；内置算子 + native worker 子进程；无 exec 任意命令）

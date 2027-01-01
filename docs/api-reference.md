@@ -65,6 +65,7 @@ Runner(
     max_workers=None, scheduler=None, on_event=None,
     cost_budget_si=None, token_budget=None, task_timeout=None,
     events_max=None, trace_max_rows=None, on_event_async=False,
+    wait_timeout=None,
 )
 ```
 
@@ -87,6 +88,7 @@ Runner(
 | `trace_max_rows` | 正整数或 `None`（默认不限制）；只保留内存 `trace.rows` 最近 N 条（文件仍完整；`summary()` 基于保留的 rows） |
 | `cost_budget_si` / `token_budget` | 非负整数或 `None`；`run()` 开始前与每步落盘后检查累计值，超限 → failed；已超限时同一预算重跑仍 failed（不执行步骤），新建 Runner 提高预算后可恢复 |
 | `task_timeout` | 正数秒或 `None`；任务级 deadline；`run(timeout=)` 可覆盖 |
+| `wait_timeout` | 正数秒或 `None`；WAITING 等待人工确认的最长时间（以进入 waiting 时写入的 `state.updated` 计时）；超时后下一次 `run()` 或 `Runner.approve()` 把任务收尾为 `failed`，错误 `等待人工确认超时（Ns）`，清空 waiting/审批字段并写 `failed` 事件 + trace `wait_timeout` |
 
 初始化异常：`ValueError`/`TypeError`（步骤名/needs/job/回调/预算/超时/context 非法）；`job` 校验发生在 `Step` 构造时。
 
@@ -98,6 +100,7 @@ Runner(
 | `approve(note="") -> bool` | 获取 workdir 锁并重读磁盘状态；仅磁盘上的 `status == "waiting"` 时返回 True：写 `approved_step`、`waiting_input={"approved": True, "note": note}`、状态改 `running`；否则返回 False（磁盘状态不存在时也不凭内存旧状态批准）。不执行步骤。workdir 被占用时抛 `RuntimeError` |
 | `result_of(name)` | 返回该步骤 `data`；不存在返回 `None` |
 | `cost_summary() -> dict` | `{"tokens": int, "cost_si": int, "steps": int, "status": str}` |
+| `metrics() -> dict` | JSON 可序列化指标快照：`task_id/status/steps_planned/steps_recorded/steps_ok/tokens/cost_si/duration_s/trace`（`trace` 为 `Trace.summary()`，受 `trace_max_rows` 影响） |
 | 属性 `state` | 当前 `TaskState` |
 | 属性 `store` / `cache` / `trace` | `RunStore` / `Cache|None` / `Trace` |
 
@@ -216,6 +219,7 @@ Trace(path=None, max_rows=None)
 | `approve <workdir> --note "..."` | 批准 waiting 步骤（持 workdir 锁）；非 waiting 返回 1 |
 | `cancel <workdir> [--note "..."]` | 运行中任务写 `.cancel` 请求并返回 0；waiting 任务直接置 `failed` 并返回 0；未运行且非 waiting 返回 1；工作目录被其他写者占用且非运行场景不返回 3（运行中写请求即成功） |
 | `list <runs_dir> [--json]` | 只读扫描目录下的任务子目录，输出 workdir/task_id/status/steps/tokens/cost_si/waiting_step/error；目录不存在返回 2 |
+| `cache-stats <cache_file> [--json]` | 只读加载缓存 JSONL，输出 entries/bytes/max_entries（不修改文件、不写锁）；文件不存在/无法读取返回 2 |
 | `events <workdir> [--tail N] [--follow]` | 打印/跟踪事件；`--tail 0` 为全部，默认 20 |
 | `trim-events <workdir> --keep N` | 只保留最近 N 条事件（持锁） |
 | `compact <workdir>` | 压缩 `steps.jsonl`（持锁） |

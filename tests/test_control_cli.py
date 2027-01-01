@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from taskflow import GoScheduler, PyScheduler, RunStore, Runner, Step, StepResult, WAITING
+from taskflow import Cache, GoScheduler, PyScheduler, RunStore, Runner, Step, StepResult, WAITING
 from taskflow.state import STATUS_DONE, STATUS_FAILED, STATUS_WAITING
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -385,6 +385,21 @@ def test_cli_inspect_approve_events_trim_compact(tmp_path):
     r = _cli(tmp_path, "list", runs_root)
     assert r.returncode == 0 and "done-task" in r.stdout and "waiting-task" in r.stdout
     r = _cli(tmp_path, "list", tmp_path / "no-such-runs")
+    assert r.returncode == 2
+
+    # cache-stats：只读查看缓存文件条目/字节数
+    cp = tmp_path / "cache-stats.jsonl"
+    cc = Cache(cp)
+    cc.put("k1", {"v": 1})
+    cc.put("k2", 2)
+    cc.close()
+    r = _cli(tmp_path, "cache-stats", cp, "--json")
+    assert r.returncode == 0, r.stderr
+    cs = json.loads(r.stdout)
+    assert cs["entries"] == 2 and cs["bytes"] > 0 and cs["max_entries"] is None
+    r = _cli(tmp_path, "cache-stats", cp)
+    assert r.returncode == 0 and "entries=2" in r.stdout
+    r = _cli(tmp_path, "cache-stats", tmp_path / "nope.jsonl")
     assert r.returncode == 2
 
     # 错误路径：不是任务目录 / 不存在

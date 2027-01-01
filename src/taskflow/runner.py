@@ -219,7 +219,7 @@ class Runner:
                  context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0,
                  max_workers=None, scheduler=None, on_event=None, cost_budget_si=None,
                  token_budget=None, task_timeout=None, events_max=None,
-                 trace_max_rows=None, on_event_async=False):
+                 trace_max_rows=None, on_event_async=False, wait_timeout=None):
         self.steps = list(steps)
         seen = set()
         for s in self.steps:
@@ -275,6 +275,11 @@ class Runner:
                                          or task_timeout <= 0):
             raise ValueError("task_timeout 必须是正数（秒）或 None：%r" % (task_timeout,))
         self._task_timeout = float(task_timeout) if task_timeout is not None else None
+        if wait_timeout is not None and (isinstance(wait_timeout, bool)
+                                         or not isinstance(wait_timeout, (int, float))
+                                         or wait_timeout <= 0):
+            raise ValueError("wait_timeout 必须是正数（秒）或 None：%r" % (wait_timeout,))
+        self._wait_timeout = float(wait_timeout) if wait_timeout is not None else None
         self._deadline = None
         self._run_timeout_value = None
         self._has_jobs = any(getattr(s, "job", None) is not None for s in self.steps)
@@ -332,6 +337,8 @@ class Runner:
                 self._emit("failed", task=st.task_id, error=berr)
                 self.trace.log("step_fail", error=berr)
                 return st
+            if self._wait_timeout_error(self.state) is not None:
+                return self.state
             if self._has_jobs:
                 if self.scheduler is not None:
                     return self._run_hybrid_locked()
@@ -437,6 +444,28 @@ class Runner:
             return None
         self.store.clear_cancel()
         return "任务已取消" + ("：" + note if note else "")
+
+    def _wait_timeout_error(self, st):
+        """waiting 超过 wait_timeout 时收尾为 failed 并返回错误文案；未超时/非 waiting 返回 None。"""
+        if self._wait_timeout is None or st.status != STATUS_WAITING:
+            return None
+        try:
+            waited = time.time() - float(st.updated or 0)
+        except (TypeError, ValueError):
+            return None
+        if waited <= self._wait_timeout:
+            return None
+        step_name = st.waiting_step
+        err = "等待人工确认超时（%gs）" % self._wait_timeout
+        st.status = STATUS_FAILED
+        st.error = err
+        st.waiting_step = ""
+        st.approved_step = ""
+        st.waiting_input = {}
+        self.store.save(st)
+        self._emit("failed", task=st.task_id, step=step_name, error=err)
+        self.trace.log("wait_timeout", step=step_name, seconds=self._wait_timeout)
+        return err
 
     @staticmethod
     def _cancel_pending_jobs(scheduler, pending_go):
@@ -1363,6 +1392,8 @@ class Runner:
             st = self.state
             if st.status != STATUS_WAITING:
                 return False
+            if self._wait_timeout_error(st) is not None:
+                return False
             step_name = st.waiting_step       # 先记住：下面清空后事件/轨迹还要写它
             st.status = STATUS_RUNNING
             st.waiting_step = ""
@@ -1476,3 +1507,17 @@ class Runner:
         st = self.state
         return {"tokens": st.total_tokens(), "cost_si": st.total_cost_si(),
                 "steps": len(st.steps), "status": st.status}
+
+    def metrics(self):
+        """返回 JSON 可序列化指标快照：状态/计划步数/已记录与成功步数/成本/耗时/trace 汇总。"""
+        st = self.state
+        recorded = [e for e in (st.steps or {}).values() if isinstance(e, dict)]
+        ok = sum(1 for e in recorded if e.get("ok"))
+        try:
+            duration = max(0.0, float(st.updated or 0) - float(st.created or 0))
+        except (TypeError, ValueError):
+            duration = 0.0
+        return {"task_id": st.task_id, "status": st.status,
+                "steps_planned": len(self.steps), "steps_recorded": len(recorded),
+                "steps_ok": ok, "tokens": st.total_tokens(), "cost_si": st.total_cost_si(),
+                "duration_s": round(duration, 3), "trace": self.trace.summary()}
