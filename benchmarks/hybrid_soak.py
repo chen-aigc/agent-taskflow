@@ -7,7 +7,8 @@
     + Python join（校验所有结果/哈希/素数计数/重试次数）
     部分周期带 gate 步骤：首次运行 WAITING → approve() → 继续完成。
 部分周期注入：
-    chaos：跑到一半 kill Go 进程，期望 Runner failed；换新 Go 调度器重跑同 workdir 恢复 done。
+    chaos：跑到一半 kill Go 进程，期望 Runner 首次自动回退 PyScheduler 并在同一次 run 完成
+           （写 scheduler_fallback 事件）；随后重建 Go 调度器继续后续周期。
     restart：关闭并重建 Go 调度器（正常 shutdown）。
 输出：周期耗时 p50/p95/max、吞吐、Go/Python RSS 曲线、线程数、缓存命中、重试、故障恢复次数、
       事件队列/pump 线程/哈希校验等不变量；任何不变量失败退出码非 0。
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "benchmarks"))
 from taskflow import GoScheduler, Runner, Step, StepResult, WAITING  # noqa: E402
+from taskflow.state import RunStore  # noqa: E402
 import hybrid_stress as hs  # noqa: E402  （复用 rss_mb / journal_lines / pump_thread_count）
 
 N_SLEEP, N_HASH = 10, 5
@@ -233,7 +235,7 @@ def main():
                       % (elapsed, cycles, total_steps, total_submitted, cache_hits, restarts,
                          gr, hs.rss_mb(os.getpid()), threading.active_count()), flush=True)
 
-            # ---------- chaos 周期：kill Go → failed → 新调度器恢复 ----------
+            # ---------- chaos 周期：kill Go → 首次自动回退 PyScheduler 同一次 run 完成 ----------
             if args.chaos_every > 0 and idx > 0 and idx % args.chaos_every == 0:
                 t0 = time.perf_counter()
                 wd = root / ("chaos_%06d" % idx)
@@ -256,37 +258,41 @@ def main():
                     sched._proc.kill()
                 except Exception as exc:  # noqa: BLE001
                     fail("chaos kill failed: %s" % exc)
-                th.join(10)
+                th.join(20)
                 st = box.get("st")
                 if th.is_alive():
                     fail("chaos cycle %d: Runner thread did not finish" % idx)
-                if st is None or st.status != "failed" or "Go 调度器意外退出" not in (st.error or ""):
-                    fail("chaos cycle %d: expected failed after kill, got %s %r"
+                if st is None or st.status != "done":
+                    fail("chaos cycle %d: expected done after fallback, got %s %r"
                          % (idx, st.status if st else None, (st.error if st else "")[:160]))
+                else:
+                    if len(st.steps) != meta["expected_steps"]:
+                        fail("chaos cycle %d: steps=%d expected=%d"
+                             % (idx, len(st.steps), meta["expected_steps"]))
+                    evs = RunStore(wd).events()
+                    if not any(e.get("event") == "scheduler_fallback" and e.get("from_backend") == "go"
+                               and e.get("to_backend") == "python" for e in evs):
+                        fail("chaos cycle %d: missing scheduler_fallback event" % idx)
+                    else:
+                        recovered += 1
                 done_before = sum(1 for e in (st.steps.values() if st else []) if e.get("ok"))
                 first_submitted = max(0, sched.submitted - before)
                 close_sched(sched)
                 time.sleep(0.25)
                 sched = new_scheduler()
                 restarts += 1
-                r2 = Runner(steps, wd, scheduler=sched, max_workers=workers, fsync=False)
-                st2 = r2.run()
-                if st2.status != "done" or len(st2.steps) != meta["expected_steps"]:
-                    fail("chaos cycle %d recovery: status=%s steps=%d error=%s"
-                         % (idx, st2.status, len(st2.steps), (st2.error or "")[:160]))
-                else:
-                    recovered += 1
                 chaos_cycles += 1
                 cycles += 1
-                total_steps += len(st2.steps) if st2 else 0
-                total_submitted += first_submitted + sched.submitted
+                total_steps += len(st.steps) if st else 0
+                total_submitted += first_submitted
                 dt = time.perf_counter() - t0
                 cycle_ms.append(dt * 1000)
                 chaos_records.append({"cycle": idx, "sec": round(dt, 3), "done_before_kill": done_before,
-                                      "recovered": st2.status == "done" if st2 else False,
-                                      "recovered_steps": len(st2.steps) if st2 else 0})
-                print("  chaos cycle %d: killed after %d done; recovery=%s steps=%d (%.2fs)"
-                      % (idx, done_before, st2.status if st2 else None, len(st2.steps) if st2 else 0, dt), flush=True)
+                                      "recovered": bool(st and st.status == "done"),
+                                      "recovered_steps": len(st.steps) if st else 0})
+                print("  chaos cycle %d: killed after %d done; fallback done=%s steps=%d (%.2fs)"
+                      % (idx, done_before, bool(st and st.status == "done"),
+                         len(st.steps) if st else 0, dt), flush=True)
                 if not args.no_cleanup:
                     shutil.rmtree(wd, ignore_errors=True)
                 continue

@@ -196,6 +196,26 @@ def test_write_failure_fail_fast_then_recover(tmp_path, monkeypatch):
     st3 = Runner([_mk("a", calls2), _mk("b", calls2)], wd2, fsync=False).run()
     assert st3.status == STATUS_DONE and calls2 == ["a", "b"], "恢复后应跳过已完成的 a，只补跑 b"
 
+    # state.json 写成功但 state.json.bak 原子写失败（ENOSPC）：同样 fail-fast；恢复后不重复已完成步骤
+    real_write2 = state_mod._atomic_write_text
+    calls3 = []
+    wd3 = tmp_path / "w_bak_enospc"
+    st_b0 = Runner([_mk("a", calls3)], wd3, fsync=False).run()
+    assert st_b0.status == STATUS_DONE and calls3 == ["a"]
+
+    def boom_bak(path, text, fsync=True):
+        if str(path).endswith("state.json.bak"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write2(path, text, fsync=fsync)
+
+    monkeypatch.setattr(state_mod, "_atomic_write_text", boom_bak)
+    with pytest.raises(OSError) as excinfo_bak:
+        Runner([_mk("a", calls3), _mk("b", calls3)], wd3, fsync=False).run()
+    assert excinfo_bak.value.errno == errno.ENOSPC
+    monkeypatch.setattr(state_mod, "_atomic_write_text", real_write2)
+    st_b2 = Runner([_mk("a", calls3), _mk("b", calls3)], wd3, fsync=False).run()
+    assert st_b2.status == STATUS_DONE and calls3 == ["a", "b"], "备份写失败恢复后应跳过已完成步骤"
+
 
 # --------------------------------------------------------------------------
 # 5) Go 调度器在 native daemon 作业中途被杀：自动回退 PyScheduler 续跑完成；新调度器重跑幂等

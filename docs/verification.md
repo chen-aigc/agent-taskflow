@@ -66,6 +66,11 @@
 >
 > **2027-01-01 写失败注入扩展**：`tests/test_fault_injection.py::test_write_failure_fail_fast_then_recover` 增加 `state.json` 模拟 ENOSPC 原子写失败：`OSError` fail-fast、旧 state.json 保持完整、锁释放，恢复后只补未完成步骤。
 
+> **2027-01-01 P2 生产验证补强（当前代码，本机 16 核 Windows）**：
+> - `benchmarks/p2_soak.py` **3 分钟 P2 特性综合浸泡**（workers=4，seed=20270101，gate-every 5，chaos-every 15，fsync-every 20）：**180.2s / 1,241 周期（normal 1,159 / gate 166 / chaos 82）/ 6,535 步 / 1,159 个 Go 提交 / 0 失败**；kill Go 自动回退 **82/82 成功**；webhook **wait 166 / approve 166**；metrics 校验 **1,159/1,159**（tokens=4、cost_si=8、steps_planned）；p50 84.1ms / p95 703.1ms / max 734.9ms；36.27 步/s；Py RSS 29.9→32.2MB（峰 32.8）；线程 3..9。结果：`docs/p2_soak_results.json`。
+> - `benchmarks/hybrid_soak.py` **2 分钟 chaos 复跑（P2-5 新语义）**（workers=8，seed=99，gate-every 5，chaos-every 30，fsync-every 10）：**120.1s / 875 周期（normal 846 / waiting 145 / chaos 29）/ 17,413 步 / 13,768 个 Go 提交 / 0 失败**；kill Go 自动回退 **29/29 成功**（同一次 run 完成，检查 scheduler_fallback 事件）；缓存命中 845；p50 84.1ms / p95 279.7ms / max 866.6ms；145.04 步/s；Py RSS 27.7→28.8MB（峰 28.9）；Go RSS 6.3→9.5MB（峰 11.0）；线程 2..12。结果：`docs/hybrid_soak_p2_chaos_results.json`。
+> - 写失败注入扩展：`tests/test_fault_injection.py::test_write_failure_fail_fast_then_recover` 新增 `state.json.bak` 模拟 ENOSPC：state.json 写成功、备份写失败时 `OSError` fail-fast；恢复后不重复已完成步骤。
+
 ## 4. GPU 真机验证汇总
 
 完整环境、复现命令与边界见 [gpu_verification.md](gpu_verification.md)。要点：
@@ -85,7 +90,7 @@
 
 1. **Windows 原生 nvcc/MSVC CUDA 编译**：Windows 侧仍没有 CUDA Toolkit/MSVC；CUDA C++ worker 的编译与运行是在 Docker Linux 容器（nvcc 12.4.131）中完成，GPU 通过 Docker Desktop 透传到 RTX 3060。**CUDA C++ 路径本身已验证**，只是不在 Windows 原生工具链上编译。
 2. **本机 Windows 原生 ASan/UBSan**：MSYS g++ 16.2 缺 `libasan`/`libubsan`；已用 Docker Linux g++ 14.2 完成（236 例 bad=0）。
-3. **24 小时长稳**：未跑 24h；当前代码已跑 2+2 分钟与 20+2 分钟浸泡（2027-01-01，20 分钟主浸泡 12,211 周期 / 245,916 步 / 0 失败，6/6 kill Go 恢复；2 分钟 chaos 31/31 恢复），另有 v0.12.0 的 12+2 分钟结果保留。断电、真实磁盘满、真实权限错误的长跑故障注入仍未做（已用 monkeypatch 注入 ENOSPC 验证 state.json 写失败恢复）。
+3. **24 小时长稳**：未跑 24h；当前代码已跑 2+2 分钟、20+2 分钟浸泡与 P2 特性综合浸泡（2027-01-01：20 分钟主浸泡 12,211 周期 / 245,916 步 / 0 失败，6/6 kill Go 恢复；P2 soak 3 分钟 1,241 周期 / 6,535 步 / 0 失败，自动回退 82/82；2 分钟 chaos 复跑 875 周期 / 17,413 步 / 0 失败，自动回退 29/29），另有 v0.12.0 的 12+2 分钟结果保留。断电、真实磁盘满、真实权限错误的长跑故障注入仍未做（已用 monkeypatch 注入 ENOSPC 验证 state.json 与 state.json.bak 写失败恢复）。
 4. **Linux / macOS 本地运行**：本机为 Windows；Linux 容器用于 ASan/UBSan 与 CUDA C++ 验证，完整 Linux/macOS 测试矩阵由 GitHub Actions CI 覆盖（最新 run 见上）。
 5. **GPU 显存/多卡配额调度**：未实现，也不在本次验证范围；taskflow 只注入 `CUDA_VISIBLE_DEVICES` 并做进程级并发、超时、输出上限与进程树回收。
 6. **CI 中没有 GPU/nvcc**：5 条 Python GPU 用例在 CI 自动 skip；CUDA C++ worker 不在普通 CI 运行；真机结果来自本机 RTX 3060 + Docker GPU 透传实测。

@@ -229,6 +229,17 @@
 
 说明：10 万步接近线性（约 22k 步/秒顺序、14.7k 步/秒 32 线程并行），未见 O(N²) 回退；内存峰值约 162MB（含 trace.rows 全量轨迹）。100k/20k 是 `fsync=False` 快速档；`fsync=True` 默认档仍以每步落盘为主（1600 步×1KB 约 5s）。Step 超时/退避/version 默认关闭，对吞吐无影响；默认 key 与旧版一致。
 
+## 五·十一、P2 特性综合浸泡（2027-01-01，本机 16 核 Windows）
+
+`benchmarks/p2_soak.py`：每周期 `seed` → `fanout`（4 items，source=fanout）→ `subflow`（2 子步骤，source=subflow）→ 1 个 Go `primes(2000)` → `join` 校验；每 5 周期插入 gate（WAITING → 本地 webhook 收到 wait/approve → approve(by=soak) 完成）；每 15 周期 kill Go 验证 P2-5 自动回退（同一次 run 完成并写 scheduler_fallback 事件）；每 20 周期 fsync=True。每周期校验 fan/sub/job 来源、join 数据、journal 行数、metrics_prometheus tokens=4/cost_si=8/steps_planned。
+
+| 浸泡 | 周期 | 步 / 提交 | 结果 |
+|---|---|---|---|
+| **3 分钟 P2 综合浸泡**（workers=4，seed=20270101，gate-every 5，chaos-every 15，fsync-every 20） | 1,241（normal 1,159 / gate 166 / chaos 82） | 6,535 步 / 1,159 个 Go 提交 | **0 失败**；kill Go 自动回退 **82/82 成功**；webhook wait 166 / approve 166；metrics 校验 1,159/1,159；p50 84.1ms / p95 703.1ms / max 734.9ms；36.27 步/s；Py RSS 29.9→32.2MB（峰 32.8）；线程 3..9 |
+| **2 分钟 chaos 复跑（P2-5 新语义）**（workers=8，seed=99，gate-every 5，chaos-every 30，fsync-every 10） | 875（normal 846 / waiting 145 / chaos 29） | 17,413 步 / 13,768 个 Go 提交 | **0 失败**；kill Go 自动回退 **29/29 成功**；缓存命中 845；p50 84.1ms / p95 279.7ms / max 866.6ms；145.04 步/s；Py RSS 27.7→28.8MB（峰 28.9）；Go RSS 6.3→9.5MB（峰 11.0）；线程 2..12 |
+
+结果：`docs/p2_soak_results.json`、`docs/hybrid_soak_p2_chaos_results.json`。旧 `hybrid_soak.py` 的 chaos 分支已同步 P2-5 语义（同一次 run 自动回退完成并检查 scheduler_fallback 事件）。仍为单机本机短/中时长浸泡，**不是 24h**；断电/真实磁盘满/真实权限错误长跑仍未做（已补 state.json.bak 模拟 ENOSPC 单元注入）。
+
 ## 六、复现
 
 ```bash
@@ -244,6 +255,10 @@ python examples/hybrid_demo.py
 python benchmarks/hybrid_bench.py --repeat 2
 python benchmarks/hybrid_stress.py --out docs/hybrid_stress_results.json
 python benchmarks/hybrid_security_probe.py --out docs/hybrid_security_results.json
+
+# P2 特性综合浸泡（fanout/subflow/webhook/metrics/Go 回退）
+python benchmarks/p2_soak.py --minutes 3 --workers 4 --gate-every 5 --chaos-every 15 --fsync-every 20 --out docs/p2_soak_results.json
+python benchmarks/hybrid_soak.py --minutes 2 --workers 8 --seed 99 --gate-every 5 --chaos-every 30 --fsync-every 10 --out docs/hybrid_soak_p2_chaos_results.json
 
 # 持续浸泡（本地/夜间；8 分钟主 + 2 分钟 chaos）
 python benchmarks/hybrid_soak.py --minutes 8 --workers 8 --seed 20261231 --gate-every 7 --chaos-every 1500 --fsync-every 20 --out docs/hybrid_soak_results.json
