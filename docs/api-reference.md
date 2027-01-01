@@ -155,6 +155,7 @@ open_scheduler(go_bin=None, workers=None, job_timeout_ms=600_000, python_fallbac
 
 - `go_bin` 指向存在文件 → 尝试 `GoScheduler`；启动失败且 `python_fallback=True` → 回退 `PyScheduler`（`fallback_reason` 保存原因）。
 - `go_bin` 为 `None`/不存在 → `PyScheduler`；`python_fallback=False` 时抛 `FileNotFoundError`/启动异常。
+- 运行期回退：外部 `GoScheduler` 进程意外退出（EOF）时，`Runner` 首次自动创建 `PyScheduler` 接管：重启事件泵、重提交在途 job（**至少一次**语义，已完成步骤不重跑）、写 `scheduler_fallback` 事件与 trace；回退后再次退出才使任务 `failed`。回退调度器由 Runner 收尾关闭；非 Go backend 的调度器退出仍按原 fail-closed 处理。
 - 返回对象有 `backend`（`"go"`/`"python"`）、`workers`、`submit`/`get_event`/`cancel`/`close`；回退时有 `fallback_reason`；`daemon_idle_ms` 同时传给 Go/Python 调度器。
 
 ## Job kind 注册

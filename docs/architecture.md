@@ -183,7 +183,7 @@ running --pause 请求（在途收尾后）--> paused --resume 或直接 run()--
 | `state.json` 原子写 | 写临时文件、可选 fsync、`os.replace`；写成功后同步原子写 `state.json.bak`；不会出现半写 state；备份写失败 fail-fast |
 | journal 追加写失败（只读/磁盘满/权限） | 抛 `OSError`，fail-fast，不静默写坏；恢复权限后重新 run 只补未完成步骤 |
 | worker 崩溃/非 JSON/输出超限/超时 | 当前 job 失败，进入 retry → fallback → failed；daemon/oneshot worker 被丢弃/重起，不影响其他 kind |
-| Go 调度器意外退出 | 在途 job 失败、停止提交；任务 failed，error 提示 Go 调度器意外退出；新调度器 + 同 workdir 可恢复 |
+| Go 调度器意外退出 | 首次自动回退 PyScheduler：重启事件泵、重提交在途 job（至少一次语义），写 scheduler_fallback 事件/trace，任务可继续完成；回退后再次退出或回退失败才 failed；新调度器 + 同 workdir 仍可恢复 |
 | on_event 回调抛异常 | 吞掉异常，trace 记录 `event_callback_error`；任务继续 |
 | 预算超限 | 当前步骤已落盘后任务 failed；并行/混血软放弃在跑 Python 线程并取消在途 job，尽快收尾（Python 线程不可强杀） |
 | `StepResult(ok=False)` | 记录 `ok=false`，不重试/不失败；下次 run 重跑该步 |

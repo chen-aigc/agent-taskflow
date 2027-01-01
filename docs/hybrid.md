@@ -97,6 +97,7 @@ with GoScheduler("hybrid/bin/go_scheduler.exe", workers=4) as sched:
 - 传 `scheduler=GoScheduler(...)` 用 Go 池（`max_workers` 省略时默认取 `scheduler.workers`）；不传 scheduler 自动 `PyScheduler` 保底（`workers=max_workers`，默认 1）。
 - 空闲回收：`GoScheduler(..., daemon_idle_ms=N)` / `PyScheduler(..., daemon_idle_ms=N)` / `open_scheduler(..., daemon_idle_ms=N)`（默认 0=关闭）；常驻 worker 空闲超时后自动 shutdown，下次 job 新起（Go 侧通过 `-daemon-idle-ms` 启动参数）。Runner 自动创建的 PyScheduler 使用默认 0；需要空闲回收时显式传 scheduler。
 - `open_scheduler(go_bin="hybrid/bin/go_scheduler.exe", workers=4)`：Go 二进制可用就用 Go，缺失/启动失败自动回退 Python（`backend`、`fallback_reason`；`python_fallback=False` 则不回退）。
+- 运行期回退：外部 `GoScheduler` 进程意外退出（EOF）时，`Runner` 首次自动切换为内部 `PyScheduler`（`workers=max_workers`）：重启事件泵、重提交在途 job（至少一次语义）、写 `scheduler_fallback` 事件/trace；之后再次退出才 failed；回退调度器随 Runner 收尾关闭。
 - 生命周期：`GoScheduler`/`PyScheduler` 由调用方 `with`/`close()` 管理；Runner 不关闭外部传入的 scheduler；同一 scheduler 同一时刻只给一个 Runner 用。
 - 示例：`examples/hybrid_demo.py`（Go 内置）、`examples/native_worker_demo.py`（C++ oneshot 注册）、`examples/gpu_worker_demo.py`（GPU daemon 模板）。
 
@@ -193,7 +194,7 @@ steps = [Step("g", None, needs=[], timeout=120, retries=2,
 | WAITING / approve / reject | job 作业不返回 WAITING；Python 步骤 WAITING 时批准前不提交依赖它的作业；`approve(note, by)` 后已完成跳过、只补跑等待/未跑步骤；`reject(note, by)` 置 failed 并清空审批字段，之后重新 run() 可再次进入等待 |
 | 缓存 | `Step(cache=True)` + `Runner(cache_dir=...)`：按 key 跨 workdir 命中；命中 `tokens=0, source="cache"`；fallback 不缓存；key 含 `native_identity`（换 worker 版本缓存失效）；治理：`cache_max_entries`+`cache_policy`（FIFO/LRU）、`cache_ttl_seconds`、`cache_max_entry_bytes`、`cache-prune` CLI |
 | 结果来源 | 内置 Go `hybrid:primes|hash|sleep`；内置 Python `python:primes|hash|sleep`；自定义 native worker `native:<kind>` |
-| 故障 | Go 进程意外退出/协议坏行：在途 job 记为失败、停止提交，等在跑 Python 步骤收尾后任务 `failed`；新 Go 调度器 + 同 workdir 重跑可恢复；native worker 失败只影响该 job（`ok=false` → retry/fallback/failed），不打崩调度器 |
+| 故障 | Go 进程意外退出：首次自动回退 PyScheduler 并重提交在途 job（`scheduler_fallback` 事件/trace，至少一次语义），任务可继续完成；回退后再次退出或回退失败才 failed；协议坏行仍 fail-closed；新 Go 调度器 + 同 workdir 重跑可恢复；native worker 失败只影响该 job（`ok=false` → retry/fallback/failed），不打崩调度器 |
 
 ### key 与顺序模式的差异
 
@@ -349,7 +350,7 @@ hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有
 src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 305 行）
 src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 324 行）
 src/taskflow/py_scheduler.py      PyScheduler（约 842 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
-src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event + Step.when + 审批人工覆盖 + 动态 fan-out + 子工作流 + 协议 v2 事件（约 2,013 行）
+src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event + Step.when + 审批人工覆盖 + 动态 fan-out + 子工作流 + 协议 v2 事件 + Go 崩溃回退（约 2,048 行）
 src/taskflow/state.py             状态/journal + journal 兜底恢复 + state.json.bak（约 567 行）
 src/taskflow/cli.py               运维 CLI（约 716 行；inspect/approve（--data/--data-file）/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact）
 src/taskflow/__main__.py          `python -m taskflow` 入口（8 行）

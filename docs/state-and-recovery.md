@@ -137,7 +137,7 @@
 ### 轨迹（`trace_path`）
 
 - `Trace(path, max_rows=None)` 可无文件（只保留内存 `rows`）；有路径时 JSONL 追加。`max_rows` 限制内存只保留最近 N 条（文件仍完整；`summary()` 基于保留的 rows）。
-- 事件：`step_ok`、`step_skipped`、`step_progress`、`step_heartbeat`、`step_partial`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`manual_override`、`rejected`、`cancel`、`paused`、`wait_timeout`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等；`approve`/`rejected` 事件含 step/note/by（审批人记录）；CLI `resume` 写 `resumed` 事件。
+- 事件：`step_ok`、`step_skipped`、`step_progress`、`step_heartbeat`、`step_partial`、`scheduler_fallback`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`manual_override`、`rejected`、`cancel`、`paused`、`wait_timeout`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等；`approve`/`rejected` 事件含 step/note/by（审批人记录）；CLI `resume` 写 `resumed` 事件。
 - `Trace.summary()` 汇总 events/steps/retries/fallbacks/cache_hits/waits/failures。
 - 轨迹不是恢复依据；`trace.rows` 默认随进程内存增长，长任务可用 `Trace(max_rows=...)` / `Runner(trace_max_rows=...)` 限制，或关闭文件路径/控制步数。
 

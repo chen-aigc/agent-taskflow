@@ -177,7 +177,7 @@
 | 长作业：16 × hash(50M×10)，workers=8 | **1.189s**；hash 全 = `71ec72cd48b2b325`；Go RSS 6.2→7.9MB |
 | 混合 DAG：6 Python(50ms) + 300 sleep(2ms) + 100 hash(0.5M×5) → join，workers=32 | **0.141s**；407 步、提交 400；join 100 个 hash 全对；journal 407 |
 | 同一 GoScheduler 复用 100 轮 ×100 sleep(0) | 提交 10000；每轮中位 91.35ms（首 88.34 / 末 91.08）；Go RSS 7.5→约 12.5MB 后稳定；线程 1→3（2 个 Go 读线程）→ close 后 1；q=0/pump=0 |
-| kill Go 中途（16 workers，64 × hash 50M×10） | 0.256s 返回 `failed`（`Go 调度器意外退出`）；新调度器恢复 3.31s `done`、64 步；内置 job 无子进程，native worker 为独立进程（Go 被杀时不自动回收） |
+| kill Go 中途（16 workers，64 × hash 50M×10；P2-5 之前历史数据） | 旧行为：0.256s 返回 `failed`（`Go 调度器意外退出`）；新调度器恢复 3.31s `done`、64 步。P2-5 起首次 kill 改为自动回退 PyScheduler 并在同次 run 续跑（至少一次语义），旧数据仅作对照 |
 | 超额提交背压：Go 4 workers、`Runner.max_workers=1500`、1300 × sleep(2ms) | **0.843s** `done`、1300 步/提交/journal |
 
 ## 五·九、Go 持续浸泡（v0.7.0，2026-12-31，本机 16 核）
@@ -190,7 +190,7 @@
 | **2 分钟高频 chaos**（workers=8，seed=99，gate-every 5，chaos-every 30，fsync-every 10） | 941（normal 910 / waiting 157 / chaos 31） | 18,729 步 / 15,180 个 Go 作业 | **0 失败**；**kill Go 31/31 恢复**；缓存命中 909；155.85 步/秒；周期 p50 79.6ms / p95 232.6ms / max 868.6ms / avg 122.8ms；Go RSS 6.3→7.1MB（峰 10.7）；Python 24.3→25.0MB；线程 2–7 |
 
 - 每个正常周期：Python 步骤 `py_a` / `py_flaky`（首失败重试）/ `cached`（cache=True）/ `join`（校验全部结果）+ 16 个 Go 作业（10 × sleep + 5 × hash + 1 × primes(1M)）；`gate-every` 周期先 WAITING → approve → 继续（主浸泡 696 次、chaos 157 次）。
-- chaos：跑到一半 kill Go，Runner 返回 `failed`；换新 Go 调度器重跑同 workdir，补齐 12 步（约 0.85s）恢复 `done`；主浸泡 3/3、chaos 31/31 全部恢复。
+- chaos（P2-5 之前历史数据）：跑到一半 kill Go，旧行为下 Runner 返回 `failed`；换新 Go 调度器重跑同 workdir，补齐 12 步（约 0.85s）恢复 `done`；主浸泡 3/3、chaos 31/31 全部恢复。P2-5 起同一 run 内首次 kill 会先自动回退 PyScheduler 续跑。
 - 期望值对拍：`hash_small=4ce4713a407b2125`、`hash_big=58c16223072b1225`、`primes(1M)=78498`。结果 JSON：`docs/hybrid_soak_results.json`、`docs/hybrid_soak_chaos_results.json`。
 
 限制：单机 Windows、workers=8、作业规模偏小、fsync 仅约 1/20 周期；未覆盖磁盘满/断电/权限错误/Python 被杀/24h 长稳；不是生产级 24h soak。

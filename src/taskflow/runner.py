@@ -329,6 +329,7 @@ class Runner:
         self.lock_timeout = max(0.0, float(lock_timeout or 0.0))
         self.scheduler = scheduler
         self._auto_scheduler = None
+        self._fallback_scheduler = None
         if on_event is not None and not callable(on_event):
             raise ValueError("on_event 必须是可调用对象或 None：%r" % (on_event,))
         self._on_event = on_event
@@ -937,6 +938,7 @@ class Runner:
         scheduler = self.scheduler if self.scheduler is not None else self._auto_scheduler
         if scheduler is None:
             raise RuntimeError("内部错误：缺少 job 执行器")
+        fallback_used = False
         st = self.state
         steps = self.steps
         n = len(steps)
@@ -1357,12 +1359,38 @@ class Runner:
                         idx, key, payload, attempt = ent
                         submit_job(idx, key, payload, attempt)
                     elif etype == "go_eof":
-                        # Go 进程意外退出：所有在途作业按失败处理（已完成的已入库），
-                        # 不再提交新步骤；等在跑的 Python 步骤收尾后落 failed。
-                        if failed_error is None:
-                            failed_error = "Go 调度器意外退出：%s" % ev[1]
-                        pending_go.clear()
-                        delayed_go.clear()
+                        # Go 进程意外退出：首次自动回退 PyScheduler，重启事件泵并重提交在途 job
+                        # （job 至少一次语义：已完成的已入库；在途的会在 Python 引擎重新执行）。
+                        if not fallback_used and getattr(scheduler, "backend", "") == "go":
+                            fallback_used = True
+                            try:
+                                fb = PyScheduler(workers=max(1, self.max_workers))
+                            except Exception as exc:  # noqa: BLE001
+                                if failed_error is None:
+                                    failed_error = ("Go 调度器意外退出：%s（回退 PyScheduler 失败：%s）"
+                                                    % (ev[1], str(exc)[:200]))
+                                pending_go.clear()
+                                delayed_go.clear()
+                                continue
+                            scheduler = fb
+                            self._fallback_scheduler = fb
+                            self._emit("scheduler_fallback", task=st.task_id, from_backend="go",
+                                       to_backend="python", error=ev[1], workers=self.max_workers)
+                            trace.log("scheduler_fallback", error=ev[1], workers=self.max_workers)
+                            pump_thread = threading.Thread(target=pump, name="taskflow-go-pump", daemon=True)
+                            pump_thread.start()
+                            for job_id, (idx, key, payload, attempt) in list(pending_go.items()):
+                                try:
+                                    submit_job(idx, key, payload, attempt)
+                                except Exception as exc:  # noqa: BLE001
+                                    pending_go.pop(job_id, None)
+                                    finish_job_failure(steps[idx], idx, key, payload, attempt,
+                                                       str(exc)[:300])
+                        else:
+                            if failed_error is None:
+                                failed_error = "Go 调度器意外退出：%s" % ev[1]
+                            pending_go.clear()
+                            delayed_go.clear()
                     elif etype == "go_protocol":
                         if failed_error is None:
                             failed_error = "Go 协议错误（stdout 混入非 JSON 行）：%s" % ev[1]
@@ -1982,6 +2010,13 @@ class Runner:
     def _close(self):
         """关闭 cache/trace/store 句柄并释放 workdir 锁（可重复调用；外部 scheduler 不关闭）。"""
         self._stop_event_worker()
+        fb = self._fallback_scheduler
+        if fb is not None:
+            self._fallback_scheduler = None
+            try:
+                fb.close()
+            except Exception:  # noqa: BLE001  回退调度器关闭失败不影响收尾
+                pass
         if self.cache is not None:
             self.cache.close()
         self.trace.close()

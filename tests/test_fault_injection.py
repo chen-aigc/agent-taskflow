@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from taskflow import GoScheduler, Runner, Step, StepResult, register_job_kind, unregister_job_kind
+from taskflow import GoScheduler, RunStore, Runner, Step, StepResult, register_job_kind, unregister_job_kind
 from taskflow.state import STATUS_DONE, STATUS_FAILED
 
 CRASH_WORKER_SRC = r'''
@@ -198,7 +198,7 @@ def test_write_failure_fail_fast_then_recover(tmp_path, monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# 5) Go 调度器在 native daemon 作业中途被杀：任务 failed；新调度器同 workdir 重跑恢复
+# 5) Go 调度器在 native daemon 作业中途被杀：自动回退 PyScheduler 续跑完成；新调度器重跑幂等
 # --------------------------------------------------------------------------
 def test_kill_go_during_native_daemon_and_resume(built, tmp_path):
     worker_py = tmp_path / "slow_worker.py"
@@ -224,8 +224,12 @@ def test_kill_go_during_native_daemon_and_resume(built, tmp_path):
         t.join(timeout=15)
         st = out["st"]
         sched.close()
-        assert st.status == STATUS_FAILED and "Go 调度器意外退出" in (st.error or "")
-        # 新 Go 调度器 + 同 workdir 重跑：native daemon 作业重新执行并完成
+        assert st.status == STATUS_DONE, st.error
+        assert len(st.steps) == 2 and all(st.steps[k]["source"] == "native:slow_d" for k in ("n0", "n1"))
+        evs_fb = [e for e in RunStore(wd).events() if e.get("event") == "scheduler_fallback"]
+        assert evs_fb and evs_fb[-1].get("from_backend") == "go" and evs_fb[-1].get("to_backend") == "python"
+        assert str(evs_fb[-1].get("error") or "")
+        # 新 Go 调度器 + 同 workdir 重跑：已完成步骤幂等跳过
         with GoScheduler(built["go"], workers=2) as sched2:
             r2 = Runner(steps, wd, scheduler=sched2, max_workers=2, fsync=False)
             st2 = r2.run()

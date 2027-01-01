@@ -168,7 +168,7 @@ Python 侧 `GoScheduler` 通过 stdin/stdout JSON Lines 与常驻 Go 进程通�
 2. 超时、非 0 退出、坏输出、输出超限、worker 崩溃 → 该 job 失败。
 3. 失败后 Runner 按 `Step.retries` 重试（指数退避；job 失败重试同样受 `max_workers` 在途约束）；仍失败则调用 `Step.fallback(payload)`（如果设置），否则任务 `failed`。
 4. `StepResult.data` 为 worker 成功输出解析后的 JSON；`source` 为 `hybrid:<kind>`（Go 内置）、`python:<kind>`（Python 内置）、`native:<kind>`（自定义 worker）。
-5. 超时/取消/失败不会让调度器崩溃；daemon/oneshot 坏 worker 会被丢弃；Go 调度器进程意外退出会导致在途 job 失败、任务 failed，之后可用新调度器在同 workdir 恢复。
+5. 超时/取消/失败不会让调度器崩溃；daemon/oneshot 坏 worker 会被丢弃；Go 调度器进程意外退出时，Runner 首次自动回退 PyScheduler 并重提交在途 job（至少一次语义，写 `scheduler_fallback` 事件/trace），回退后再次退出或回退失败才 failed；之后仍可用新 Go 调度器在同 workdir 恢复。
 
 错误消息示例：`primes 超时（40ms）`、`native 超时（150ms）`、`native worker 不存在: ...`、`未知 mode: ...`、`Go 调度器意外退出...`。
 

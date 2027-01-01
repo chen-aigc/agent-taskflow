@@ -48,7 +48,7 @@
 
 步骤名含 `"`、`\n`、伪 `shutdown`/`submit`、`\r\n`、NUL。`json.dumps` 正确转义，Go 按 id 原样回传：任务 `done`、步骤名集合一致、无额外 ghost 步骤、Go 存活且 `ping` 正常、journal 重放一致（`test_security_step_name_cannot_inject_protocol`）。
 
-超大步骤名（8.5MB，超过 Go scanner 8MB 上限）：Runner 0.08s 内 fail-closed（`failed`，`Go 调度器意外退出`），不挂起；Go 进程退出（该 scheduler 不能再用）。步骤名应由代码定义。
+超大步骤名（8.5MB，超过 Go scanner 8MB 上限）：Go 进程退出（该 scheduler 不能再用）；Runner 首次会自动回退 PyScheduler 重提交在途 job（大步骤名仍受步骤名约定/内存约束），不挂起。步骤名应由代码定义。
 
 ### 3. Go 原始协议畸形输入
 
@@ -56,7 +56,7 @@
 
 ### 4. 异常/伪造 Go 结果 fail-closed
 
-假调度器注入：非 JSON 输出 → 步骤 `failed`（`不是合法 JSON`）；未知 id 的结果被忽略、真实结果正常入库；`protocol_error` → 任务 `failed`；`eof` → `failed`（`Go 调度器意外退出`）。不会把任意字符串当成功 data 写盘（`test_security_malformed_go_results_fail_closed`）。
+假调度器注入：非 JSON 输出 → 步骤 `failed`（`不是合法 JSON`）；未知 id 的结果被忽略、真实结果正常入库；`protocol_error` → 任务 `failed`；`eof` → 假调度器无 `backend="go"` 属性、不触发回退，任务 `failed`（`Go 调度器意外退出`）。不会把任意字符串当成功 data 写盘（`test_security_malformed_go_results_fail_closed`）。
 
 ### 5. native worker 失败、常驻热池、进程树与资源上限（v0.9.0 / v0.10.0）
 
@@ -72,7 +72,7 @@
 | journal 坏行 | 半行/非法 UTF-8/坏 JSON/结构不对只跳过该行；已完成不重跑；DONE compact 清掉坏行 | 同左 | `test_fault_injection.py::test_journal_bad_lines_only_skip_bad_rows` |
 | 写失败（journal 只读 / state.json 模拟 ENOSPC） | fail-fast 抛 OSError；旧 state.json 保持完整、锁释放；恢复权限/磁盘后续跑只补未完成步骤（不重跑已完成） | 同左 | `test_fault_injection.py::test_write_failure_fail_fast_then_recover` |
 | worker 崩溃风暴 | 每次 attempt 重起都崩 → retries→fallback（attempts=3、source=fallback、trace 2 次 retry）；后续 kind 正常 | 同左 | `test_fault_injection.py::test_worker_crash_storm_retries_then_fallback` |
-| kill Go（native daemon 作业） | 任务 failed（Go 调度器意外退出）；新调度器同 workdir 恢复 done、source=native:slow_d | 同左 | `test_fault_injection.py::test_kill_go_during_native_daemon_and_resume` |
+| kill Go（native daemon 作业） | 首次自动回退 PyScheduler：重启事件泵、重提交在途 native daemon job，任务 done、source=native:slow_d；写 `scheduler_fallback` 事件；新 Go 调度器同 workdir 重跑幂等 | 同左 | `test_fault_injection.py::test_kill_go_during_native_daemon_and_resume` |
 | C++ 参考 worker 参数 fuzz | 不适用 | 本地 96 例 bad=0；CI ASan/UBSan 200 例 + GLIBCXX 加固 200 例 | `benchmarks/hybrid_cpp_fuzz.py` |
 | 常驻 daemon：复用 / 并行 / env | 顺序 job 同 PID；4 并发 4 个 worker；worker 读到注入的 env（含 CUDA_VISIBLE_DEVICES） | 同左 | `test_daemon_worker_reuse_parallel_and_env` |
 | 常驻 daemon：超时/坏 JSON/崩溃/洪泛 | `native 超时（Nms）` / `native worker 响应不是合法 JSON` / `native worker 退出：…` / `native 输出超过限制…`，坏 worker 丢弃、后续 job 重起（PID 变）；`ok:false` 后复用 | 同左 | `test_daemon_go_engine_errors` / `test_daemon_python_engine_errors` / `test_daemon_timeout_kills_and_respawns` |

@@ -36,7 +36,7 @@
 - **持久化**：`state.json` 原子写 + `steps.jsonl` 追加 journal；崩溃后从磁盘状态/键恢复；`state.json` 损坏时从 journal 重放。
 - **重试与降级**：`retries`、`retry_delay/backoff/max_delay/jitter`、`fallback`、WAITING 人工审批。
 - **人工审批增强**：`WAITING` → `approve(note, by, data=..., source="manual")` / `reject(note, by)`；`approve` 带 `data` 时直接以人工修订值作为该步结果落盘（不执行该步 fn/job，`source="manual"`，记录 `manual_by`/`manual_note`），下游 `prior` 读到修订值。
-- **执行层可替换**：Go 原生内置 `primes/hash/sleep`、native worker（oneshot / daemon 热池，支持 `daemon_idle_ms` 空闲回收与可选 `progress` 流式进度）；无 Go 时自动回退 `PyScheduler`。
+- **执行层可替换**：Go 原生内置 `primes/hash/sleep`、native worker（oneshot / daemon 热池，支持 `daemon_idle_ms` 空闲回收与可选 `progress` 流式进度）；无 Go 时自动回退 `PyScheduler`；运行期 Go 进程意外退出时 Runner 首次自动回退 `PyScheduler` 并续跑在途 job（写 `scheduler_fallback` 事件/trace）。
 - **运行控制**：`task_timeout` / `run(timeout=)`、任务级 `token_budget` / `cost_budget_si`（`Step` 亦支持单步预算）、`wait_timeout` 等待超时、`on_event` 回调（可选异步 `on_event_async`）、`events_max` / `trace_max_rows` 保留上限、`metrics()` 指标快照；`python -m taskflow` 运维 CLI（含 `cache-stats`）。
 - **可选 GPU/native 计算**：C++ worker、CuPy、PyTorch CUDA、CUDA C++ 参考 worker；核心不依赖这些库。
 

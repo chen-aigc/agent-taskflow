@@ -130,7 +130,7 @@ worker 身份           version 或 worker 二进制 sha256 前 16 位进入 key
 指标与缓存查看        Runner.metrics() 返回 JSON 指标快照；CLI cache-stats 只读查看缓存条目/字节数
 可观测性保留          events_max 自动裁剪 events.jsonl（每 N 条触发，最多约 2×）；trace_max_rows 限制内存 trace.rows 最近 N 条（文件仍完整）
 运维 CLI              inspect（只读）/ approve（持锁写批准+approved_by，可选 --data/--data-file 人工覆盖结果；非 waiting 返回 1）/ reject（持锁拒绝 waiting→failed；非 waiting 返回 1）/ cancel（运行中写 .cancel；waiting/paused 直接 failed；未运行返回 1）/ pause（运行中写 .pause；已 paused 返回 0）/ resume（paused→running）/ list（只读扫描 runs 目录）/ cache-stats（只读）/ cache-prune（缓存清理，默认预览）/ gc（默认预览；--apply 删除符合状态/年龄的旧任务，busy 跳过）/ events --tail/--follow / trim-events / compact；错误目录返回码 2
-故障恢复              state.json 损坏/删除 → 优先从 state.json.bak 恢复任务级字段并叠加 journal；备份也坏 → 从 steps.jsonl 重放步骤（任务级丢失）；按 key 跳过已完成（不重复执行/扣费）；journal 坏行/半行/非法 UTF-8 跳过；写失败 fail-fast 抛 OSError；崩溃 worker 重起；kill Go 后新调度器续跑 native daemon 作业
+故障恢复              state.json 损坏/删除 → 优先从 state.json.bak 恢复任务级字段并叠加 journal；备份也坏 → 从 steps.jsonl 重放步骤（任务级丢失）；按 key 跳过已完成（不重复执行/扣费）；journal 坏行/半行/非法 UTF-8 跳过；写失败 fail-fast 抛 OSError；崩溃 worker 重起；Go 进程运行期意外退出 → 首次自动回退 PyScheduler 并重提交在途 job（scheduler_fallback 事件/trace，至少一次语义），再次退出才 failed；kill Go 后新调度器同 workdir 仍可恢复
 daemon 热池          ok=false 后复用；超时/坏 JSON/崩溃/洪泛丢弃重起；4 并发各占一个 worker；启动超时/坏 ready → 失败；进程树回收（Windows taskkill /T /F，POSIX 进程组）；可选 daemon_idle_ms 空闲回收（默认 0 关闭）；daemon worker 可选 progress/heartbeat/partial（协议 v2：ready 声明 protocol=2，run 对 v2 附 protocol；heartbeat 续期超时）转发为 step_progress/step_heartbeat/step_partial 事件/trace
 Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间占在途名额）→ fallback → failed；queued 步不再提交
 坏编码/代理项       journal/events/cache 非法 UTF-8 行只跳过；步骤名/needs/task_id/context 含未配对代理项初始化即 ValueError
@@ -146,7 +146,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 5,131 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 5,166 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
 
@@ -173,7 +173,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 
 ```
 src/taskflow/__init__.py             导出
-src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 2,013 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
+src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 2,048 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
 src/taskflow/cli.py                  运维 CLI（约 716 行；inspect/approve/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact；非 UTF-8 代码页输出不崩）
 src/taskflow/__main__.py             `python -m taskflow` 入口（8 行）
 src/taskflow/state.py                TaskState / RunStore（state.json 原子写 + steps.jsonl journal + events；坏行跳过；state.json 损坏/缺失时从 journal 重放已完成步骤）
