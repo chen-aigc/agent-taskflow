@@ -220,6 +220,7 @@ Trace(path=None, max_rows=None)
 | `cancel <workdir> [--note "..."]` | 运行中任务写 `.cancel` 请求并返回 0；waiting 任务直接置 `failed` 并返回 0；未运行且非 waiting 返回 1；工作目录被其他写者占用且非运行场景不返回 3（运行中写请求即成功） |
 | `list <runs_dir> [--json]` | 只读扫描目录下的任务子目录，输出 workdir/task_id/status/steps/tokens/cost_si/waiting_step/error；目录不存在返回 2 |
 | `cache-stats <cache_file> [--json]` | 只读加载缓存 JSONL，输出 entries/bytes/max_entries（不修改文件、不写锁）；文件不存在/无法读取返回 2 |
+| `gc <runs_dir> [--older-than-days N] [--status done,failed] [--apply]` | 清理旧任务目录：默认 dry-run 只输出 `candidates`；显式 `--apply` 才删除符合状态与年龄（按 state.updated）的任务目录。逐目录尝试加锁，busy/unreadable/不安全路径跳过并写入 `skipped`；输出 JSON（scanned/candidates/deleted/skipped）；参数错误/目录不存在返回 2 |
 | `events <workdir> [--tail N] [--follow]` | 打印/跟踪事件；`--tail 0` 为全部，默认 20 |
 | `trim-events <workdir> --keep N` | 只保留最近 N 条事件（持锁） |
 | `compact <workdir>` | 压缩 `steps.jsonl`（持锁） |

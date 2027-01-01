@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""taskflow 运维 CLI：inspect / approve / cancel / list / cache-stats / events / trim-events / compact。
+"""taskflow 运维 CLI：inspect / approve / cancel / list / cache-stats / gc / events / trim-events / compact。
 
 只读写 workdir 的状态/事件文件，不执行步骤（步骤函数在用户脚本里；继续执行用你自己的脚本再 run()）。
 用法：
@@ -8,6 +8,7 @@
     python -m taskflow cancel runs/task-1 --note "不要了"
     python -m taskflow list runs/
     python -m taskflow cache-stats runs/task-1/cache.jsonl [--json]
+    python -m taskflow gc runs/ --older-than-days 7 [--status done,failed] [--apply]
     python -m taskflow events runs/task-1 --tail 20 [--follow]
     python -m taskflow trim-events runs/task-1 --keep 500
     python -m taskflow compact runs/task-1
@@ -18,12 +19,13 @@
 """
 import argparse
 import json
+import shutil
 import sys
 import time
 from pathlib import Path
 
 from .cache import Cache
-from .state import STATUS_WAITING, RunStore
+from .state import STATUS_DONE, STATUS_FAILED, STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING, RunStore
 
 
 def _err(msg):
@@ -243,6 +245,113 @@ def cmd_cache_stats(args):
     return 0
 
 
+def _dir_size(path):
+    """尽力统计目录下普通文件总字节数（忽略无法访问的条目）。"""
+    total = 0
+    for p in path.rglob("*"):
+        try:
+            if p.is_file():
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def cmd_gc(args):
+    """gc：清理 runs 目录下满足状态与年龄条件的任务目录；默认只预览，--apply 才删除。"""
+    root = Path(args.runs_dir)
+    if not root.is_dir():
+        _err("runs 目录不存在：%s" % root)
+        return 2
+    try:
+        older = float(args.older_than_days)
+    except (TypeError, ValueError):
+        _err("older-than-days 必须是非负数：%r" % (args.older_than_days,))
+        return 2
+    if older < 0:
+        _err("older-than-days 必须是非负数：%r" % (args.older_than_days,))
+        return 2
+    valid_statuses = (STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING, STATUS_DONE, STATUS_FAILED)
+    statuses = [s.strip() for s in str(args.status).split(",") if s.strip()]
+    if not statuses or any(s not in valid_statuses for s in statuses):
+        _err("--status 必须是逗号分隔的状态（%s）：%r" % ("/".join(valid_statuses), args.status))
+        return 2
+    root_res = root.resolve()
+    now = time.time()
+    scanned = 0
+    candidates = []
+    deleted = []
+    skipped = []
+    for wd in sorted(p for p in root.iterdir() if p.is_dir()):
+        if not (wd / "state.json").is_file() and not (wd / "steps.jsonl").is_file():
+            continue
+        scanned += 1
+        if wd.is_symlink() or wd.resolve().parent != root_res:
+            skipped.append({"workdir": str(wd), "reason": "unsafe_path"})
+            continue
+        store = RunStore(wd)
+        store_ok = False
+        try:
+            try:
+                store.acquire_lock(0.0)
+                store_ok = True
+            except RuntimeError:
+                skipped.append({"workdir": str(wd), "reason": "busy"})
+                continue
+            try:
+                st = store.load()
+            except Exception as exc:  # noqa: BLE001
+                skipped.append({"workdir": str(wd), "reason": "unreadable", "error": str(exc)[:200]})
+                continue
+            if st is None:
+                skipped.append({"workdir": str(wd), "reason": "unreadable"})
+                continue
+            if st.status not in statuses:
+                continue
+            try:
+                updated = float(st.updated or 0)
+            except (TypeError, ValueError):
+                updated = 0.0
+            if updated <= 0:
+                updated = (wd / "state.json").stat().st_mtime
+            age_days = max(0.0, (now - updated) / 86400.0)
+            if age_days < older:
+                continue
+            item = {"workdir": str(wd), "task_id": st.task_id, "status": st.status,
+                    "age_days": round(age_days, 3), "bytes": _dir_size(wd)}
+            if not args.apply:
+                candidates.append(item)
+                continue
+            # 持锁删除目录内容（保留锁文件本身），释放锁后再移除 .lock 与空目录
+            try:
+                for child in list(wd.iterdir()):
+                    if child.name == ".lock":
+                        continue
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+            except OSError as exc:
+                skipped.append({"workdir": str(wd), "reason": "delete_failed", "error": str(exc)[:200]})
+                continue
+            deleted.append(item)
+        finally:
+            store.close()
+        if store_ok and any(d["workdir"] == str(wd) for d in deleted):
+            try:
+                lock_file = wd / ".lock"
+                if lock_file.exists():
+                    lock_file.unlink()
+                wd.rmdir()
+            except OSError as exc:
+                skipped.append({"workdir": str(wd), "reason": "dir_cleanup_failed", "error": str(exc)[:200]})
+    info = {"root": str(root), "dry_run": not args.apply, "scanned": scanned,
+            "older_than_days": older, "status": statuses, "candidates": candidates,
+            "deleted": deleted, "skipped": skipped}
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _event_lines(path, tail):
     """读取 events.jsonl 的可解码非空行；tail>0 时只取末尾 N 行。"""
     if not path.exists():
@@ -347,7 +456,7 @@ def cmd_compact(args):
 
 def build_parser():
     """构建 argparse 子命令解析器。"""
-    ap = argparse.ArgumentParser(prog="taskflow", description="taskflow 运维 CLI（inspect / approve / events / trim-events / compact）")
+    ap = argparse.ArgumentParser(prog="taskflow", description="taskflow 运维 CLI（inspect / approve / cancel / list / cache-stats / gc / events / trim-events / compact）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("inspect", help="查看任务状态、步骤、成本（read-only）")
     p.add_argument("workdir")
@@ -369,6 +478,12 @@ def build_parser():
     p.add_argument("cache_file")
     p.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON")
     p.set_defaults(func=cmd_cache_stats)
+    p = sub.add_parser("gc", help="清理 runs 目录下的旧任务目录（默认预览；--apply 才删除）")
+    p.add_argument("runs_dir")
+    p.add_argument("--older-than-days", type=float, default=7.0, help="只清理最后更新超过 N 天的已结束任务（默认 7）")
+    p.add_argument("--status", default="done,failed", help="逗号分隔的待清理状态（默认 done,failed）")
+    p.add_argument("--apply", action="store_true", help="真正删除；不加则只输出候选")
+    p.set_defaults(func=cmd_gc)
     p = sub.add_parser("events", help="打印/跟踪 events.jsonl")
     p.add_argument("workdir")
     p.add_argument("--tail", type=int, default=20, help="只显示最后 N 条（0=全部）；默认 20")

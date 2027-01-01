@@ -44,7 +44,7 @@
 <body>
 
 <h1>agent-taskflow · 系统架构</h1>
-<div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 4,119 行 + Go 原生内置 + native worker（一次性/热池）+ Python 保底 + 运行控制/CLI · 一个目录就是数据库 · 顺序 / 并行 / DAG · 重试/退避 / 降级 / 超时 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
+<div class="sub">通用 Agent 运行时（单机版）· 纯标准库约 4,234 行 + Go 原生内置 + native worker（一次性/热池）+ Python 保底 + 运行控制/CLI · 一个目录就是数据库 · 顺序 / 并行 / DAG · 重试/退避 / 降级 / 超时 / 人工确认 / 断点续跑 / 成本记账 / 轨迹</div>
 <div class="meta">
   <div><b>github.com/chen-aigc/agent-taskflow</b> · Python ≥ 3.9 · MIT</div>
   <div><b>0 第三方依赖</b> · 10 个模块 · 121 个测试函数（含 5 条 GPU 真机；CUDA C++ worker 已验证）· 状态机 5 态</div>
@@ -147,7 +147,7 @@
 <!-- ④ 模块 -->
 <div class="layer" style="left:64px;top:910px;width:1096px;height:410px;--tint:#eef8fc;--tint-b:#c9e5f2;--layer-ac:var(--ac-mod);">
   <div class="lt"><span class="no">④</span>核心四模块 + 执行层</div>
-<div class="ln">src/taskflow/ — 10 个文件约 4,119 行（runner 1,523、state 527、cache 191、trace 66；执行层 jobs 304 / hybrid 318 / py_scheduler 738 / cli 402）</div>
+<div class="ln">src/taskflow/ — 10 个文件约 4,234 行（runner 1,523、state 527、cache 191、trace 66；执行层 jobs 304 / hybrid 318 / py_scheduler 738 / cli 517）</div>
   <div class="card sm" style="left:24px;top:62px;width:520px;height:150px;--ac:var(--ac-mod);">
 <h3>runner.py <small>1,523 行 · 核心</small></h3>
     <div class="l">· 顺序/并行/job 调度（内置/native 热池/保底）、幂等 key（含 worker 身份）、重试/降级</div>
@@ -220,7 +220,7 @@
   </div>
 </div>
 
-<div class="ft">v0.15.0 · src/taskflow 10 文件 4,119 行 · tests 121（含 5 条 GPU 真机；CUDA C++）· docs/README.md（技术文档索引）· docs/verification.md · github.com/chen-aigc/agent-taskflow · Linux CI 116 passed + 5 skipped</div>
+<div class="ft">v0.15.0 · src/taskflow 10 文件 4,234 行 · tests 121（含 5 条 GPU 真机；CUDA C++）· docs/README.md（技术文档索引）· docs/verification.md · github.com/chen-aigc/agent-taskflow · Linux CI 116 passed + 5 skipped</div>
 
 <!-- ============================ 连线 ============================ -->
 <svg class="wires" viewBox="0 0 2000 1600" xmlns="http://www.w3.org/2000/svg">

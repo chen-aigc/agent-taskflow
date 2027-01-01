@@ -169,12 +169,13 @@ python -m taskflow approve runs/task-1 --note "可以"
 python -m taskflow cancel  runs/task-1 --note "不需要了"
 python -m taskflow list    runs/
 python -m taskflow cache-stats runs/task-1/cache.jsonl [--json]
+python -m taskflow gc runs/ --older-than-days 7 [--status done,failed] [--apply]
 python -m taskflow events  runs/task-1 --tail 20 --follow
 python -m taskflow trim-events runs/task-1 --keep 1000
 python -m taskflow compact runs/task-1
 ```
 
-CLI 只读写 workdir 文件，不执行步骤；`approve`/`cancel`/`trim-events`/`compact` 获取 workdir 锁。`cancel` 对运行中任务写 `.cancel` 请求（Runner 在步骤间/调度循环检查，Python 在跑线程为软放弃；无法强制终止）；对 waiting 任务直接置 `failed`（错误 `任务已取消`）；未运行且非 waiting 返回 1。`list` 只读扫描目录，不影响任务。
+CLI 只读写 workdir 文件，不执行步骤；`approve`/`cancel`/`trim-events`/`compact` 获取 workdir 锁；`gc` 默认只预览候选，只有显式 `--apply` 才删除符合条件的已结束任务（默认 `done,failed` 且最后更新超过 N 天；busy/unreadable 跳过；删除不可恢复）。`cancel` 对运行中任务写 `.cancel` 请求（Runner 在步骤间/调度循环检查，Python 在跑线程为软放弃；无法强制终止）；对 waiting 任务直接置 `failed`（错误 `任务已取消`）；未运行且非 waiting 返回 1。`list` 只读扫描目录，不影响任务。
 
 ## 边界
 

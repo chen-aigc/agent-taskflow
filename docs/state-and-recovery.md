@@ -171,6 +171,7 @@
 - 手动 compact：`python -m taskflow compact <workdir>` 或 `RunStore(workdir).compact(state)`；单写者前提下使用。
 - `trim_events(keep_last=N)` / CLI `trim-events --keep N`：只保留最近 N 条事件，原子重写。
 - 备份/迁移：复制 workdir（state.json + steps.jsonl ± 可选 cache/trace）即可；不要同时运行两个 Runner 复制同一个正在写入的目录。
+- 清理旧任务：`python -m taskflow gc <runs_dir> --older-than-days N [--status done,failed]` 默认只预览候选；加 `--apply` 才删除符合状态与年龄（按 state.updated）的任务目录。逐目录尝试锁，busy/unreadable 跳过；删除不可恢复，建议先确认预览或保留备份。
 - 版本兼容：`key_scheme=1` 旧任务保持旧格式；新任务默认 `2`。修改步骤/任务规格前请评估 key 变化与重跑成本。
 
 ### 旧任务离线迁移（`key_scheme=1` → `2`）

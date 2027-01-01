@@ -402,6 +402,40 @@ def test_cli_inspect_approve_events_trim_compact(tmp_path):
     r = _cli(tmp_path, "cache-stats", tmp_path / "nope.jsonl")
     assert r.returncode == 2
 
+    # gc：默认只预览（不删）；--apply 才删除；只清理指定状态/年龄的任务；busy 目录跳过
+    r = _cli(tmp_path, "gc", runs_root, "--older-than-days", "0", "--status", "done")
+    assert r.returncode == 0, r.stderr
+    gc_info = json.loads(r.stdout)
+    assert gc_info["dry_run"] is True and gc_info["deleted"] == []
+    assert [Path(x["workdir"]).name for x in gc_info["candidates"]] == ["done-task"]
+    assert (wd_done / "state.json").exists(), "dry-run 不得删除任务目录"
+    r = _cli(tmp_path, "gc", runs_root, "--older-than-days", "0", "--status", "done", "--apply")
+    assert r.returncode == 0, r.stderr
+    gc_info = json.loads(r.stdout)
+    assert [Path(x["workdir"]).name for x in gc_info["deleted"]] == ["done-task"]
+    assert not wd_done.exists(), "--apply 应删除符合条件的任务目录"
+    assert (wd_wait2 / "state.json").exists(), "未选中的 waiting 任务不得被删除"
+    busy_wd = runs_root / "busy-task"
+    Runner([Step("a", lambda p: StepResult(data=1))], busy_wd, fsync=False).run()
+    holder = RunStore(busy_wd)
+    holder.acquire_lock(0)
+    try:
+        r = _cli(tmp_path, "gc", runs_root, "--older-than-days", "0", "--status", "done", "--apply")
+        assert r.returncode == 0
+        gc_info = json.loads(r.stdout)
+        assert any(Path(x["workdir"]).name == "busy-task" and x["reason"] == "busy"
+                   for x in gc_info["skipped"])
+        assert (busy_wd / "state.json").exists(), "持锁中的任务目录不得被删除"
+    finally:
+        holder.release_lock()
+        holder.close()
+    r = _cli(tmp_path, "gc", runs_root, "--older-than-days", "-1")
+    assert r.returncode == 2
+    r = _cli(tmp_path, "gc", runs_root, "--status", "bogus")
+    assert r.returncode == 2
+    r = _cli(tmp_path, "gc", tmp_path / "no-such-runs")
+    assert r.returncode == 2
+
     # 错误路径：不是任务目录 / 不存在
     r = _cli(tmp_path, "inspect", tmp_path / "nope")
     assert r.returncode == 2 and "错误" in r.stderr

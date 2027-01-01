@@ -12,7 +12,7 @@
 | 输入面 | 内置 job 白名单（多余 `bin/args/cmd/shell` 丢弃）、类型/范围校验、分发再校验；自定义 kind 由注册的 `normalize` 校验、`argv` 分发时重新构造、`argv[0]` 必须存在、NUL 拒绝；步骤名协议注入、畸形 Go 协议、非 JSON 结果/协议错误/EOF 全部 fail-closed |
 | native worker | 只执行 `register_job_kind` 给出的受信 `argv`/`worker`（代码级注册，**不是运行期不受信插件**）；直接 exec 不经 shell；硬超时**杀进程树**（Windows `taskkill /T /F`、POSIX 进程组）；stdout/常驻响应 ≤ max_output（默认 1MiB，≤64MiB）/stderr ≤64KiB，超限失败；非 0 退出/非 JSON 输出/启动失败/坏 ready/启动超时只让该 job `ok=false`，不打崩调度器 |
 | 常驻热池（daemon） | worker 只启动一次（ready 握手 ≤ startup_timeout_ms，默认 30s，可配到 3600s）；按 (spawn, env, max_output) 分池复用；`ok:false` 后复用；超时/坏 JSON/崩溃/洪泛丢弃并重起；空闲 ≤ workers；env 注入（如 CUDA_VISIBLE_DEVICES）；关停先 shutdown 1s 未退再杀进程树 |
-| 运行控制/CLI | 任务级 `task_timeout`/`run(timeout)`：到点停止提交并按协议 `cancel` 取消在途 job（内置算子协作检查、oneshot 杀进程树、daemon 丢弃）；`token_budget`/`cost_budget_si` 在 run 开始前与步骤落盘后检查，超限即 failed 并停止提交新步骤（预算失败粘性）；`on_event` 在 Runner 线程同步回调（异常被吞并写 trace）；CLI `inspect`/`list` 只读、`approve/trim-events/compact` 持 workdir 单写者锁、`cancel` 写 `.cancel` 请求或取消 waiting（无鉴权、同信任边界）、错误目录退出码 2；`Runner.approve()` 同样持锁并重读磁盘；不执行步骤代码 |
+| 运行控制/CLI | 任务级 `task_timeout`/`run(timeout)`：到点停止提交并按协议 `cancel` 取消在途 job（内置算子协作检查、oneshot 杀进程树、daemon 丢弃）；`token_budget`/`cost_budget_si` 在 run 开始前与步骤落盘后检查，超限即 failed 并停止提交新步骤（预算失败粘性）；`on_event` 在 Runner 线程同步回调（异常被吞并写 trace）；CLI `inspect`/`list` 只读、`approve/trim-events/compact` 持 workdir 单写者锁、`cancel` 写 `.cancel` 请求或取消 waiting（无鉴权、同信任边界）、`gc` 默认只预览且 `--apply` 才删除符合状态/年龄的已结束任务（逐目录加锁、busy 跳过；删除不可恢复）、错误目录退出码 2；`Runner.approve()` 同样持锁并重读磁盘；不执行步骤代码 |
 | 静态检查 | 无 `shell=True`/`os.system`/`eval`/`exec`/`pickle`；Go `os/exec` 仅用于执行受信 argv/spawn（参数数组、不经 shell；进程树回收用 `taskkill`）；`go vet` 通过；无密钥/凭据命中；CI：`permissions: contents: read`、actions 固定 commit SHA、pytest 失败写 annotations |
 | 接受的信任边界 | workdir 状态/审批/journal/缓存无签名（可伪造 approval/结果/缓存、硬链接写穿 journal）；POSIX 删除 `.lock` 可绕过单写者锁（Linux CI 实测）；`GoScheduler.submit()`/Go stdin/`PyScheduler.submit()` 是低层提交原语（可传任意 argv/kind，绕过 Python 校验）；`register_job_kind` 的 `normalize`/`argv`/`worker`/`env` 与业务代码同级受信；Python 步骤 timeout 是软超时（线程不可强杀）；**不强制** CPU/内存/磁盘配额；进程树回收是尽力而为（worker 故意 detached 的进程不保证回收）；CuPy、PyTorch CUDA 与 CUDA C++ GPU 真机均已验证（RTX 3060；CUDA C++ 用 Docker Linux nvcc，Windows 原生 nvcc/MSVC 未安装）；ASan/UBSan 用 Docker Linux g++ 补验证 |
 
@@ -189,7 +189,7 @@ benchmarks/hybrid_security_probe.py 信任边界 PoC（审批/journal/cache 伪�
 benchmarks/hybrid_cpp_fuzz.py      C++ 参考 worker 参数 fuzz（可配 ASan/UBSan）
 docs/hybrid_security_results.json  最近一次探针结果
 src/taskflow/jobs.py               内置 job 校验 + JobKind 注册表（oneshot/daemon normalize/argv/worker/env/version/job_to_wire）
-src/taskflow/cli.py                 运维 CLI（inspect/approve/cancel/list/cache-stats/events/trim-events/compact；持锁/只读边界见三.7.j）
+src/taskflow/cli.py                 运维 CLI（inspect/approve/cancel/list/cache-stats/gc/events/trim-events/compact；持锁/只读边界见三.7.j）
 src/taskflow/state.py                RunStore：state 损坏/缺失时从 steps.jsonl 重放已完成步骤（见三.7.k）
 src/taskflow/hybrid.py             job 协议 / job_to_wire；GoScheduler / open_scheduler
 src/taskflow/py_scheduler.py       PyScheduler（纯 Python 保底；内置算子 + native worker 子进程；无 exec 任意命令）
