@@ -266,6 +266,46 @@ def test_runner_human_in_the_loop(tmp_path):
     with pytest.raises(ValueError):
         r_by.reject("x", by=123)
 
+    # approve(data=...)：审批时可修改步骤结果 —— 恢复时不执行该步，source="manual"、留痕 manual_by/manual_note，
+    # 下游 prior 读到人工修订值；不带 data 仍照旧执行（上面用例已覆盖）
+    ov_dir = tmp_path / "runner_override"
+    ov_calls = []
+
+    def gate(payload):
+        ov_calls.append(dict(payload))
+        if not payload.get("approved"):
+            return WAITING
+        return StepResult(data="original")
+
+    def after(payload):
+        return StepResult(data={"gate": payload["prior"]["gate"]})
+
+    r_ov = Runner([Step("gate", gate), Step("after", after)], ov_dir)
+    assert r_ov.run().status == STATUS_WAITING
+    # 未带 data 的非法参数/不可序列化数据：不落盘、不改状态
+    with pytest.raises(ValueError):
+        r_ov.approve("x", data={1, 2})
+    with pytest.raises(ValueError):
+        r_ov.approve("x", source=123, data="v")
+    assert json.loads((ov_dir / "state.json").read_text(encoding="utf-8"))["status"] == "waiting"
+    assert r_ov.approve("人工修订", by="carol", data={"text": "改好了"}) is True
+    st_ov = r_ov.run()
+    assert st_ov.status == STATUS_DONE
+    g_ov = st_ov.steps["gate"]
+    assert g_ov["data"] == {"text": "改好了"} and g_ov["source"] == "manual"
+    assert g_ov["manual"] is True and g_ov["manual_by"] == "carol" and g_ov["manual_note"] == "人工修订"
+    assert st_ov.steps["after"]["data"] == {"gate": {"text": "改好了"}}
+    assert all(not c.get("approved") for c in ov_calls)
+    evs_ov = [e for e in RunStore(ov_dir).events() if e.get("event") == "manual_override"]
+    assert evs_ov and evs_ov[-1]["step"] == "gate" and evs_ov[-1]["by"] == "carol"
+    assert any(row.get("event") == "manual_override" and row.get("by") == "carol" for row in r_ov.trace.rows)
+    # 幂等复跑：不重跑 gate/after，覆盖值保留
+    st_ov2 = Runner([Step("gate", gate), Step("after", after)], ov_dir).run()
+    assert st_ov2.status == STATUS_DONE and st_ov2.steps["gate"]["data"] == {"text": "改好了"}
+    assert all(not c.get("approved") for c in ov_calls)
+    # 非 waiting 状态 approve(data=...) 返回 False
+    assert r_ov.approve("x", data="y") is False
+
 
 def test_runner_crash_then_resume(tmp_path):
     """模拟「第一步完成后进程崩溃」：新 Runner 应从第二步继续，不重跑第一步。"""

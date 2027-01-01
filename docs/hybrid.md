@@ -347,9 +347,9 @@ hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有
 src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 305 行）
 src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 324 行）
 src/taskflow/py_scheduler.py      PyScheduler（约 826 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
-src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event + Step.when（约 1,768 行）
+src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event + Step.when + 审批人工覆盖（约 1,855 行）
 src/taskflow/state.py             状态/journal + journal 兜底恢复 + state.json.bak（约 567 行）
-src/taskflow/cli.py               运维 CLI（约 694 行；inspect/approve/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact）
+src/taskflow/cli.py               运维 CLI（约 716 行；inspect/approve（--data/--data-file）/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact）
 src/taskflow/__main__.py          `python -m taskflow` 入口（8 行）
 examples/hybrid_demo.py           Go 原生内置 job 演示
 examples/native_worker_demo.py    C++ worker 注册成 job kind（Go 池 / Python 保底）

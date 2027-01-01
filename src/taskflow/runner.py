@@ -36,6 +36,8 @@ from .trace import Trace
 WAITING = object()
 # 条件步骤（Step.when 返回假）时的内部哨兵（仅 Runner 内部使用）
 SKIPPED = object()
+# approve(data=...) 默认值：区分「未传 data」与「传了 data=None」
+_NO_DATA = object()
 
 
 def _check_utf8_text(value, label):
@@ -576,7 +578,10 @@ class Runner:
                 prior[n] = (st.steps[n] or {}).get("data")
         approved = bool(st.waiting_input.get("approved")) and st.approved_step == step.name
         note = (st.waiting_input.get("note") or "") if approved else ""
-        return {"context": self.context, "prior": prior, "approved": approved, "note": note}
+        payload = {"context": self.context, "prior": prior, "approved": approved, "note": note}
+        if approved and st.waiting_input.get("has_override"):
+            payload["override"] = st.waiting_input.get("override_data")
+        return payload
 
     def _parallel_key(self, st, idx, ctx_fp):
         """显式 needs 的 scheme=2 key：ctx + (依赖名, data_fp) 列表；不含引擎/路径。"""
@@ -679,10 +684,15 @@ class Runner:
                               tokens=sr.tokens, cost_si=sr.cost_si, error=sr.error,
                               ts=time.time(), source=sr.source).__dict__
             entry["data_fp"] = data_fp
+            manual_meta = self._annotate_manual(st, step, entry)
             self.store.append_step(step.name, entry, data_text=data_text)
             st.steps[step.name] = entry
             self._clear_approval(st, step.name)
-            if self.cache is not None and step.cache and sr.ok and sr.source != "fallback":
+            if manual_meta is not None:
+                self._emit("manual_override", task=st.task_id, step=step.name, **manual_meta)
+                trace.log("manual_override", step=step.name, **manual_meta)
+            if (self.cache is not None and step.cache and sr.ok and sr.source != "fallback"
+                    and not entry.get("manual")):
                 try:
                     self.cache.put(key, sr.data, tokens=sr.tokens)
                 except Exception as exc:  # noqa: BLE001  缓存只是优化
@@ -712,6 +722,17 @@ class Runner:
                 self._clear_approval(st, step.name)
                 trace.log("skip_done", step=step.name, key=key)
                 mark_done(idx)
+                return True
+            override = self._approved_override(st, step)
+            if override is not None:
+                err = handle_done(idx, key, override, payload)
+                if err is not None:
+                    nonlocal failed_error
+                    if failed_error is None:
+                        failed_error = err
+                    trace.log("step_fail", step=step.name, error=err)
+                else:
+                    mark_done(idx)
                 return True
             if self.cache is not None and step.cache and self.cache.has(key):
                 cached = self.cache.get(key)
@@ -995,10 +1016,15 @@ class Runner:
                               tokens=sr.tokens, cost_si=sr.cost_si, error=sr.error,
                               ts=time.time(), source=sr.source).__dict__
             entry["data_fp"] = data_fp
+            manual_meta = self._annotate_manual(st, step, entry)
             self.store.append_step(step.name, entry, data_text=data_text)
             st.steps[step.name] = entry
             self._clear_approval(st, step.name)
-            if self.cache is not None and step.cache and sr.ok and sr.source != "fallback":
+            if manual_meta is not None:
+                self._emit("manual_override", task=st.task_id, step=step.name, **manual_meta)
+                trace.log("manual_override", step=step.name, **manual_meta)
+            if (self.cache is not None and step.cache and sr.ok and sr.source != "fallback"
+                    and not entry.get("manual")):
                 try:
                     self.cache.put(key, sr.data, tokens=sr.tokens)
                 except Exception as exc:  # noqa: BLE001  缓存只是优化
@@ -1090,6 +1116,17 @@ class Runner:
                 self._clear_approval(st, step.name)
                 trace.log("skip_done", step=step.name, key=key)
                 mark_done(idx)
+                return
+            override = self._approved_override(st, step)
+            if override is not None:
+                err = handle_done(idx, key, override, payload)
+                if err is not None:
+                    nonlocal failed_error
+                    if failed_error is None:
+                        failed_error = err
+                    trace.log("step_fail", step=step.name, error=err)
+                else:
+                    mark_done(idx)
                 return
             if self.cache is not None and step.cache and self.cache.has(key):
                 cached = self.cache.get(key)
@@ -1431,7 +1468,9 @@ class Runner:
 
             # 动作缓存（仅 Step(..., cache=True)）：跨任务/状态丢失后，同输入仍能复用结果。
             # 本次没有真正调用，因此 tokens/cost 记 0；source="cache" 标明来源。
-            if self.cache is not None and step.cache and self.cache.has(key):
+            # 人工覆盖优先于缓存：approve(data=...) 的编辑值不应被旧缓存盖掉。
+            override = self._approved_override(st, step)
+            if override is None and self.cache is not None and step.cache and self.cache.has(key):
                 cached = self.cache.get(key)
                 entry = StepState(
                     key=key, ok=True, data=cached, attempts=0,
@@ -1452,10 +1491,11 @@ class Runner:
                 self.trace.log("cache_hit", step=step.name, key=key)
                 continue
 
+            # 人工审批修改数据：approve(data=...) 后不再执行该步，直接以覆盖值作为结果
             if scheme == 2:
-                payload = self._step_input(st, step)   # 真正要执行/等人工时才构造 prior payload
+                payload = None if override is not None else self._step_input(st, step)
             try:
-                result = self._execute(step, payload, key)
+                result = override if override is not None else self._execute(step, payload, key)
             except Exception as exc:  # noqa: BLE001  fallback 也没有时的最终失败
                 st.status = STATUS_FAILED
                 st.error = "%s: %s" % (step.name, str(exc)[:300])
@@ -1514,6 +1554,7 @@ class Runner:
                 key=key, ok=sr.ok, data=sr.data, attempts=sr.attempts,
                 tokens=sr.tokens, cost_si=sr.cost_si, error=sr.error,
                 ts=time.time(), source=sr.source).__dict__
+            manual_meta = self._annotate_manual(st, step, entry)
             if scheme == 2:
                 entry["data_fp"] = data_fp
                 chain = chain_fingerprint(chain, step.name, data_fp)
@@ -1523,7 +1564,11 @@ class Runner:
             self._clear_approval(st, step.name)
             if scheme != 2:
                 self.store.save(st)
-            if self.cache is not None and step.cache and sr.ok and sr.source != "fallback":
+            if manual_meta is not None:
+                self._emit("manual_override", task=st.task_id, step=step.name, **manual_meta)
+                self.trace.log("manual_override", step=step.name, **manual_meta)
+            if (self.cache is not None and step.cache and sr.ok and sr.source != "fallback"
+                    and not entry.get("manual")):
                 try:
                     self.cache.put(key, sr.data, tokens=sr.tokens)
                 except Exception as exc:  # noqa: BLE001  缓存只是优化，写失败不影响任务
@@ -1573,10 +1618,23 @@ class Runner:
         return st
 
     # ---------------- 人工介入 ----------------
-    def approve(self, note="", by=""):
-        """人工确认：清掉 waiting 并写批准状态（含 note/approved_by），下一次 run() 从该步继续。"""
+    def approve(self, note="", by="", data=_NO_DATA, source="manual"):
+        """人工确认：清掉 waiting 并写批准状态（含 note/approved_by），下一次 run() 从该步继续。
+
+        传入 data 时（可 JSON 序列化的任意值，可为 None），下一次 run() 不执行该步的 fn/job，
+        直接以 data 作为该步结果落盘（source=source，默认 "manual"），并记录 manual_by/manual_note。
+        """
         if not isinstance(by, str):
             raise ValueError("approve(by=) 必须是字符串：%r" % (by,))
+        override = data is not _NO_DATA
+        if override:
+            if not isinstance(source, str):
+                raise ValueError("approve(source=) 必须是字符串：%r" % (source,))
+            source = source or "manual"
+            try:
+                json.dumps(data, ensure_ascii=False)
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise ValueError("approve(data=) 必须可 JSON 序列化：%s" % str(exc)[:200])
         # 与 CLI approve 一样先拿单写者锁并重读磁盘：调用方手里的 Runner 可能是在
         # 任务进入 waiting 之前构造的（state 已过期）；外部进程也可能刚更新过状态。
         self.store.acquire_lock(self.lock_timeout)
@@ -1599,9 +1657,13 @@ class Runner:
             st.waiting_step = ""
             st.approved_step = step_name
             st.waiting_input = {**st.waiting_input, "approved": True, "note": note, "approved_by": by}
+            if override:
+                st.waiting_input.update({"has_override": True, "override_data": data,
+                                         "override_source": source})
             self.store.save(st)
-            self._emit("approve", task=st.task_id, step=step_name, note=note, by=by)
-            self.trace.log("approve", step=step_name, note=note, by=by)
+            self._emit("approve", task=st.task_id, step=step_name, note=note, by=by,
+                       override=override)
+            self.trace.log("approve", step=step_name, note=note, by=by, override=override)
             return True
         finally:
             self.store.release_lock()
@@ -1645,6 +1707,28 @@ class Runner:
         if st.approved_step == step_name:
             st.approved_step = ""
             st.waiting_input = {}
+
+    @staticmethod
+    def _approved_override(st, step):
+        """该步已 approve 且带 data 覆盖时返回人工 StepResult；否则 None（照常执行/缓存）。"""
+        if st.approved_step != step.name:
+            return None
+        wi = st.waiting_input or {}
+        if not (wi.get("approved") and wi.get("has_override")):
+            return None
+        return StepResult(data=wi.get("override_data"),
+                          source=(wi.get("override_source") or "manual"))
+
+    @staticmethod
+    def _annotate_manual(st, step, entry):
+        """人工覆盖结果落盘时补充审计字段（manual/manual_by/manual_note）；返回 meta 或 None。"""
+        wi = st.waiting_input or {}
+        if st.approved_step != step.name or not wi.get("has_override"):
+            return None
+        entry["manual"] = True
+        entry["manual_by"] = wi.get("approved_by", "")
+        entry["manual_note"] = wi.get("note", "")
+        return {"by": wi.get("approved_by", ""), "note": wi.get("note", "")}
 
     @staticmethod
     def _entry_data_fp(entry):
@@ -1698,8 +1782,11 @@ class Runner:
         # approved/note 只给「刚被批准的那一步」，不会传染给后面的步骤/后续新步骤
         approved = bool(st.waiting_input.get("approved")) and st.approved_step == step.name
         note = (st.waiting_input.get("note") or "") if approved else ""
-        return {"context": self.context, "prior": prior,
-                "approved": approved, "note": note}
+        payload = {"context": self.context, "prior": prior,
+                   "approved": approved, "note": note}
+        if approved and st.waiting_input.get("has_override"):
+            payload["override"] = st.waiting_input.get("override_data")
+        return payload
 
     def _execute(self, step, payload, key):
         """执行一次步骤：重试 → 降级；返回 StepResult / WAITING。"""

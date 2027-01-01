@@ -45,7 +45,7 @@ Step(
 
 ### `WAITING`
 
-单例哨兵对象：`Step.fn` 返回 `WAITING` 表示需要人工确认。`Runner.run()` 返回 `TaskState(status="waiting")`；`approve()` 后下一次 `run()` 会用相同 payload 的 `approved=true`/`note` 重新执行该步骤。
+单例哨兵对象：`Step.fn` 返回 `WAITING` 表示需要人工确认。`Runner.run()` 返回 `TaskState(status="waiting")`；`approve()` 后下一次 `run()` 会用相同 payload 的 `approved=true`/`note` 重新执行该步骤；`approve(data=...)` 时下一次 `run()` 不执行该步，直接以 `data` 作为该步结果（`source=manual`，记录 `manual_by`/`manual_note`）。
 
 ### `StepResult`
 
@@ -104,7 +104,7 @@ Runner(
 | 方法 | 行为 |
 |---|---|
 | `run(timeout=None) -> TaskState` | 获取 workdir 锁、重读状态、执行/继续任务；成功/等待/失败均返回 `TaskState`；锁与文件句柄在结束时释放/关闭。`timeout` 覆盖构造参数 |
-| `approve(note="", by="") -> bool` | 获取 workdir 锁并重读磁盘状态；仅磁盘上的 `status == "waiting"` 时返回 True：写 `approved_step`、`waiting_input={"approved": True, "note": note, "approved_by": by}`、状态改 `running`；否则返回 False（磁盘状态不存在时也不凭内存旧状态批准）。`by` 必须是字符串；`approve` 事件/trace 记录 `by`。不执行步骤。workdir 被占用时抛 `RuntimeError` |
+| `approve(note="", by="", data=..., source="manual") -> bool` | 获取 workdir 锁并重读磁盘状态；仅磁盘上的 `status == "waiting"` 时返回 True：写 `approved_step`、`waiting_input={"approved": True, "note": note, "approved_by": by}`、状态改 `running`；否则返回 False（磁盘状态不存在时也不凭内存旧状态批准）。`data` 省略时下一次 `run()` 照旧重新执行该步；传入 `data`（可为 `None`，须可 JSON 序列化，否则抛 `ValueError`）时下一次 `run()` 不执行该步的 fn/job，直接以 `data` 作为结果落盘：`source=source`（默认 `manual`，空串按 `manual`）、条目附 `manual=True`/`manual_by`/`manual_note`，写 `manual_override` 事件与 trace；人工覆盖优先于缓存且不写缓存。`by` 必须是字符串；`approve` 事件/trace 记录 `by`。不执行步骤。workdir 被占用时抛 `RuntimeError` |
 | `reject(note="", by="") -> bool` | 获取 workdir 锁并重读磁盘状态；仅 `status == "waiting"` 时返回 True：置 `failed`、`error="人工拒绝[：note]"`，清空 `waiting_step`/`approved_step`/`waiting_input`，写 `rejected` + `failed` 事件与 trace `rejected`（含 step/note/by）；否则返回 False。不执行步骤；之后重新 `run()` 该步会再次执行并可能重新进入 waiting |
 | `result_of(name)` | 返回该步骤 `data`；不存在返回 `None` |
 | `cost_summary() -> dict` | `{"tokens": int, "cost_si": int, "steps": int, "status": str}` |
@@ -229,7 +229,7 @@ Trace(path=None, max_rows=None)
 | 命令 | 说明 |
 |---|---|
 | `inspect <workdir> [--json]` | 只读查看状态、步骤、成本 |
-| `approve <workdir> --note "..." [--by "..."]` | 批准 waiting 步骤（持 workdir 锁）；写 `approved_by`、事件/trace 记录 `by`；非 waiting 返回 1 |
+| `approve <workdir> --note "..." [--by "..."] [--data JSON \| --data-file FILE] [--source manual]` | 批准 waiting 步骤（持 workdir 锁）；写 `approved_by`、事件/trace 记录 `by`；非 waiting 返回 1。`--data`/`--data-file` 提供人工修改后的步骤结果 JSON（二者互斥；坏 JSON/文件不可读返回 2 且不改状态），下一次 `run()` 不执行该步，直接以该值作为结果（`source=manual`、`manual_by`/`manual_note` 留痕） |
 | `reject <workdir> --note "..." [--by "..."]` | 拒绝 waiting 步骤（持 workdir 锁）：置 `failed`（错误 `人工拒绝[：note]`）并清空审批字段；写 `rejected`+`failed` 事件；非 waiting 返回 1 |
 | `cancel <workdir> [--note "..."]` | 运行中任务写 `.cancel` 请求并返回 0；waiting 或 paused 任务直接置 `failed` 并返回 0；未运行且非 waiting/paused 返回 1；工作目录被其他写者占用且非运行场景不返回 3（运行中写请求即成功） |
 | `pause <workdir> [--note "..."]` | 运行中任务写 `.pause` 请求并返回 0（在途收尾后置 `paused`）；已 paused 返回 0；未运行/等待返回 1 |

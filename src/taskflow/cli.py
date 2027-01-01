@@ -5,6 +5,7 @@
 用法：
     python -m taskflow inspect runs/task-1 [--json]
     python -m taskflow approve runs/task-1 --note "可以" --by "alice"
+    python -m taskflow approve runs/task-1 --note "改好了" --by "alice" --data '{"text":"人工修订"}'
     python -m taskflow reject runs/task-1 --note "退回修改" --by "alice"
     python -m taskflow cancel runs/task-1 --note "不要了"
     python -m taskflow pause runs/task-1 --note "暂停一下"
@@ -126,6 +127,18 @@ def cmd_approve(args):
     except FileNotFoundError as exc:
         _err(str(exc))
         return 2
+    override = None
+    if args.data is not None and args.data_file is not None:
+        _err("--data 与 --data-file 不能同时使用")
+        return 2
+    if args.data is not None or args.data_file is not None:
+        try:
+            raw = (args.data if args.data is not None
+                   else Path(args.data_file).read_text(encoding="utf-8"))
+            override = json.loads(raw)
+        except (OSError, ValueError, TypeError) as exc:
+            _err("审批数据不是合法 JSON：%s" % str(exc)[:200])
+            return 2
     store = RunStore(wd)
     try:
         try:
@@ -145,9 +158,15 @@ def cmd_approve(args):
         st.waiting_step = ""
         st.approved_step = step_name
         st.waiting_input = {**st.waiting_input, "approved": True, "note": args.note, "approved_by": args.by}
+        if override is not None:
+            st.waiting_input.update({"has_override": True, "override_data": override,
+                                     "override_source": args.source or "manual"})
         store.save(st)
-        store.event("approve", task=st.task_id, step=step_name, note=args.note, by=args.by)
-        print("已批准步骤 %s（note=%r, by=%r）；用你的脚本再 run() 即可继续" % (step_name, args.note, args.by))
+        store.event("approve", task=st.task_id, step=step_name, note=args.note, by=args.by,
+                    override=override is not None)
+        suffix = "（带人工修改数据，下一次 run() 不执行该步）" if override is not None else ""
+        print("已批准步骤 %s（note=%r, by=%r）%s；用你的脚本再 run() 即可继续"
+              % (step_name, args.note, args.by, suffix))
         return 0
     finally:
         store.close()
@@ -624,6 +643,9 @@ def build_parser():
     p.add_argument("workdir")
     p.add_argument("--note", default="", help="批准备注")
     p.add_argument("--by", default="", help="审批人标识（记录到 waiting_input.approved_by 与事件）")
+    p.add_argument("--data", default=None, help="人工修改后的步骤结果（JSON 字符串；恢复时不再执行该步）")
+    p.add_argument("--data-file", default=None, help="从文件读取人工修改后的步骤结果 JSON")
+    p.add_argument("--source", default="manual", help="人工覆盖结果的 source（默认 manual）")
     p.set_defaults(func=cmd_approve)
     p = sub.add_parser("reject", help="拒绝处于 waiting 的人工确认步骤（置 failed）")
     p.add_argument("workdir")

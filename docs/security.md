@@ -95,7 +95,7 @@
 
 ### 7. 信任边界 PoC（不修，明确记录）
 
-**(a) 伪造人工审批**：`state.json` 无签名。任务停在 `waiting`（gate）后，改成 `status=running, approved_step=gate, waiting_input.approved=true, note=forged`，新 Runner 直接执行并 `done`（`gate` 数据为 `{"approved": true, "note": "forged"}`）。有 workdir 写权限者可绕过 `approve()`。
+**(a) 伪造人工审批**：`state.json` 无签名。任务停在 `waiting`（gate）后，改成 `status=running, approved_step=gate, waiting_input.approved=true, note=forged`，新 Runner 直接执行并 `done`（`gate` 数据为 `{"approved": true, "note": "forged"}`）。有 workdir 写权限者可绕过 `approve()`；`approve(data=...)` 的 `has_override`/`override_data`/`manual_by` 同样只是 `waiting_input` 普通字段（无签名），有写权限者可直接伪造人工修订值与审批人标识，信任边界不变。
 
 **(b) 硬链接/符号链接写穿 journal**：预置 `steps.jsonl` 为指向受害者文件的硬链接 → Runner 追加 journal 时写入受害者文件（PoC：`ORIGINAL\n` 后追加，225 字节）；`state.json` 原子替换不写穿。v0.15.0 未实现链接检查（并发下有 TOCTOU；防护靠 workdir 权限）。
 

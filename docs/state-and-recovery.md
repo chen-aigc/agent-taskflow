@@ -49,7 +49,7 @@
 | `cursor` | int ≥0 | 当前执行游标；`key_scheme=2` 的 `run()` 会从 0 重扫并靠 key 跳过，不依赖它跳过步骤 |
 | `waiting_step` | str | 正在等待人工确认的步骤名 |
 | `approved_step` | str | 最近被批准、尚待执行的步骤名（批准只对该步生效） |
-| `waiting_input` | object | 等待时保存的附加输入；`approve()` 写入 `approved=True`、`note`、`approved_by`（审批人）；`reject()` 清空该字段 |
+| `waiting_input` | object | 等待时保存的附加输入；`approve()` 写入 `approved=True`、`note`、`approved_by`（审批人）；带 `data` 批准时另写 `has_override=True`、`override_data`、`override_source`（恢复时不执行该步，直接以 `override_data` 作为结果，条目带 `manual=True`/`manual_by`/`manual_note` 并写 `manual_override` 事件）；`reject()` 清空该字段 |
 | `tokens` / `cost_si` | int | 任务级累计；`RunStore.save()` 在 `key_scheme=2` 时从步骤重新汇总写入（与步骤条目一致）；逐步骤权威记录仍在步骤条目中；汇总时损坏的非数值字段按 0 跳过（不会因一条坏记录让收尾/预算检查崩溃） |
 | `error` | str | 任务失败/超时/预算错误信息 |
 | `created` / `updated` | float | Unix 时间戳 |
@@ -128,12 +128,13 @@
 - `Cache.stats()` 返回 entries/hits/misses/evictions/expirations/hit_rate；CLI `cache-prune` 可按 `--ttl-seconds` / `--max-entries` 清理（默认预览，`--apply` 才原子重写；运行中的 Runner 正在写同一缓存文件时不要执行）。
 - 读取兼容旧格式 `{"h": key, "r": value, ...}`；坏行/坏 UTF-8/合法 JSON 但非对象/不可哈希 key 的行逐行跳过（缓存损坏只导致未命中，不崩）。
 - `Cache.compact()`：关闭句柄 → 原子重写只保留活跃条目；`Cache.close()` 关闭文件句柄。
+- 人工覆盖（`approve(data=...)`）优先于动作缓存且**不写入缓存**；步骤本身仍是 journaled 条目，幂等复跑保留人工修订值。
 - 缓存是**优化**：损坏/缺失只导致未命中，不破坏任务正确性；缓存无签名，受 workdir/文件写权限边界保护。
 
 ### 轨迹（`trace_path`）
 
 - `Trace(path, max_rows=None)` 可无文件（只保留内存 `rows`）；有路径时 JSONL 追加。`max_rows` 限制内存只保留最近 N 条（文件仍完整；`summary()` 基于保留的 rows）。
-- 事件：`step_ok`、`step_skipped`、`step_progress`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`rejected`、`cancel`、`paused`、`wait_timeout`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等；`approve`/`rejected` 事件含 step/note/by（审批人记录）；CLI `resume` 写 `resumed` 事件。
+- 事件：`step_ok`、`step_skipped`、`step_progress`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`manual_override`、`rejected`、`cancel`、`paused`、`wait_timeout`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等；`approve`/`rejected` 事件含 step/note/by（审批人记录）；CLI `resume` 写 `resumed` 事件。
 - `Trace.summary()` 汇总 events/steps/retries/fallbacks/cache_hits/waits/failures。
 - 轨迹不是恢复依据；`trace.rows` 默认随进程内存增长，长任务可用 `Trace(max_rows=...)` / `Runner(trace_max_rows=...)` 限制，或关闭文件路径/控制步数。
 

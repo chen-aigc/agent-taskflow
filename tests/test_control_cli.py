@@ -319,6 +319,25 @@ def test_task_timeout_sequential_and_parallel(tmp_path):
     assert st_pw.status == STATUS_DONE and st_pw.steps["s"]["source"] == "skipped"
     assert st_pw.steps["t"]["data"] == 2
 
+    # 并行模式审批修改数据（approve(data=...)）：恢复时不执行该步、source=manual、下游取覆盖值
+    wd_ovp = tmp_path / "w_override_par"
+    ovp_runs = []
+
+    def gate_par(p):
+        ovp_runs.append(bool(p.get("approved")))
+        return WAITING
+
+    psteps_ov = [Step("gate", gate_par, needs=[]),
+                 Step("after", lambda p: StepResult(data={"g": p["prior"]["gate"]}), needs=["gate"])]
+    r_ovp = Runner(psteps_ov, wd_ovp, max_workers=2, fsync=False)
+    assert r_ovp.run().status == STATUS_WAITING
+    assert r_ovp.approve("修订", by="dave", data="edited") is True
+    st_ovp = r_ovp.run()
+    assert st_ovp.status == STATUS_DONE
+    assert st_ovp.steps["gate"]["data"] == "edited" and st_ovp.steps["gate"]["source"] == "manual"
+    assert st_ovp.steps["after"]["data"] == {"g": "edited"} and len(ovp_runs) == 1
+    assert st_ovp.steps["gate"]["manual_by"] == "dave"
+
 
 # --------------------------------------------------------------------------
 # 4) 任务级超时 + job 步骤：取消在途 Go/Python job，快速失败；调度器仍可复用
@@ -410,6 +429,26 @@ def test_task_timeout_hybrid_cancels_inflight_jobs(built, tmp_path):
             assert stw.steps["run_job"]["source"].startswith(("hybrid:", "python:"))
             assert sched.submitted == before_sub + 1, "%s: when=False 的 job 不应提交" % eng
             assert stw.steps["join_w"]["data"]["skip"] is None and stw.steps["join_w"]["data"]["run"] is not None
+            # 混血模式审批修改数据：人工覆盖步骤结果，不执行该步也不提交 job，下游取覆盖值
+            wd_ovh = tmp_path / ("w_override_h_" + eng)
+            ovh_runs = []
+
+            def gate_h(p):
+                ovh_runs.append(bool(p.get("approved")))
+                return WAITING
+
+            hsteps_ov = [Step("gate", gate_h, needs=[]),
+                         Step("after", lambda p: StepResult(data={"g": p["prior"]["gate"]}), needs=["gate"])]
+            r_ovh = Runner(hsteps_ov, wd_ovh, scheduler=sched, max_workers=2, fsync=False)
+            assert r_ovh.run().status == STATUS_WAITING
+            before_ov_sub = sched.submitted
+            assert r_ovh.approve("修订", by="erin", data={"edited": True}) is True
+            st_ovh = r_ovh.run()
+            assert st_ovh.status == STATUS_DONE, (eng, st_ovh.error)
+            assert st_ovh.steps["gate"]["data"] == {"edited": True}
+            assert st_ovh.steps["gate"]["source"] == "manual" and st_ovh.steps["gate"]["manual_by"] == "erin"
+            assert st_ovh.steps["after"]["data"] == {"g": {"edited": True}} and len(ovh_runs) == 1
+            assert sched.submitted == before_ov_sub, "%s: 人工覆盖步骤不应提交 job" % eng
 
 
 # --------------------------------------------------------------------------
@@ -450,6 +489,47 @@ def test_cli_inspect_approve_events_trim_compact(tmp_path):
     # 再次 approve：不在 waiting → 1
     r = _cli(wd, "approve", wd)
     assert r.returncode == 1
+
+    # approve --data / --data-file：人工修改步骤结果（不执行该步，source=manual，留痕并传给下游）
+    wd_ov = tmp_path / "w_override_cli"
+    ov_runs = []
+
+    def gate_ov(payload):
+        ov_runs.append(bool(payload.get("approved")))
+        return WAITING
+
+    assert Runner([Step("gate", gate_ov, needs=[])], wd_ov, fsync=False).run().status == STATUS_WAITING
+    r = _cli(tmp_path, "approve", wd_ov, "--note", "人工修订", "--by", "alice",
+             "--data", '{"text": "修订稿"}')
+    assert r.returncode == 0 and "带人工修改数据" in r.stdout
+    raw_ov = json.loads((wd_ov / "state.json").read_text(encoding="utf-8"))
+    assert raw_ov["status"] == "running"
+    assert raw_ov["waiting_input"]["has_override"] is True
+    assert raw_ov["waiting_input"]["override_data"] == {"text": "修订稿"}
+    assert raw_ov["waiting_input"]["override_source"] == "manual"
+    st_ov = Runner([Step("gate", gate_ov, needs=[])], wd_ov, fsync=False).run()
+    assert st_ov.status == STATUS_DONE
+    assert st_ov.steps["gate"]["data"] == {"text": "修订稿"}
+    assert st_ov.steps["gate"]["source"] == "manual"
+    assert st_ov.steps["gate"]["manual"] is True and st_ov.steps["gate"]["manual_by"] == "alice"
+    assert ov_runs == [False]  # 恢复时未执行 gate
+    evs_ov = [e for e in RunStore(wd_ov).events() if e.get("event") == "manual_override"]
+    assert evs_ov and evs_ov[-1]["by"] == "alice"
+    # --data-file 读取 JSON；与 --data 互斥；坏 JSON → 2 且不改状态
+    wd_ov2 = tmp_path / "w_override_file"
+    assert Runner([Step("gate", lambda p: WAITING, needs=[])], wd_ov2, fsync=False).run().status == STATUS_WAITING
+    payload_file = tmp_path / "approve_data.json"
+    payload_file.write_text('{"text": "文件修订"}', encoding="utf-8")
+    r = _cli(tmp_path, "approve", wd_ov2, "--by", "bob", "--data-file", str(payload_file))
+    assert r.returncode == 0
+    st_ov2 = Runner([Step("gate", lambda p: WAITING, needs=[])], wd_ov2, fsync=False).run()
+    assert st_ov2.steps["gate"]["data"] == {"text": "文件修订"} and st_ov2.steps["gate"]["manual_by"] == "bob"
+    wd_ov3 = tmp_path / "w_override_bad"
+    assert Runner([Step("gate", lambda p: WAITING, needs=[])], wd_ov3, fsync=False).run().status == STATUS_WAITING
+    assert _cli(tmp_path, "approve", wd_ov3, "--data", "{not json").returncode == 2
+    assert _cli(tmp_path, "approve", wd_ov3, "--data", "1", "--data-file", str(payload_file)).returncode == 2
+    raw_bad = json.loads((wd_ov3 / "state.json").read_text(encoding="utf-8"))
+    assert raw_bad["status"] == "waiting" and raw_bad["waiting_input"].get("has_override") is None
 
     # reject waiting：置 failed（错误 人工拒绝：note）；事件/trace 记录 step/note/by
     wd_rej = tmp_path / "w_reject_cli"

@@ -4,6 +4,7 @@
 
 ## 未发布（main 内核审查修复）
 
+- **人工审批修改输入（P2-1）**：`Runner.approve(note, by, data=..., source="manual")` 支持批准时带人工修订结果：下一次 `run()` 不执行该步 fn/job，直接以 `data` 作为该步结果落盘（`source=manual`，条目附 `manual=True`/`manual_by`/`manual_note`，写 `manual_override` 事件与 trace），下游 `prior` 读到修订值；人工覆盖优先于缓存且不写缓存；`data` 须可 JSON 序列化（否则 `ValueError`），不带 `data` 保持原行为。顺序/并行/混血三路径均支持；CLI `approve` 新增 `--data JSON` / `--data-file FILE`（互斥）/ `--source`（坏 JSON 返回 2 且不改状态）。回归断言并入 `test_runtime.py::test_runner_human_in_the_loop`、`test_control_cli.py::test_cli_inspect_approve_events_trim_compact`、`test_task_timeout_sequential_and_parallel` 与 `test_task_timeout_hybrid_cancels_inflight_jobs`（测试函数数仍 121）。
 - **预算失败粘性**：`Runner.run()` 在调度前先检查已累计的 `tokens`/`cost_si`；已超预算时直接 `failed`，不再重扫跳过全部步骤后误标 `done`。同一预算重跑仍失败；新建 Runner 提高预算后可恢复。覆盖顺序与并行模式（`tests/test_control_cli.py` 现有预算测试扩展）。
 - **`Runner.approve()` 并发/过期状态**：改为获取 workdir 单写者锁并重读磁盘状态后再判断/写入；避免在 waiting 之前构造的 Runner 使用旧 state 静默返回 False，或与其他写者竞争覆盖状态。回归断言并入 `test_runtime.py::test_runner_human_in_the_loop`（含 workdir 被占用时抛 `RuntimeError`、释放后可批准）。
 - **`state.json` 汇总字段**：`RunStore.save()` 在 `key_scheme=2` 时把 `tokens`/`cost_si` 从步骤重新汇总后写入，修复任务级字段长期为 0/旧值的问题。
