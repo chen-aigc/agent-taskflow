@@ -1,15 +1,23 @@
-// taskflow 参考 CUDA C++ native worker（nvcc 编译；常驻 daemon 协议，与 gpu_worker_cupy/torch.py 相同）。
+// taskflow reference CUDA C++ native worker (built with nvcc; resident daemon protocol,
+// same as gpu_worker_cupy/torch.py).
 //
-// 用法：
-//   nvcc -O2 -std=c++17 -arch=sm_86 -o cuda_worker cuda_worker.cu
+// Usage:
+//   nvcc -O2 -std=c++17 -arch=sm_86 -o cuda_worker cuda_worker.cu      (Linux/Docker)
+//   nvcc -O2 -std=c++17 -arch=sm_86 -o cuda_worker.exe cuda_worker.cu  (Windows, from vcvars64)
 //   cuda_worker --daemon
-// 启动（GPU 初始化 + 最小 kernel 预热成功）后打印 {"op":"ready"}；读 stdin JSON Lines：
+// After GPU init + minimal warmup kernel succeed, prints {"op":"ready"}; reads stdin JSON Lines:
 //   {"op":"run","id":"<id>","spec":{"mode":"sum_sq","n":N}}
-//   回 {"op":"result","id":"<id>","ok":true,"data":{"mode":"sum_sq","n":N,"sum":<u64>,"device":"<GPU>","backend":"cuda-cpp"}}
-//   或 {"op":"result","id":"<id>","ok":false,"error":"..."}；{"op":"shutdown"} 退出。
-// 约束：仅支持 daemon；n ∈ [1, 2_000_000]；结果确定（整数平方和 int64/u64，不含耗时/PID/随机数）。
-// 注册示例：register_job_kind("cuda_sum_sq", normalize, worker=[cuda_worker, "--daemon"],
+//   replies {"op":"result","id":"<id>","ok":true,"data":{"mode":"sum_sq","n":N,"sum":<u64>,"device":"<GPU>","backend":"cuda-cpp"}}
+//   or {"op":"result","id":"<id>","ok":false,"error":"..."}; {"op":"shutdown"} exits.
+// Constraints: daemon only; n in [1, 2_000_000]; deterministic result (sum of squares as int64/u64,
+// no elapsed time / PID / randomness).
+// Registration example: register_job_kind("cuda_sum_sq", normalize, worker=[cuda_worker, "--daemon"],
 //             mode="daemon", env={"CUDA_VISIBLE_DEVICES": "0"}, startup_timeout_ms=30000)
+//
+// NOTE: this file is intentionally ASCII-only. nvcc on Windows preprocesses source using the
+// active code page before the /utf-8 host compiler option; non-ASCII string literals can be
+// misparsed and fail with "missing closing quote". Keeping the file ASCII makes native MSVC
+// and Linux GCC builds behave identically.
 #include <cuda_runtime.h>
 
 #include <cerrno>
@@ -24,7 +32,8 @@ namespace {
 
 const long long kMaxN = 2000000;
 
-// 每线程算 i*i 并原子累加到 64 位结果；n <= 2e6 时结果最大约 2.67e18 < 2^63-1，不溢出。
+// Each thread computes i*i and atomically accumulates into a 64-bit result.
+// For n <= 2e6 the maximum sum is about 2.67e18 < 2^63-1, so it does not overflow.
 __global__ void sum_sq_kernel(unsigned long long n, unsigned long long* out) {
     unsigned long long i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -39,7 +48,7 @@ int cuda_fail(cudaError_t err, const char* what, std::string& msg) {
 
 bool gpu_sum_sq(long long n, unsigned long long& sum_out, std::string& device_out, std::string& err) {
     if (n < 1 || n > kMaxN) {
-        err = "n 超出 [1, 2000000]";
+        err = "n out of range [1, 2000000]";
         return false;
     }
     int count = 0;
@@ -49,7 +58,7 @@ bool gpu_sum_sq(long long n, unsigned long long& sum_out, std::string& device_ou
         return false;
     }
     if (count < 1) {
-        err = "没有可用的 CUDA GPU";
+        err = "no CUDA GPU available";
         return false;
     }
     e = cudaSetDevice(0);
@@ -109,13 +118,13 @@ bool gpu_warmup(std::string& device_out, std::string& err) {
     unsigned long long value = 0;
     if (!gpu_sum_sq(4, value, device_out, err)) return false;
     if (value != 14ULL) {
-        err = "GPU 预热结果异常（期望 14）";
+        err = "GPU warmup result unexpected (expected 14)";
         return false;
     }
     return true;
 }
 
-// ---------------- 轻量 JSON 字段提取（仅常驻协议的扁平 spec / 字符串 id） ----------------
+// ---------------- Minimal JSON field extraction (flat spec / string id only) ----------------
 bool json_string(const std::string& line, const char* key, std::string& out) {
     const std::string pat = std::string("\"") + key + "\"";
     size_t pos = line.find(pat);
@@ -128,7 +137,7 @@ bool json_string(const std::string& line, const char* key, std::string& out) {
     ++pos;
     out.clear();
     while (pos < line.size() && line[pos] != '"') {
-        if (line[pos] == '\\' && pos + 1 < line.size()) ++pos;  // 简单反转义（id 实际为安全字符）
+        if (line[pos] == '\\' && pos + 1 < line.size()) ++pos;  // simple unescape (ids are safe chars)
         out.push_back(line[pos++]);
     }
     return pos < line.size();
@@ -160,12 +169,12 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--daemon") == 0) daemon = true;
     }
     if (!daemon) {
-        std::fprintf(stderr, "cuda_worker 只支持 --daemon（由 register_job_kind(mode='daemon') 拉起）\n");
+        std::fprintf(stderr, "cuda_worker only supports --daemon (started by register_job_kind(mode='daemon'))\n");
         return 2;
     }
     std::string device, err;
     if (!gpu_warmup(device, err)) {
-        std::fprintf(stderr, "CUDA 初始化失败：%s\n", err.c_str());
+        std::fprintf(stderr, "CUDA initialization failed: %s\n", err.c_str());
         return 2;
     }
     std::printf("{\"op\":\"ready\"}\n");
@@ -189,7 +198,7 @@ int main(int argc, char** argv) {
         }
         std::string mode;
         if (!json_string(line, "mode", mode) || mode != "sum_sq") {
-            const std::string bad = mode.empty() ? "bad mode" : ("未知 mode: " + mode);
+            const std::string bad = mode.empty() ? "bad mode" : ("unknown mode: " + mode);
             std::printf("{\"op\":\"result\",\"id\":\"%s\",\"ok\":false,\"error\":\"%s\"}\n", id.c_str(), bad.c_str());
             std::fflush(stdout);
             continue;

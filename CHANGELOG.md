@@ -4,6 +4,7 @@
 
 ## v0.16.0（2027-01-01）
 
+- **Windows 原生 CUDA 补验（2027-01-02，v0.16.0 发布后补）**：安装 VS Build Tools 2022（MSVC 14.44.35207 / Windows SDK 10.0.26100.0）与 CUDA Toolkit 12.8.1（nvcc 12.8.93），在 Windows 原生工具链编译 `hybrid/cpp/cuda_worker.cu` → `hybrid/bin/cuda_worker.exe`；直接协议 n=1000000/1000001 sum 正确、坏 mode 后复用、shutdown rc=0；`examples/cuda_worker_demo.py` Go 池 **0.323s** / Python 保底 **0.187s**，幂等复跑提交 0，`backend=cuda-cpp`、`device=NVIDIA GeForce RTX 3060 Laptop GPU`。`cuda_worker.cu` 改为纯 ASCII 源（nvcc Windows 前端按活动代码页预处理，非 ASCII 字符串导致 `missing closing quote`；错误文案改为英文，协议字段不变）。`docs/gpu_verification.md` §3.4 与 `docs/verification.md` 已更新（Windows 原生 nvcc/MSVC 不再列为未验证项）。
 - **CLI 审批 webhook（P3 收尾）**：`python -m taskflow approve/reject` 新增 `--notify-url` / `--notify-timeout`：审批/拒绝落盘后 POST JSON（`event=approve|rejected`、`task`、`step`、`note`、`by`、`override` 等）；webhook 失败只在 stderr 警告，不改变退出码与已落盘状态；非法 URL/超时在修改状态前返回 2。复用 Runner 的 `_post_webhook`。回归断言并入 `test_control_cli.py::test_cli_inspect_approve_events_trim_compact`（本地 HTTP server 实收 approve/rejected、非法 URL 返回 2 且状态不变、不可达 URL 仅警告；测试函数数仍 121）。
 - **版本发布**：版本号 bump 至 `0.16.0`，README/文档适用版本、架构图 footer 与 CHANGELOG 段名同步；本版本汇总 P0/P1/P2/P3 全部增量（见下）。
 - **Python 进程级硬取消/硬超时（P3-1）**：`Step(..., process=True)` 把普通 Python 步骤放入独立子进程执行（`python -m taskflow.runner <in.pkl> <out.pkl>`）：`fn` 与 payload 须可 pickle（模块级函数，避免闭包/lambda/`__main__` 函数）；`Step.timeout` 到点、任务级 deadline、`.cancel` 请求或 Runner 收尾都会杀掉子进程树（复用进程组/taskkill 回收）；支持返回 `StepResult`/普通值/`WAITING`，异常类型尽量保留（未知类型为 `RuntimeError`）；`fallback` 仍在主进程软超时执行；不能与 `job`/`fanout`/`subflow` 同用。回归断言并入 `test_runtime.py::test_runner_runs_steps_in_order`（成功结果/成本/来源、超时杀子进程 PID 校验、外部 `.cancel` 硬取消、WAITING 审批、参数与不可 pickle 失败；测试函数数仍 121）。
@@ -47,7 +48,7 @@
 - **文档**：`gpu_verification.md` 增加 CUDA C++ 章节；`verification.md` 更新 ASan/UBSan 与 CUDA C++ 结果；README / design / hybrid / performance / security / 两张架构图同步到 v0.15.0。
 - **技术文档重组**：新增 `docs/README.md`、`architecture.md`、`state-and-recovery.md`、`worker-protocol.md`、`api-reference.md`、`development.md`；README 精简为技术入口（安装、最小示例、执行模型、持久化目录、边界、文档索引），对比/背景内容保留在 `design.md` 等专题文档中。
 - **CI / 发布**：v0.15.0 run `52947106947` 三平台全绿；`agent_taskflow-0.15.0-py3-none-any.whl`（73,173 字节）在全新 venv 安装后运行、CLI、inspect 均通过。
-- **仍未做**：24 小时长稳；macOS 本地运行（CI 覆盖）；GPU 显存/多卡配额调度；Windows 原生 nvcc/MSVC 未安装（CUDA C++ 已用 Docker Linux nvcc 验证）。
+- **仍未做**：24 小时长稳；macOS 本地运行（CI 覆盖）；GPU 显存/多卡配额调度；Windows 原生 nvcc/MSVC 未安装（CUDA C++ 已用 Docker Linux nvcc 验证；v0.16.0 后已于 2027-01-02 补验，见上方条目）。
 
 ## v0.14.0（2026-12-31）PyTorch CUDA 真机验证 + 全量验证报告
 

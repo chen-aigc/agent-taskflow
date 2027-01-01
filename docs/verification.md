@@ -1,6 +1,6 @@
 # 全量验证报告（v0.15.0）
 
-> 日期：2026-12-31（2027-01-01 补充 20+2 分钟浸泡与 `state.json` ENOSPC 注入） · 范围：**本机所有能够执行的自动化测试、示例、CLI、安装包、基准、压力、故障注入与 GPU 真机验证**，以及通过 Docker Desktop（Linux 容器、GPU 透传）补齐的 **ASan/UBSan** 与 **CUDA C++（nvcc）** 验证。仍无法执行的项目在文末单独列出，不做「已验证」声明。
+> 日期：2026-12-31（2027-01-01 补充 20+2 分钟浸泡与 `state.json` ENOSPC 注入；2027-01-02 补充 Windows 原生 CUDA 编译/真机验证） · 范围：**本机所有能够执行的自动化测试、示例、CLI、安装包、基准、压力、故障注入与 GPU 真机验证**，以及通过 Docker Desktop（Linux 容器、GPU 透传）补齐的 **ASan/UBSan** 与 **CUDA C++（nvcc）** 验证。仍无法执行的项目在文末单独列出，不做「已验证」声明。
 >
 > 环境：
 > - Windows 11、16 核 CPU、Python 3.12.10、Go 1.23.4、MSYS2 g++ 16.2、NVIDIA RTX 3060 Laptop GPU（6GB）、驱动 616.56（CUDA UMD 13.4）。
@@ -79,6 +79,7 @@
 - **PyTorch 2.9.1+cu126**：`cuda_available=True`，RTX 3060；同样两个计算值一致；Go 池 2.259s / Python 保底 2.238s；幂等复跑 0 提交。
 - **CUDA C++ worker**（nvcc 12.4.131 / g++-13，Docker Linux，RTX 3060 透传）：`hybrid/cpp/cuda_worker.cu` → `cuda_worker`；直接协议结果正确；`examples/cuda_worker_demo.py` Python 保底 0.546s / Go 池 0.492s，两个 sum 正确、`backend=cuda-cpp`、`device=NVIDIA GeForce RTX 3060 Laptop GPU`、`source=native:cuda_sum_sq`、幂等复跑 0 提交。
 - **GPU 测试 5 条**：CuPy worker 协议（含 n=2,000,000、业务错误后复用）+ CuPy/PyTorch 各自的 Go 池与 Python 保底端到端；GPU venv 全量 120 passed + 1 skipped。CUDA C++ worker 通过示例脚本手动/容器验证，未加入 pytest 自动用例（需要 nvcc + GPU）。
+- **Windows 原生 CUDA（2027-01-02 补验）**：VS Build Tools 2022 17.14.47（MSVC 14.44.35207）+ Windows SDK 10.0.26100.0 + CUDA Toolkit 12.8.1（nvcc 12.8.93）原生编译 `hybrid/cpp/cuda_worker.cu` → `hybrid/bin/cuda_worker.exe`（427,520 字节）；直接协议 n=1000000/1000001 sum 正确、坏 mode 后复用、shutdown rc=0；`examples/cuda_worker_demo.py` Go 池 0.323s / Python 保底 0.187s，幂等复跑提交 0，`backend=cuda-cpp`、`device=NVIDIA GeForce RTX 3060 Laptop GPU`。
 
 ## 5. CI（Linux / Windows / macOS）
 
@@ -88,13 +89,12 @@
 
 ## 6. 仍无法验证 / 未做的项（如实）
 
-1. **Windows 原生 nvcc/MSVC CUDA 编译**：Windows 侧仍没有 CUDA Toolkit/MSVC；CUDA C++ worker 的编译与运行是在 Docker Linux 容器（nvcc 12.4.131）中完成，GPU 通过 Docker Desktop 透传到 RTX 3060。**CUDA C++ 路径本身已验证**，只是不在 Windows 原生工具链上编译。
-2. **本机 Windows 原生 ASan/UBSan**：MSYS g++ 16.2 缺 `libasan`/`libubsan`；已用 Docker Linux g++ 14.2 完成（236 例 bad=0）。
-3. **24 小时长稳**：未跑 24h；当前代码已跑 2+2 分钟、20+2 分钟浸泡与 P2 特性综合浸泡（2027-01-01：20 分钟主浸泡 12,211 周期 / 245,916 步 / 0 失败，6/6 kill Go 恢复；P2 soak 3 分钟 1,241 周期 / 6,535 步 / 0 失败，自动回退 82/82；2 分钟 chaos 复跑 875 周期 / 17,413 步 / 0 失败，自动回退 29/29），另有 v0.12.0 的 12+2 分钟结果保留。断电、真实磁盘满、真实权限错误的长跑故障注入仍未做（已用 monkeypatch 注入 ENOSPC 验证 state.json 与 state.json.bak 写失败恢复）。
-4. **Linux / macOS 本地运行**：本机为 Windows；Linux 容器用于 ASan/UBSan 与 CUDA C++ 验证，完整 Linux/macOS 测试矩阵由 GitHub Actions CI 覆盖（最新 run 见上）。
-5. **GPU 显存/多卡配额调度**：未实现，也不在本次验证范围；taskflow 只注入 `CUDA_VISIBLE_DEVICES` 并做进程级并发、超时、输出上限与进程树回收。
-6. **CI 中没有 GPU/nvcc**：5 条 Python GPU 用例在 CI 自动 skip；CUDA C++ worker 不在普通 CI 运行；真机结果来自本机 RTX 3060 + Docker GPU 透传实测。
+1. **本机 Windows 原生 ASan/UBSan**：MSYS g++ 16.2 缺 `libasan`/`libubsan`；已用 Docker Linux g++ 14.2 完成（236 例 bad=0）。
+2. **24 小时长稳**：未跑 24h；当前代码已跑 2+2 分钟、20+2 分钟浸泡与 P2 特性综合浸泡（2027-01-01：20 分钟主浸泡 12,211 周期 / 245,916 步 / 0 失败，6/6 kill Go 恢复；P2 soak 3 分钟 1,241 周期 / 6,535 步 / 0 失败，自动回退 82/82；2 分钟 chaos 复跑 875 周期 / 17,413 步 / 0 失败，自动回退 29/29），另有 v0.12.0 的 12+2 分钟结果保留。断电、真实磁盘满、真实权限错误的长跑故障注入仍未做（已用 monkeypatch 注入 ENOSPC 验证 state.json 与 state.json.bak 写失败恢复）。
+3. **Linux / macOS 本地运行**：本机为 Windows；Linux 容器用于 ASan/UBSan 与 CUDA C++ 验证，完整 Linux/macOS 测试矩阵由 GitHub Actions CI 覆盖（最新 run 见上）。
+4. **GPU 显存/多卡配额调度**：未实现，也不在本次验证范围；taskflow 只注入 `CUDA_VISIBLE_DEVICES` 并做进程级并发、超时、输出上限与进程树回收。
+5. **CI 中没有 GPU/nvcc**：5 条 Python GPU 用例在 CI 自动 skip；CUDA C++ worker 不在普通 CI 运行；真机结果来自本机 RTX 3060（Windows 原生 CUDA 12.8 + Docker GPU 透传）实测。
 
 ## 7. 一句话结论
 
-本机可执行的自动化测试、示例、CLI、wheel 安装、Go/C++ 检查、基准、压力、故障注入、浸泡，以及 **CuPy、PyTorch CUDA、CUDA C++（nvcc）三个 GPU 后端和 ASan/UBSan** 都已实际运行并通过。剩下未做的只有：24 小时长稳、macOS 本地运行（CI 覆盖）、GPU 显存/多卡配额（未实现），以及 Windows 原生 nvcc/MSVC 编译（CUDA C++ 已用 Docker Linux nvcc 验证）。
+本机可执行的自动化测试、示例、CLI、wheel 安装、Go/C++ 检查、基准、压力、故障注入、浸泡，以及 **CuPy、PyTorch CUDA、CUDA C++（nvcc，Docker Linux 与 Windows 原生 nvcc/MSVC 双工具链）三个 GPU 后端和 ASan/UBSan** 都已实际运行并通过。剩下未做的只有：24 小时长稳、macOS 本地运行（CI 覆盖）与 GPU 显存/多卡配额（未实现）。
