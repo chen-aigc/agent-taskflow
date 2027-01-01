@@ -158,7 +158,8 @@ waiting 必须先 approve() 再 run()；未批准直接 run() 返回 waiting（s
 |---|---|
 | `Runner(task_timeout=秒)` / `run(timeout=秒)` | 到 deadline 后停止提交新步骤；取消在途 job（`scheduler.cancel(job_id)`）；结束状态 `failed`，`error="任务超时（Ns）"`；`run(timeout=)` 覆盖构造参数；同一 scheduler 之后仍可复用 |
 | `token_budget` / `cost_budget_si` | `run()` 开始前与每步落盘后都检查累计值；超限即 `failed`（`成本超预算：...`）并停止提交新步骤；不追溯取消在途步骤。预算失败具有粘性：同一预算再次 `run()` 仍直接 failed，不会把已超限任务跳过步骤后标成 done；只有新建 Runner 提高预算才可继续 |
-| `on_event=fn` | `fn(name, fields)` 同步调用；事件同时追加到 `events.jsonl`；回调异常被吞并写入 trace `event_callback_error`，不影响任务 |
+| `on_event=fn` / `on_event_async` | `fn(name, fields)` 默认同步调用；`on_event_async=True` 时 `run()` 内后台线程按序派发（不阻塞调度），结束/关闭前排队并排空，`run()` 外事件回退同步；事件同时追加到 `events.jsonl`；回调异常被吞并写入 trace `event_callback_error`，不影响任务 |
+| `events_max` / `trace_max_rows` | `events_max=N`：每累计 N 条新事件自动裁剪 `events.jsonl` 到最近 N 条（两次裁剪间最多约 2×）；`trace_max_rows=N`：内存 `trace.rows` 只保留最近 N 条（文件仍完整） |
 | `Step(timeout=秒)` | Python：软超时（抛 `TimeoutError`，后台线程可能继续运行）；job：传 `timeout_ms`，调度器硬超时/杀进程树 |
 | 并行任务超时 | 在跑 Python 线程软放弃（`shutdown(wait=False, cancel_futures=True)`）；顺序模式只在步骤之间检查 deadline |
 | 取消语义 | job 取消后结果 `已取消`；daemon worker 被取消时丢弃并后续重起；Python 步骤无法强杀 |
@@ -198,6 +199,6 @@ waiting 必须先 approve() 再 run()；未批准直接 run() 返回 waiting（s
 - **`Step.job` + `register_job_kind`**：接入任意可执行 worker；`normalize` 必须校验白名单字段，防止不可信输入进入 `argv` 或常驻请求。
 - **`scheduler` 注入**：`GoScheduler` / `PyScheduler` 均实现 `workers`、`submit`、`get_event`、`cancel`、`close`，Runner 只依赖该协议。
 - **缓存/轨迹路径**：`cache_dir` 是 JSONL 缓存文件路径（不是目录）；`trace_path` 是可选轨迹文件路径；两者不影响核心状态格式。
-- **事件消费**：`on_event` 与 `events.jsonl` 可用于外部监控/通知；回调同步执行，耗时操作不要在回调里阻塞。
+- **事件消费**：`on_event` 与 `events.jsonl` 可用于外部监控/通知；默认同步回调（耗时操作不要在回调里阻塞）；可设 `on_event_async=True` 让 `run()` 内回调异步入队派发（结束前排空），并用 `events_max`/`trace_max_rows` 控制事件与内存轨迹的保留上限。
 
 更细的 worker 报文与约束见 [worker-protocol.md](worker-protocol.md)；存储 schema 见 [state-and-recovery.md](state-and-recovery.md)。

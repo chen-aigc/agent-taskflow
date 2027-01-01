@@ -182,8 +182,8 @@ steps = [Step("g", None, needs=[], timeout=120, retries=2,
 | 每步超时 | `Step(timeout=秒)` → `spec.timeout_ms` 覆盖调度器 `job_timeout_ms`：内置 `primes/hash` 检查 context、`sleep` 到点取消；native 到点杀进程树；错误如 `primes 超时（40ms）`/`native 超时（150ms）`。Python 步骤是软超时（daemon 线程无法强杀） |
 | 任务级超时/取消 | `Runner(task_timeout=秒)` / `r.run(timeout=秒)`：到点停止提交新步骤 + 调 `scheduler.cancel(job_id)`（Go 协议 `cancel` / PyScheduler 取消事件）：内置算子协作检查、oneshot 杀进程树、daemon 取消当前 job 并丢弃 worker（后续重起）；结果 `已取消`；并行/混血在跑 Python 线程软放弃（`ThreadPoolExecutor.shutdown(wait=False, cancel_futures=True)`）；顺序模式在步骤间检查；任务 `failed`，error=`任务超时（Ns）`；同一调度器之后仍可用 |
 | 成本预算 | `Runner(token_budget=..., cost_budget_si=...)`：run 开始前与步骤落盘后累计超限 → `failed`（`成本超预算：tokens X > Y` / `cost_si X > Y`），不再提交新步骤（在途不追溯取消）；预算失败粘性，同预算重跑仍 failed，提高预算后新建 Runner 可恢复；未超限正常 done |
-| 事件回调 | `Runner(on_event=fn)`：`fn(name, fields)` 同步收到 run_start/step_ok/wait/done/failed 等（与 events.jsonl 同名字段）；回调抛异常被吞并写 trace（`event_callback_error`），不影响任务 |
-| 运维 CLI | `python -m taskflow inspect [--json] / approve --note / events --tail --follow / trim-events --keep / compact`；只读写 workdir 文件，不执行步骤；approve/trim/compact 持单写者锁（占用时退出码 3），非 waiting 的 approve 退出码 1，错误目录退出码 2 |
+| 事件回调 | `Runner(on_event=fn)`：`fn(name, fields)` 收到 run_start/step_ok/wait/done/failed 等（与 events.jsonl 同名字段）；默认同步，`on_event_async=True` 在 run() 内后台线程按序派发并在结束前排空；回调抛异常被吞并写 trace（`event_callback_error`），不影响任务；`events_max` 自动裁剪事件、`trace_max_rows` 限制内存轨迹 |
+| 运维 CLI | `python -m taskflow inspect [--json] / approve --note / cancel --note / list / events --tail --follow / trim-events --keep / compact`；只读写 workdir 文件，不执行步骤；approve/trim/compact 持单写者锁（占用时退出码 3）；cancel 对运行中写 .cancel、waiting 直接 failed、非运行/等待返回 1；非 waiting 的 approve 退出码 1，错误目录退出码 2 |
 | WAITING / approve | job 作业不返回 WAITING；Python 步骤 WAITING 时批准前不提交依赖它的作业；`approve()` 后已完成跳过、只补跑等待/未跑步骤 |
 | 缓存 | `Step(cache=True)` + `Runner(cache_dir=...)`：按 key 跨 workdir 命中；命中 `tokens=0, source="cache"`；fallback 不缓存；key 含 `native_identity`（换 worker 版本缓存失效） |
 | 结果来源 | 内置 Go `hybrid:primes|hash|sleep`；内置 Python `python:primes|hash|sleep`；自定义 native worker `native:<kind>` |
@@ -343,7 +343,7 @@ hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有
 src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 304 行）
 src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 318 行）
 src/taskflow/py_scheduler.py      PyScheduler（约 738 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
-src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event（约 1,415 行）
+src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event（约 1,478 行）
 src/taskflow/state.py             状态/journal + journal 兜底恢复（约 527 行）
 src/taskflow/cli.py               运维 CLI（约 370 行；inspect/approve/cancel/list/events/trim-events/compact）
 src/taskflow/__main__.py          `python -m taskflow` 入口（8 行）

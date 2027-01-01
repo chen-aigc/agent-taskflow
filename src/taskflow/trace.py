@@ -15,8 +15,11 @@ from pathlib import Path
 class Trace:
     """JSONL 轨迹；同时提供内存汇总，方便直接打印。"""
 
-    def __init__(self, path=None):
+    def __init__(self, path=None, max_rows=None):
+        if max_rows is not None and (isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1):
+            raise ValueError("max_rows 必须是正整数或 None：%r" % (max_rows,))
         self.path = Path(path) if path else None
+        self.max_rows = max_rows
         self.rows = []
         self._fh = None
         self._lock = threading.Lock()      # 并行模式下多个 worker 会同时 log（retry/fallback）
@@ -26,6 +29,8 @@ class Trace:
         row = {"ts": round(time.time(), 3), "event": event, **fields}
         with self._lock:
             self.rows.append(row)
+            if self.max_rows is not None and len(self.rows) > self.max_rows:
+                del self.rows[:len(self.rows) - self.max_rows]   # 只保留最近 max_rows 条（内存有界）
             if self.path is not None:
                 if self._fh is None:
                     self.path.parent.mkdir(parents=True, exist_ok=True)

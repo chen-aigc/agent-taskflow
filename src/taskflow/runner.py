@@ -16,6 +16,7 @@
 """
 import hashlib
 import json
+import queue
 import random
 import threading
 import time
@@ -217,7 +218,8 @@ class Runner:
     def __init__(self, steps, workdir, task_id="task", cache_dir=None, trace_path=None,
                  context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0,
                  max_workers=None, scheduler=None, on_event=None, cost_budget_si=None,
-                 token_budget=None, task_timeout=None):
+                 token_budget=None, task_timeout=None, events_max=None,
+                 trace_max_rows=None, on_event_async=False):
         self.steps = list(steps)
         seen = set()
         for s in self.steps:
@@ -254,6 +256,15 @@ class Runner:
         if on_event is not None and not callable(on_event):
             raise ValueError("on_event 必须是可调用对象或 None：%r" % (on_event,))
         self._on_event = on_event
+        if not isinstance(on_event_async, bool):
+            raise ValueError("on_event_async 必须是 bool：%r" % (on_event_async,))
+        if events_max is not None and (isinstance(events_max, bool) or not isinstance(events_max, int) or events_max < 1):
+            raise ValueError("events_max 必须是正整数或 None：%r" % (events_max,))
+        self.events_max = events_max
+        self._events_since_trim = 0
+        self._on_event_async = on_event_async
+        self._event_queue = None
+        self._event_thread = None
         for _name, _val in (("cost_budget_si", cost_budget_si), ("token_budget", token_budget)):
             if _val is not None and (isinstance(_val, bool) or not isinstance(_val, int) or _val < 0):
                 raise ValueError("%s 必须是非负整数或 None：%r" % (_name, _val))
@@ -275,7 +286,7 @@ class Runner:
             self.max_workers = int(max_workers)
         if self.max_workers < 1:
             raise ValueError("max_workers 必须 ≥ 1")
-        self.trace = Trace(trace_path)
+        self.trace = Trace(trace_path, max_rows=trace_max_rows)
         self.context = dict(context or {})
         try:
             json.dumps(self.context, ensure_ascii=False).encode("utf-8")
@@ -297,6 +308,7 @@ class Runner:
         self._run_timeout_value = eff
         self.store.acquire_lock(self.lock_timeout)
         try:
+            self._start_event_worker()
             # 取消请求只对本次运行有效：拿到锁后清掉之前残留的 .cancel（运行中 CLI
             # 持锁期间写入的请求发生在清除之后，不会被误清）。
             self.store.clear_cancel()
@@ -340,17 +352,67 @@ class Runner:
 
     # ---------------- 运行级控制（事件回调 / 预算 / 任务超时） ----------------
     def _emit(self, name, **fields):
-        """追加 events.jsonl 并同步调用 on_event；回调异常只写 trace，不影响调度。"""
+        """追加 events.jsonl 并派发 on_event（同步或异步）；events_max 触发自动裁剪；回调异常只写 trace。"""
         self.store.event(name, **fields)
-        cb = self._on_event
-        if cb is not None:
-            try:
-                cb(name, dict(fields))
-            except Exception as exc:  # noqa: BLE001  回调异常不影响任务
+        if self.events_max is not None:
+            self._events_since_trim += 1
+            if self._events_since_trim >= self.events_max:
                 try:
-                    self.trace.log("event_callback_error", event_name=name, error=str(exc)[:200])
-                except Exception:  # noqa: BLE001
-                    pass
+                    self.store.trim_events(keep_last=self.events_max)
+                except Exception as exc:  # noqa: BLE001  裁剪只是保留策略，失败不影响调度
+                    try:
+                        self.trace.log("events_trim_error", error=str(exc)[:200])
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._events_since_trim = 0
+        cb = self._on_event
+        if cb is None:
+            return
+        if self._event_queue is not None:
+            self._event_queue.put((name, dict(fields)))
+        else:
+            self._deliver_event(name, dict(fields))
+
+    def _deliver_event(self, name, fields):
+        """调用用户 on_event 回调；异常吞掉并写 trace（同步/异步共用）。"""
+        cb = self._on_event
+        if cb is None:
+            return
+        try:
+            cb(name, fields)
+        except Exception as exc:  # noqa: BLE001  回调异常不影响任务
+            try:
+                self.trace.log("event_callback_error", event_name=name, error=str(exc)[:200])
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _event_worker(self):
+        """异步 on_event 派发线程：按入队顺序调用回调，收到 None 哨兵退出。"""
+        q = self._event_queue
+        while True:
+            item = q.get()
+            if item is None:
+                return
+            self._deliver_event(item[0], item[1])
+
+    def _start_event_worker(self):
+        """run() 开始时按需启动异步事件派发线程（on_event_async=True 且 on_event 非空）。"""
+        if not self._on_event_async or self._on_event is None or self._event_thread is not None:
+            return
+        self._event_queue = queue.Queue()
+        self._event_thread = threading.Thread(target=self._event_worker, name="taskflow-event-cb", daemon=True)
+        self._event_thread.start()
+
+    def _stop_event_worker(self):
+        """排空并停止异步事件派发线程（幂等；run() 结束/失败时保证回调完成后再关句柄）。"""
+        q = self._event_queue
+        t = self._event_thread
+        if q is None or t is None:
+            return
+        q.put(None)
+        t.join()
+        self._event_queue = None
+        self._event_thread = None
 
     def _deadline_hit(self):
         """任务级 deadline 是否已到期（由 run()/run(timeout=) 设置）。"""
@@ -1398,6 +1460,7 @@ class Runner:
 
     def _close(self):
         """关闭 cache/trace/store 句柄并释放 workdir 锁（可重复调用；外部 scheduler 不关闭）。"""
+        self._stop_event_worker()
         if self.cache is not None:
             self.cache.close()
         self.trace.close()

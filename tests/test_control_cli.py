@@ -59,6 +59,45 @@ def test_on_event_callback_and_error_isolation(tmp_path):
     with pytest.raises(ValueError):
         Runner([], tmp_path / "w3", on_event="not-callable")
 
+    # 异步回调：慢回调不阻塞步骤调度；run() 返回前会排空，事件顺序不变
+    async_seen = []
+    step_times = []
+
+    def rec(p):
+        step_times.append(time.perf_counter())
+        return StepResult(data=1)
+
+    def slow_cb(name, fields):
+        async_seen.append(name)
+        if name == "step_ok":
+            time.sleep(0.4)
+
+    st3 = Runner([Step("a", rec), Step("b", rec)], tmp_path / "w_async", fsync=False,
+                 on_event=slow_cb, on_event_async=True).run()
+    assert st3.status == STATUS_DONE
+    assert len(step_times) == 2 and step_times[1] - step_times[0] < 0.25, "异步回调不应阻塞步骤调度"
+    assert "done" in async_seen and async_seen[-1] == "done"
+    # 异步回调异常仍被隔离并写 trace
+    atrace = tmp_path / "trace_async.jsonl"
+
+    def bad_async(name, fields):
+        raise RuntimeError("async boom")
+
+    st4 = Runner([Step("a", lambda p: StepResult(data=1))], tmp_path / "w_async_bad", fsync=False,
+                 on_event=bad_async, on_event_async=True, trace_path=str(atrace)).run()
+    assert st4.status == STATUS_DONE and "event_callback_error" in atrace.read_text(encoding="utf-8")
+    # events_max 自动裁剪：保留最近事件，done 不丢；两次裁剪间最多约 2× 上限
+    wd_ev = tmp_path / "w_events_max"
+    st5 = Runner([Step("s%d" % i, lambda p: StepResult(data=1)) for i in range(4)], wd_ev,
+                 fsync=False, events_max=3).run()
+    evs = RunStore(wd_ev).events()
+    assert st5.status == STATUS_DONE and 1 <= len(evs) <= 6 and evs[-1]["event"] == "done"
+    for bad in (0, -1, True, 1.5, "3"):
+        with pytest.raises(ValueError):
+            Runner([], tmp_path / "w_evbad", events_max=bad)
+    with pytest.raises(ValueError):
+        Runner([], tmp_path / "w_evbad", on_event_async="yes")
+
 
 # --------------------------------------------------------------------------
 # 2) 成本预算：tokens / cost_si；超预算即停止提交新步骤并 failed

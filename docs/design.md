@@ -119,7 +119,8 @@ Native worker       register_job_kind(name, normalize, argv|worker, mode, env, v
 worker 身份           version 或 worker 二进制 sha256 前 16 位进入 key（native_identity）；换 worker/version → 重跑/缓存失效；未设身份的自定义 kind 与内置 key 不变
 任务超时/取消          task_timeout / run(timeout=)；到点停止提交新步骤 + Go 协议 cancel 取消在途 job；并行/混血在跑 Python 线程软放弃；顺序模式步骤间检查；error=任务超时（Ns）；同一调度器可继续用
 成本预算              token_budget / cost_budget_si；run 开始前与步骤落盘后检查累计，超限 → failed（成本超预算：…），不再提交新步骤；在途 job 不追溯取消；预算失败粘性，同预算重跑仍 failed
-事件回调              on_event(name, fields) 同步回调；异常被吞并写 trace（event_callback_error）；不改变 task 结果
+事件回调              on_event(name, fields) 默认同步；on_event_async=True 在 run() 内后台线程按序派发（结束前排空）；异常被吞并写 trace（event_callback_error）；不改变 task 结果
+可观测性保留          events_max 自动裁剪 events.jsonl（每 N 条触发，最多约 2×）；trace_max_rows 限制内存 trace.rows 最近 N 条（文件仍完整）
 运维 CLI              inspect（只读）/ approve（持锁写批准；非 waiting 返回 1）/ cancel（运行中写 .cancel；waiting 直接 failed；未运行返回 1）/ list（只读扫描 runs 目录）/ events --tail/--follow / trim-events / compact；错误目录返回码 2
 故障恢复              state.json 损坏/删除 → 从 steps.jsonl 重放已完成步骤并按 key 跳过（不重复执行/扣费）；journal 坏行/半行/非法 UTF-8 跳过；写失败 fail-fast 抛 OSError；崩溃 worker 重起；kill Go 后新调度器续跑 native daemon 作业
 daemon 热池          ok=false 后复用；超时/坏 JSON/崩溃/洪泛丢弃重起；4 并发各占一个 worker；启动超时/坏 ready → 失败；进程树回收（Windows taskkill /T /F，POSIX 进程组）
@@ -137,7 +138,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 3,974 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 4,042 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
 
@@ -154,9 +155,9 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 · Python 保底（PyScheduler）：内置算子无子进程、协作 deadline 超时、受 GIL 限制（hash 10M×10 单作业 Go 0.164s vs Py 8.14s，4 并行 0.163s vs 32.9s）；native worker 以子进程执行、可并行
 · Step.version 是主动失效：不升 version 时改实现仍会命中旧结果/缓存；默认 key 与旧版一致
 · workdir 状态/审批/journal/缓存无签名：有写权限者可伪造 approval/结果/缓存，或预置硬链接写穿 journal；POSIX 删除 .lock 可绕过单写者锁（Linux CI 实测）；防护靠目录 ACL/私有 workdir
-· fsync=False 掉电可能丢尾部（进程被杀可恢复）；events 不自动裁剪（trim_events）；cache 默认无上限
+· fsync=False 掉电可能丢尾部（进程被杀可恢复）；events 默认不自动裁剪（可用 Runner(events_max=...) 或 trim_events）；cache 默认无上限
 · 故障恢复边界：`state.json` 丢失时从 journal 重放（task_id/status/waiting/审批状态等任务级字段以 Runner 参数/当前状态为准；fencing 依赖 key 匹配，改了 context/步骤定义会按新 key 重跑）；journal 被整体删除/损坏到无有效行时只能重跑；写失败（磁盘满/权限）fail-fast 抛 `OSError`，不保证自动重试；`RunStore.load()` 对无 journal 的坏 state 仍返回 None（上层重新开始）。
-· 大结果内联 journal/内存（GB 级存路径）；10 万步 RSS 约 162MB（含 trace.rows）；超大步骤名 >8MB 让 Go scanner 退出（fail-closed）
+· 大结果内联 journal/内存（GB 级存路径）；10 万步 RSS 约 162MB（含 trace.rows）；trace_max_rows 可限制内存轨迹；超大步骤名 >8MB 让 Go scanner 退出（fail-closed）
 · 仍可用的健壮性：job 字段白名单/范围校验/分发再校验、步骤名协议转义、畸形协议/非 JSON 结果/EOF fail-closed、坏 UTF-8 行跳过、孤立代理项拒绝
 ```
 
@@ -164,12 +165,12 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 
 ```
 src/taskflow/__init__.py             导出
-src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,415 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
+src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,478 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
 src/taskflow/cli.py                  运维 CLI（约 370 行；inspect/approve/cancel/list/events/trim-events/compact；非 UTF-8 代码页输出不崩）
 src/taskflow/__main__.py             `python -m taskflow` 入口（8 行）
 src/taskflow/state.py                TaskState / RunStore（state.json 原子写 + steps.jsonl journal + events；坏行跳过；state.json 损坏/缺失时从 journal 重放已完成步骤）
 src/taskflow/cache.py                Cache（上限/淘汰/墓碑/compact）
-src/taskflow/trace.py                Trace（JSONL）
+src/taskflow/trace.py                Trace（JSONL；max_rows 内存上限，约 66 行）
 src/taskflow/jobs.py                 内置 job 校验 + JobKind 注册表 / job_to_wire（约 304 行；oneshot/daemon、env、version/指纹、key 身份）
 src/taskflow/hybrid.py               GoScheduler / open_scheduler / 协议翻译（约 318 行；内置 primes/hash/sleep + native worker + cancel 协议）
 src/taskflow/py_scheduler.py         PyScheduler（约 738 行；纯 Python 保底：内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消 + 协作超时）

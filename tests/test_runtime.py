@@ -226,6 +226,23 @@ def test_cache_and_trace(tmp_path):
     assert s["steps"] == 1 and s["retries"] == 1 and s["cache_hits"] == 1
     t.close()
 
+    # Trace(max_rows) 只保留最近 rows（内存有界），文件仍完整
+    t2 = Trace(tmp_path / "t_cap.jsonl", max_rows=2)
+    for i in range(4):
+        t2.log("step_ok", step="s%d" % i)
+    assert [r["step"] for r in t2.rows] == ["s2", "s3"]
+    assert len((tmp_path / "t_cap.jsonl").read_text(encoding="utf-8").splitlines()) == 4
+    assert t2.summary()["events"] == 2
+    with pytest.raises(ValueError):
+        Trace(max_rows=0)
+    t2.close()
+    rcap = Runner([Step("a", lambda p: StepResult(data=1)), Step("b", lambda p: StepResult(data=2))],
+                  tmp_path / "w_trace_cap", trace_path=str(tmp_path / "rt.jsonl"), trace_max_rows=1,
+                  fsync=False)
+    assert rcap.run().status == STATUS_DONE and len(rcap.trace.rows) <= 1
+    with pytest.raises(ValueError):
+        Runner([], tmp_path / "w_tbad", trace_max_rows=0)
+
 
 # --------------------------------------------------------------------------
 # 2026-12-30 边界/缺陷回归：审批隔离、state 校验、缓存接通、输入契约

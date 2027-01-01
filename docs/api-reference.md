@@ -64,6 +64,7 @@ Runner(
     context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0,
     max_workers=None, scheduler=None, on_event=None,
     cost_budget_si=None, token_budget=None, task_timeout=None,
+    events_max=None, trace_max_rows=None, on_event_async=False,
 )
 ```
 
@@ -80,7 +81,10 @@ Runner(
 | `lock_timeout` | 获取 workdir 锁的最长等待秒数；0 立即失败 |
 | `max_workers` | 在途上限（Python + job）；`None` 时：有 job 步骤且传了 scheduler 用其 `workers`，否则 1 |
 | `scheduler` | `GoScheduler`/`PyScheduler` 或兼容对象；有 job 步骤且为 `None` 时自动创建 `PyScheduler` |
-| `on_event` | 可调用 `fn(name, fields)` 或 `None`；同步回调；异常被吞并写 trace |
+| `on_event` | 可调用 `fn(name, fields)` 或 `None`；异常被吞并写 trace；默认同步，`on_event_async=True` 时异步派发 |
+| `on_event_async` | bool，默认 `False`；`True` 时 `run()` 内回调在后台线程按序派发（不阻塞步骤调度），结束/关闭前排队并排空；`run()` 外（如 `approve`）回退同步 |
+| `events_max` | 正整数或 `None`（默认不自动裁剪）；每累计 `events_max` 条新事件自动把 `events.jsonl` 裁剪到最近 `events_max` 条（两次裁剪间最多约 2× 上限）；裁剪失败只写 trace `events_trim_error` |
+| `trace_max_rows` | 正整数或 `None`（默认不限制）；只保留内存 `trace.rows` 最近 N 条（文件仍完整；`summary()` 基于保留的 rows） |
 | `cost_budget_si` / `token_budget` | 非负整数或 `None`；`run()` 开始前与每步落盘后检查累计值，超限 → failed；已超限时同一预算重跑仍 failed（不执行步骤），新建 Runner 提高预算后可恢复 |
 | `task_timeout` | 正数秒或 `None`；任务级 deadline；`run(timeout=)` 可覆盖 |
 
@@ -195,12 +199,12 @@ Cache(path, max_entries=None)
 ### `Trace`
 
 ```python
-Trace(path=None)
+Trace(path=None, max_rows=None)
 ```
 
-- `log(event, **fields)`：追加内存行，有 path 时写 JSONL；线程安全。
-- `summary() -> dict`：events/steps/retries/fallbacks/cache_hits/waits/failures。
-- `close()`；属性 `rows`（内存列表）。
+- `log(event, **fields)`：追加内存行，有 path 时写 JSONL；线程安全。`max_rows` 非 None 时内存只保留最近 N 条（文件仍写全量）。
+- `summary() -> dict`：events/steps/retries/fallbacks/cache_hits/waits/failures（基于当前保留的 rows）。
+- `close()`；属性 `rows`（内存列表，受 `max_rows` 限制）。
 
 ## CLI
 
