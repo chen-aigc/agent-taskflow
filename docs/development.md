@@ -1,6 +1,6 @@
 # 开发、测试与发布
 
-适用版本：`0.15.x`。面向修改源码/测试/示例的贡献者；使用方请看 [api-reference.md](api-reference.md) 与 [worker-protocol.md](worker-protocol.md)。
+适用版本：`0.16.x`。面向修改源码/测试/示例的贡献者；使用方请看 [api-reference.md](api-reference.md) 与 [worker-protocol.md](worker-protocol.md)。
 
 ## 1. 环境
 

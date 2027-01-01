@@ -1,6 +1,6 @@
 # 通用并发执行：Go 池 + native worker（一次性 / 常驻热池）+ Python 保底
 
-> 2026-12-31 · 分支 `feat/hybrid-go-cpp`（基于 `feat/parallel-dag` v0.4.1，当前版本 v0.15.0）
+> 2026-12-31 · 基于旧特性分支 `feat/hybrid-go-cpp`（已并入 `main` 并清理；当前版本 v0.16.0）
 >
 > 分层：**Python 编排（行业无关）→ Go 并发池 / Python 保底（行业无关）→ 计算后端（可替换）**。
 > 计算后端 = 内置 `primes/hash/sleep`（Go 原生，轻量默认）+ 代码级注册的 native worker（C++ / CUDA / GPU / 任意可执行；一次性 argv 或常驻 daemon 热池）。
@@ -352,9 +352,9 @@ hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有
 src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 305 行）
 src/taskflow/hybrid.py            GoScheduler（submit/cancel/resize/get_event）/ open_scheduler / 协议翻译（约 335 行）
 src/taskflow/py_scheduler.py      PyScheduler（约 871 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消 + resize）
-src/taskflow/runner.py            Step(job/timeout/retry_*/version/process) + 调度 + native_identity + deadline/预算/on_event + Step.when + 审批人工覆盖 + 动态 fan-out + 子工作流 + 协议 v2 事件 + Go 崩溃回退 + 指标/通知（约 2,285 行）
+src/taskflow/runner.py            Step(job/timeout/retry_*/version/process) + 调度 + native_identity + deadline/预算/on_event + Step.when + 审批人工覆盖 + 动态 fan-out + 子工作流 + 协议 v2 事件 + Go 崩溃回退 + 指标/通知（约 2,290 行）
 src/taskflow/state.py             状态/journal + journal 兜底恢复 + state.json.bak（约 567 行）
-src/taskflow/cli.py               运维 CLI（约 781 行；inspect/metrics/approve（--data/--data-file）/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact）
+src/taskflow/cli.py               运维 CLI（约 829 行；inspect/metrics/approve（--data/--data-file/--notify-url）/reject（--notify-url）/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact）
 src/taskflow/__main__.py          `python -m taskflow` 入口（8 行）
 examples/hybrid_demo.py           Go 原生内置 job 演示
 examples/native_worker_demo.py    C++ worker 注册成 job kind（Go 池 / Python 保底）

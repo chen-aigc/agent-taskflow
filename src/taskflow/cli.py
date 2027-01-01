@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 
 from .cache import Cache
-from .runner import render_prometheus
+from .runner import _post_webhook, render_prometheus
 from .state import (
     STATUS_DONE, STATUS_FAILED, STATUS_PAUSED, STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING, RunStore,
 )
@@ -61,6 +61,35 @@ def _load_state(wd):
     finally:
         store.close()
     return st
+
+
+def _notify_config(args):
+    """校验 CLI webhook 参数；未配置返回 None，非法抛 ValueError（命令在改状态前调用）。"""
+    url = getattr(args, "notify_url", None)
+    if url is None:
+        return None
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        raise ValueError("--notify-url 必须是 http(s):// URL：%r" % (url,))
+    try:
+        timeout = float(args.notify_timeout)
+    except (TypeError, ValueError):
+        timeout = -1.0
+    if timeout <= 0:
+        raise ValueError("--notify-timeout 必须是正数（秒）：%r" % (args.notify_timeout,))
+    return url, timeout
+
+
+def _send_notify(cfg, event, fields):
+    """CLI 审批事件 webhook：POST JSON；失败只在 stderr 警告，不影响已落盘状态/退出码。"""
+    if cfg is None:
+        return
+    url, timeout = cfg
+    payload = {"event": event, "task": fields.get("task", "")}
+    payload.update(fields)
+    try:
+        _post_webhook(url, payload, timeout)
+    except Exception as exc:  # noqa: BLE001
+        print("警告：webhook 通知失败：%s" % str(exc)[:200], file=sys.stderr)
 
 
 def cmd_inspect(args):
@@ -187,6 +216,11 @@ def cmd_approve(args):
     except FileNotFoundError as exc:
         _err(str(exc))
         return 2
+    try:
+        notify_cfg = _notify_config(args)
+    except ValueError as exc:
+        _err(str(exc))
+        return 2
     override = None
     if args.data is not None and args.data_file is not None:
         _err("--data 与 --data-file 不能同时使用")
@@ -224,6 +258,9 @@ def cmd_approve(args):
         store.save(st)
         store.event("approve", task=st.task_id, step=step_name, note=args.note, by=args.by,
                     override=override is not None)
+        _send_notify(notify_cfg, "approve",
+                     {"task": st.task_id, "step": step_name, "note": args.note,
+                      "by": args.by, "override": override is not None})
         suffix = "（带人工修改数据，下一次 run() 不执行该步）" if override is not None else ""
         print("已批准步骤 %s（note=%r, by=%r）%s；用你的脚本再 run() 即可继续"
               % (step_name, args.note, args.by, suffix))
@@ -237,6 +274,11 @@ def cmd_reject(args):
     try:
         wd = _need_workdir(args.workdir)
     except FileNotFoundError as exc:
+        _err(str(exc))
+        return 2
+    try:
+        notify_cfg = _notify_config(args)
+    except ValueError as exc:
         _err(str(exc))
         return 2
     store = RunStore(wd)
@@ -262,6 +304,8 @@ def cmd_reject(args):
         store.save(st)
         store.event("rejected", task=st.task_id, step=step_name, note=args.note, by=args.by)
         store.event("failed", task=st.task_id, step=step_name, error=st.error)
+        _send_notify(notify_cfg, "rejected",
+                     {"task": st.task_id, "step": step_name, "note": args.note, "by": args.by})
         print("已拒绝步骤 %s（note=%r, by=%r）；可修改后重新 run() 再次进入等待" % (step_name, args.note, args.by))
         return 0
     finally:
@@ -711,11 +755,15 @@ def build_parser():
     p.add_argument("--data", default=None, help="人工修改后的步骤结果（JSON 字符串；恢复时不再执行该步）")
     p.add_argument("--data-file", default=None, help="从文件读取人工修改后的步骤结果 JSON")
     p.add_argument("--source", default="manual", help="人工覆盖结果的 source（默认 manual）")
+    p.add_argument("--notify-url", default=None, help="审批事件 webhook 通知 URL（http/https）")
+    p.add_argument("--notify-timeout", type=float, default=5.0, help="webhook 超时秒数（默认 5）")
     p.set_defaults(func=cmd_approve)
     p = sub.add_parser("reject", help="拒绝处于 waiting 的人工确认步骤（置 failed）")
     p.add_argument("workdir")
     p.add_argument("--note", default="", help="拒绝原因")
     p.add_argument("--by", default="", help="审批人标识（记录到事件/trace）")
+    p.add_argument("--notify-url", default=None, help="拒绝事件 webhook 通知 URL（http/https）")
+    p.add_argument("--notify-timeout", type=float, default=5.0, help="webhook 超时秒数（默认 5）")
     p.set_defaults(func=cmd_reject)
     p = sub.add_parser("cancel", help="取消运行中的任务（写取消请求）或直接取消 waiting 任务")
     p.add_argument("workdir")

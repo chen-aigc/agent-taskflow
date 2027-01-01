@@ -2,8 +2,10 @@
 
 本项目遵循「一个版本一个可验证主题」：每个版本都有对应测试、实测数据与边界说明；数字/复现方式见 `README.md`、`docs/performance.md`、`docs/security.md`。
 
-## 未发布（main 内核审查修复）
+## v0.16.0（2027-01-01）
 
+- **CLI 审批 webhook（P3 收尾）**：`python -m taskflow approve/reject` 新增 `--notify-url` / `--notify-timeout`：审批/拒绝落盘后 POST JSON（`event=approve|rejected`、`task`、`step`、`note`、`by`、`override` 等）；webhook 失败只在 stderr 警告，不改变退出码与已落盘状态；非法 URL/超时在修改状态前返回 2。复用 Runner 的 `_post_webhook`。回归断言并入 `test_control_cli.py::test_cli_inspect_approve_events_trim_compact`（本地 HTTP server 实收 approve/rejected、非法 URL 返回 2 且状态不变、不可达 URL 仅警告；测试函数数仍 121）。
+- **版本发布**：版本号 bump 至 `0.16.0`，README/文档适用版本、架构图 footer 与 CHANGELOG 段名同步；本版本汇总 P0/P1/P2/P3 全部增量（见下）。
 - **Python 进程级硬取消/硬超时（P3-1）**：`Step(..., process=True)` 把普通 Python 步骤放入独立子进程执行（`python -m taskflow.runner <in.pkl> <out.pkl>`）：`fn` 与 payload 须可 pickle（模块级函数，避免闭包/lambda/`__main__` 函数）；`Step.timeout` 到点、任务级 deadline、`.cancel` 请求或 Runner 收尾都会杀掉子进程树（复用进程组/taskkill 回收）；支持返回 `StepResult`/普通值/`WAITING`，异常类型尽量保留（未知类型为 `RuntimeError`）；`fallback` 仍在主进程软超时执行；不能与 `job`/`fanout`/`subflow` 同用。回归断言并入 `test_runtime.py::test_runner_runs_steps_in_order`（成功结果/成本/来源、超时杀子进程 PID 校验、外部 `.cancel` 硬取消、WAITING 审批、参数与不可 pickle 失败；测试函数数仍 121）。
 - **调度器动态扩缩容（P3-2）**：`GoScheduler.resize(n)` / `PyScheduler.resize(n)`（1..1024 整数；非法值抛 `ValueError`）：Go 侧新增 `{"op":"resize","workers":N}` 协议与共享 retire 通道，Py 侧通过队列 retire 令牌让空闲 worker 退出；扩容立即新增 worker，缩容让空闲 worker 退出，`workers`/`pong` 同步；`GoScheduler`/`PyScheduler`/`open_scheduler` 返回对象均支持 `resize`。回归断言并入 `test_daemon_native.py::test_daemon_worker_reuse_parallel_and_env`（Go/Python 双引擎：resize(4) 并行计时、resize(1) 串行计时、`ping` workers、非法参数；测试函数数仍 121）。
 - **文档与开源配套（P2 后续）**：新增 [docs/quickstart.md](docs/quickstart.md)（5 分钟上手：最小任务、幂等复跑、人工审批/修改结果、预算与缓存、CLI 指标）、[docs/recipes.md](docs/recipes.md)（LLM 多步、批量文件 fan-out、子流程+通知+指标、Go job 场景模板）、[README.en.md](README.en.md)（英文概览与快速开始）、[docs/compatibility.md](docs/compatibility.md)（版本号/公共 API/兼容与 Breaking 规则）、[CONTRIBUTING.md](CONTRIBUTING.md)、[SECURITY.md](SECURITY.md)、`.github/ISSUE_TEMPLATE/`（bug/功能模板）与 PR 模板；README 与 docs/README.md 增加上手与贡献入口，development.md 发布流程链接兼容性策略。仅文档与模板，无运行时改动。

@@ -1,6 +1,6 @@
 # taskflow 架构与执行模型
 
-适用版本：`0.15.x`。实现入口：[`src/taskflow/runner.py`](../src/taskflow/runner.py)、[`state.py`](../src/taskflow/state.py)、[`jobs.py`](../src/taskflow/jobs.py)、[`hybrid.py`](../src/taskflow/hybrid.py)、[`py_scheduler.py`](../src/taskflow/py_scheduler.py)。
+适用版本：`0.16.x`。实现入口：[`src/taskflow/runner.py`](../src/taskflow/runner.py)、[`state.py`](../src/taskflow/state.py)、[`jobs.py`](../src/taskflow/jobs.py)、[`hybrid.py`](../src/taskflow/hybrid.py)、[`py_scheduler.py`](../src/taskflow/py_scheduler.py)。
 
 本文描述单机、文件持久化版本的规范性行为。存储格式细节见 [state-and-recovery.md](state-and-recovery.md)，worker 契约见 [worker-protocol.md](worker-protocol.md)，API 签名见 [api-reference.md](api-reference.md)。
 

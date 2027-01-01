@@ -1,6 +1,6 @@
 # 状态、存储与恢复
 
-适用版本：`0.15.x`。实现：[`src/taskflow/state.py`](../src/taskflow/state.py)、[`cache.py`](../src/taskflow/cache.py)、[`trace.py`](../src/taskflow/trace.py)；调用方见 [`runner.py`](../src/taskflow/runner.py)。
+适用版本：`0.16.x`。实现：[`src/taskflow/state.py`](../src/taskflow/state.py)、[`cache.py`](../src/taskflow/cache.py)、[`trace.py`](../src/taskflow/trace.py)；调用方见 [`runner.py`](../src/taskflow/runner.py)。
 
 ## 1. workdir 目录布局
 

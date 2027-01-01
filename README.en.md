@@ -2,7 +2,7 @@
 
 A single-machine, file-persisted durable task runtime for Python. Define steps in Python; run them through a replaceable execution layer (Python functions, built-in Go jobs, or native C++/CUDA/GPU workers). The core uses only the Python standard library and needs no database, message queue, or web server.
 
-- Version: `0.15.x` (this checkout)
+- Version: `0.16.x` (this checkout)
 - Python: `>= 3.9`
 - License: MIT
 - Verification record: [docs/verification.md](docs/verification.md)
@@ -21,6 +21,7 @@ Ordinary scripts lose progress when they crash, rerun expensive calls after a re
 - **Replaceable executors**: Go scheduler with native built-in jobs; daemon worker pool with idle reaping, process-tree cleanup, streaming `progress` / `heartbeat` / `partial` events; automatic runtime fallback to the pure-Python scheduler if the Go process dies
 - **Runtime scaling**: `GoScheduler.resize(n)` / `PyScheduler.resize(n)` (1..1024) adjust worker count without restarting the scheduler
 - **Optional process isolation**: `Step(..., process=True)` runs a plain Python step in a child process so timeout / task deadline / `.cancel` kill the process tree; the callable must be picklable (module-level function)
+- **CLI approval webhook**: `approve`/`reject` accept `--notify-url` / `--notify-timeout` to POST approval events (failures only warn on stderr)
 - **Observability & notification**: events, trace, `metrics()`, Prometheus text export, CLI metrics, and webhook notifications for wait/approve/reject events
 - **Local-first cache**: JSONL action cache with TTL/LRU/FIFO/size limits and `cache-prune`
 

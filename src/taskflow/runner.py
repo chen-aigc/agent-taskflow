@@ -112,6 +112,18 @@ def render_prometheus(metrics):
     return "\n".join(out) + "\n"
 
 
+def _post_webhook(url, payload, timeout):
+    """POST JSON 到 webhook URL；非 2xx 抛异常（调用方决定写 trace 或告警）。"""
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "taskflow-notify"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        code = getattr(resp, "status", 200) or 200
+    if code >= 400:
+        raise RuntimeError("HTTP %d" % code)
+
+
 def _retry_delay_for(step, failed_attempt):
     """第 failed_attempt 次失败后的退避秒数：retry_delay * backoff^(n-1)，封顶 + 可选抖动。"""
     delay = float(getattr(step, "retry_delay", 0.0) or 0.0)
@@ -573,14 +585,7 @@ class Runner:
         payload = {"event": name, "task": fields.get("task", self.task_id)}
         payload.update(fields)
         try:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            req = urllib.request.Request(
-                url, data=body, method="POST",
-                headers={"Content-Type": "application/json", "User-Agent": "taskflow-notify"})
-            with urllib.request.urlopen(req, timeout=self._notify_timeout) as resp:
-                code = getattr(resp, "status", 200) or 200
-            if code >= 400:
-                raise RuntimeError("HTTP %d" % code)
+            _post_webhook(url, payload, self._notify_timeout)
         except Exception as exc:  # noqa: BLE001  通知失败不影响任务
             try:
                 self.trace.log("notify_error", notify_event=name, url=url, error=str(exc)[:200])

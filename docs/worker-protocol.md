@@ -1,6 +1,6 @@
 # Worker 协议与扩展
 
-适用版本：`0.15.x`。实现：[`src/taskflow/jobs.py`](../src/taskflow/jobs.py)、[`hybrid.py`](../src/taskflow/hybrid.py)、[`py_scheduler.py`](../src/taskflow/py_scheduler.py)；参考实现：[`hybrid/cpp/cpu_worker.cpp`](../hybrid/cpp/cpu_worker.cpp)、[`hybrid/cpp/cuda_worker.cu`](../hybrid/cpp/cuda_worker.cu)、[`examples/gpu_worker_cupy.py`](../examples/gpu_worker_cupy.py)、[`examples/gpu_worker_torch.py`](../examples/gpu_worker_torch.py)。
+适用版本：`0.16.x`。实现：[`src/taskflow/jobs.py`](../src/taskflow/jobs.py)、[`hybrid.py`](../src/taskflow/hybrid.py)、[`py_scheduler.py`](../src/taskflow/py_scheduler.py)；参考实现：[`hybrid/cpp/cpu_worker.cpp`](../hybrid/cpp/cpu_worker.cpp)、[`hybrid/cpp/cuda_worker.cu`](../hybrid/cpp/cuda_worker.cu)、[`examples/gpu_worker_cupy.py`](../examples/gpu_worker_cupy.py)、[`examples/gpu_worker_torch.py`](../examples/gpu_worker_torch.py)。
 
 ## 1. 模型
 

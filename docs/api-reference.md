@@ -1,6 +1,6 @@
 # API 参考
 
-适用版本：`0.15.x`。公开导出位于 [`src/taskflow/__init__.py`](../src/taskflow/__init__.py)；实现以源码为准。
+适用版本：`0.16.x`。公开导出位于 [`src/taskflow/__init__.py`](../src/taskflow/__init__.py)；实现以源码为准。
 
 ```python
 from taskflow import (
@@ -241,8 +241,8 @@ Trace(path=None, max_rows=None)
 |---|---|
 | `inspect <workdir> [--json]` | 只读查看状态、步骤、成本 |
 | `metrics <workdir> [--format json\|prometheus] [--out FILE]` | 只读导出指标（默认 JSON；prometheus 为文本暴露格式）；`--out` 原子写入文件；workdir/状态不可读返回 2 |
-| `approve <workdir> --note "..." [--by "..."] [--data JSON \| --data-file FILE] [--source manual]` | 批准 waiting 步骤（持 workdir 锁）；写 `approved_by`、事件/trace 记录 `by`；非 waiting 返回 1。`--data`/`--data-file` 提供人工修改后的步骤结果 JSON（二者互斥；坏 JSON/文件不可读返回 2 且不改状态），下一次 `run()` 不执行该步，直接以该值作为结果（`source=manual`、`manual_by`/`manual_note` 留痕） |
-| `reject <workdir> --note "..." [--by "..."]` | 拒绝 waiting 步骤（持 workdir 锁）：置 `failed`（错误 `人工拒绝[：note]`）并清空审批字段；写 `rejected`+`failed` 事件；非 waiting 返回 1 |
+| `approve <workdir> --note "..." [--by "..."] [--data JSON \| --data-file FILE] [--source manual] [--notify-url URL] [--notify-timeout S]` | 批准 waiting 步骤（持 workdir 锁）；写 `approved_by`、事件/trace 记录 `by`；非 waiting 返回 1。`--data`/`--data-file` 提供人工修改后的步骤结果 JSON（二者互斥；坏 JSON/文件不可读返回 2 且不改状态），下一次 `run()` 不执行该步，直接以该值作为结果（`source=manual`、`manual_by`/`manual_note` 留痕）。`--notify-url`（http/https）在审批落盘后 POST JSON（含 event=approve/task/step/note/by/override）；webhook 失败只在 stderr 警告、不影响退出码；非法 URL 在改状态前返回 2 |
+| `reject <workdir> --note "..." [--by "..."] [--notify-url URL] [--notify-timeout S]` | 拒绝 waiting 步骤（持 workdir 锁）：置 `failed`（错误 `人工拒绝[：note]`）并清空审批字段；写 `rejected`+`failed` 事件；`--notify-url` 在拒绝落盘后 POST `event=rejected`（失败只警告）；非 waiting 返回 1 |
 | `cancel <workdir> [--note "..."]` | 运行中任务写 `.cancel` 请求并返回 0；waiting 或 paused 任务直接置 `failed` 并返回 0；未运行且非 waiting/paused 返回 1；工作目录被其他写者占用且非运行场景不返回 3（运行中写请求即成功） |
 | `pause <workdir> [--note "..."]` | 运行中任务写 `.pause` 请求并返回 0（在途收尾后置 `paused`）；已 paused 返回 0；未运行/等待返回 1 |
 | `resume <workdir>` | 把 `paused` 改回 `running` 并写 `resumed` 事件（不执行步骤，之后脚本 `run()` 续跑）；非 paused 返回 1；workdir 被占用返回 3 |

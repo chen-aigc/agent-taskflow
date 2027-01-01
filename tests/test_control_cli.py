@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """P1 运行控制与运维 CLI：on_event 回调 / 成本预算 / 任务级超时与取消 / CLI。"""
+import http.server
 import json
 import os
 import subprocess
@@ -572,6 +573,53 @@ def test_cli_inspect_approve_events_trim_compact(tmp_path):
     assert ov_runs == [False]  # 恢复时未执行 gate
     evs_ov = [e for e in RunStore(wd_ov).events() if e.get("event") == "manual_override"]
     assert evs_ov and evs_ov[-1]["by"] == "alice"
+    # CLI approve/reject --notify-url：审批事件 webhook；失败只警告、不改退出码/状态
+    got_hook = []
+
+    class _HookHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(n)
+            try:
+                got_hook.append(json.loads(body.decode("utf-8")))
+            except Exception:  # noqa: BLE001
+                pass
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HookHandler)
+    th_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    th_srv.start()
+    try:
+        hook_url = "http://127.0.0.1:%d/hook" % srv.server_address[1]
+        wd_cn = tmp_path / "w_cli_notify"
+        assert Runner([Step("gate", gate, needs=[])], wd_cn, fsync=False).run().status == STATUS_WAITING
+        r = _cli(tmp_path, "approve", wd_cn, "--note", "ok", "--by", "alice", "--notify-url", hook_url)
+        assert r.returncode == 0
+        assert any(e.get("event") == "approve" and e.get("by") == "alice" and e.get("task") == "task"
+                   for e in got_hook), got_hook
+        wd_cn2 = tmp_path / "w_cli_notify_rej"
+        assert Runner([Step("gate", gate, needs=[])], wd_cn2, fsync=False).run().status == STATUS_WAITING
+        r = _cli(tmp_path, "reject", wd_cn2, "--note", "no", "--by", "bob", "--notify-url", hook_url)
+        assert r.returncode == 0
+        assert any(e.get("event") == "rejected" and e.get("by") == "bob" for e in got_hook), got_hook
+        # 非法 URL 在改状态前返回 2
+        wd_cn3 = tmp_path / "w_cli_notify_bad"
+        assert Runner([Step("gate", gate, needs=[])], wd_cn3, fsync=False).run().status == STATUS_WAITING
+        assert _cli(tmp_path, "approve", wd_cn3, "--notify-url", "ftp://x").returncode == 2
+        assert json.loads((wd_cn3 / "state.json").read_text(encoding="utf-8"))["status"] == "waiting"
+        # 不可达 URL：只警告，审批仍成功
+        r_warn = _cli(tmp_path, "approve", wd_cn3, "--note", "ok",
+                      "--notify-url", "http://127.0.0.1:1/hook", "--notify-timeout", "0.3")
+        assert r_warn.returncode == 0 and "webhook" in (r_warn.stderr or ""), (r_warn.returncode, r_warn.stderr)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
     # --data-file 读取 JSON；与 --data 互斥；坏 JSON → 2 且不改状态
     wd_ov2 = tmp_path / "w_override_file"
     assert Runner([Step("gate", lambda p: WAITING, needs=[])], wd_ov2, fsync=False).run().status == STATUS_WAITING
