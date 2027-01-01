@@ -21,6 +21,7 @@ Step(
     needs=None, job=None, timeout=None,
     retry_delay=0.0, retry_backoff=2.0, retry_max_delay=30.0, retry_jitter=0.0,
     version=None, token_budget=None, cost_budget_si=None, when=None,
+    fanout=None, fanout_workers=None,
 )
 ```
 
@@ -41,6 +42,8 @@ Step(
 | `token_budget` | 非负整数或 `None`；单步结果 `tokens` 超限 → 任务 `failed`（错误 `步骤 <name> 超预算：tokens X > Y`）；具有粘性（同预算重跑仍 failed），不进入 key |
 | `cost_budget_si` | 非负整数或 `None`；单步 `cost_si` 超限同理（错误 `步骤 <name> 超预算：cost_si X > Y`） |
 | `when` | 可调用 `cond(payload) -> bool` 或 `None`；为假时本步不执行，记录 `ok=True`、`skipped=True`、`source="skipped"`、`data=None`、成本 0 的已完成条目（下游 prior 取到 `None`）；条件异常按普通步骤异常进入重试/降级/失败；**不参与 key**（条件应由 payload 确定，否则放进 `version`/`context`）；缓存命中时不再求值 |
+| `fanout` | 可调用 `items_fn(payload) -> list/tuple` 或 `None`；运行时按原 payload 计算 items，并对每个 item 并发调用 `fn`（item 级 payload = 原 payload + `item`/`index`/`total`）；结果按 items 顺序聚合为 `data` 列表，`tokens`/`cost_si` 求和，`source="fanout"`；空 items → `data=[]`；items 超过 10000 抛 `ValueError`；任一 item 异常/`WAITING` 使整个步骤按 `retries` 重试、再走 `fallback`/失败（整批仍是单个幂等步骤，key/journal/cache 原子覆盖，重试会重跑全部 items）；不能与 `job` 同用 |
+| `fanout_workers` | 正整数或 `None`；fan-out 内并发线程数，默认 `min(len(items), max(1, os.cpu_count()))`；`fn` 需线程安全 |
 | `description` | 字符串说明（不参与 key） |
 
 ### `WAITING`

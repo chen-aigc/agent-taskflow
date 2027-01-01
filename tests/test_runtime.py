@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -120,6 +121,77 @@ def test_runner_runs_steps_in_order(tmp_path):
     assert st_we.status == STATUS_FAILED and "条件坏了" in st_we.error
     with pytest.raises(ValueError):
         Step("bad", lambda p: StepResult(data=1), when="not-callable")
+
+    # 动态 fan-out：运行时按 prior 展开 items，并发 map（Barrier 证明并发）、按序聚合、成本求和
+    barrier = threading.Barrier(3)
+    seen_fan = []
+
+    def fan_items(p):
+        return list(p["prior"]["src"])
+
+    def fan_map(p):
+        barrier.wait(timeout=5)
+        seen_fan.append((p["index"], p["item"], p["total"]))
+        return StepResult(data=p["item"] * 2, tokens=1, cost_si=2)
+
+    wd_fan = tmp_path / "w_fanout"
+    fsteps = [
+        Step("src", lambda p: StepResult(data=[1, 2, 3]), needs=[]),
+        Step("map", fan_map, needs=["src"], fanout=fan_items, fanout_workers=3),
+        Step("join", lambda p: StepResult(data=p["prior"]["map"]), needs=["map"]),
+    ]
+    st_fan = Runner(fsteps, wd_fan, fsync=False).run()
+    assert st_fan.status == STATUS_DONE, st_fan.error
+    assert st_fan.steps["map"]["data"] == [2, 4, 6] and st_fan.steps["map"]["source"] == "fanout"
+    assert st_fan.steps["map"]["tokens"] == 3 and st_fan.steps["map"]["cost_si"] == 6
+    assert st_fan.steps["join"]["data"] == [2, 4, 6]
+    assert sorted(seen_fan) == [(0, 1, 3), (1, 2, 3), (2, 3, 3)]
+    seen_fan.clear()
+    st_fan2 = Runner(fsteps, wd_fan, fsync=False).run()
+    assert st_fan2.status == STATUS_DONE and seen_fan == []   # 幂等复跑不重跑 fanout
+
+    # fan-out 原子单步：任一 item 异常 → 整个步骤按 retries 重试；耗尽后走 fallback
+    attempts_fan = []
+
+    def flaky_item(p):
+        attempts_fan.append(p["index"])
+        if p["index"] == 1 and attempts_fan.count(1) == 1:
+            raise RuntimeError("偶发 item 失败")
+        return StepResult(data=p["item"])
+
+    st_fr = Runner([Step("m", flaky_item, needs=[], fanout=lambda p: ["a", "b"],
+                         retries=1, fanout_workers=2)],
+                   tmp_path / "w_fan_retry", fsync=False).run()
+    assert st_fr.status == STATUS_DONE and st_fr.steps["m"]["data"] == ["a", "b"]
+    assert attempts_fan.count(1) == 2 and st_fr.steps["m"]["attempts"] == 2
+    def boom_item(p):
+        raise RuntimeError("item 坏")
+
+    st_fb = Runner([Step("m", boom_item,
+                         needs=[], fanout=lambda p: [1, 2], retries=0,
+                         fallback=lambda p: StepResult(data="fb"))],
+                   tmp_path / "w_fan_fb", fsync=False).run()
+    assert st_fb.status == STATUS_DONE and st_fb.steps["m"]["data"] == "fb"
+    assert st_fb.steps["m"]["source"] == "fallback"
+    st_fe = Runner([Step("m", lambda p: StepResult(data=p["item"]), needs=[],
+                         fanout=lambda p: [], retries=0)],
+                   tmp_path / "w_fan_empty", fsync=False).run()
+    assert st_fe.status == STATUS_DONE and st_fe.steps["m"]["data"] == []
+    st_fbad = Runner([Step("m", lambda p: StepResult(data=1), needs=[],
+                           fanout=lambda p: "not-list", retries=0)],
+                     tmp_path / "w_fan_bad", fsync=False).run()
+    assert st_fbad.status == STATUS_FAILED and "必须返回 list/tuple" in st_fbad.error
+    st_fwait = Runner([Step("m", lambda p: WAITING, needs=[], fanout=lambda p: [1], retries=0)],
+                      tmp_path / "w_fan_wait", fsync=False).run()
+    assert st_fwait.status == STATUS_FAILED and "WAITING" in st_fwait.error
+    with pytest.raises(ValueError):
+        Step("bad", lambda p: 1, fanout="no")
+    with pytest.raises(ValueError):
+        Step("bad", lambda p: 1, fanout=lambda p: [], fanout_workers=0)
+    with pytest.raises(ValueError):
+        Step("bad", lambda p: 1, fanout=lambda p: [], fanout_workers=True)
+    with pytest.raises(ValueError):
+        Step("bad", None, job={"kind": "sleep", "ms": 1}, fanout=lambda p: [])
     assert st.total_tokens() == 20
 
 

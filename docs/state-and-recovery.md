@@ -82,8 +82,10 @@
 | `state.attempts` | 实际尝试次数（1 = 首次成功；含重试/fallback 归属） |
 | `state.tokens` / `state.cost_si` | 该步骤记录的成本（整数；cost_si 为 10^-6 元） |
 | `state.error` | 步骤错误信息（成功时为空） |
-| `state.source` | 结果来源：如 `llm` / `manual` / `cache` / `fallback` / `hybrid:<kind>` / `python:<kind>` / `native:<kind>` |
+| `state.source` | 结果来源：如 `llm` / `manual` / `cache` / `fallback` / `fanout` / `hybrid:<kind>` / `python:<kind>` / `native:<kind>` |
 | `state.ts` | 步骤完成时间戳 |
+
+- 动态 fan-out（`Step(fanout=...)`）的整批 item 结果写在单个步骤条目的 `data` 列表中（按 items 顺序）；`tokens`/`cost_si` 为各 item 之和，`source="fanout"`；条目数量不随 item 展开，因此整批是一个幂等/缓存/重试单元。
 
 写入规则：
 

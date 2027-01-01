@@ -338,6 +338,15 @@ def test_task_timeout_sequential_and_parallel(tmp_path):
     assert st_ovp.steps["after"]["data"] == {"g": "edited"} and len(ovp_runs) == 1
     assert st_ovp.steps["gate"]["manual_by"] == "dave"
 
+    # 并行模式动态 fan-out：按 prior 展开 items 并发 map，结果保序
+    fsteps_p = [Step("seed", lambda p: StepResult(data=[3, 1, 2]), needs=[]),
+                Step("map", lambda p: StepResult(data=p["item"] * 10), needs=["seed"],
+                     fanout=lambda p: p["prior"]["seed"], fanout_workers=2),
+                Step("join", lambda p: StepResult(data=p["prior"]["map"]), needs=["map"])]
+    st_fp = Runner(fsteps_p, tmp_path / "w_fanout_par", max_workers=2, fsync=False).run()
+    assert st_fp.status == STATUS_DONE, st_fp.error
+    assert st_fp.steps["map"]["data"] == [30, 10, 20] and st_fp.steps["join"]["data"] == [30, 10, 20]
+
 
 # --------------------------------------------------------------------------
 # 4) 任务级超时 + job 步骤：取消在途 Go/Python job，快速失败；调度器仍可复用
@@ -449,6 +458,15 @@ def test_task_timeout_hybrid_cancels_inflight_jobs(built, tmp_path):
             assert st_ovh.steps["gate"]["source"] == "manual" and st_ovh.steps["gate"]["manual_by"] == "erin"
             assert st_ovh.steps["after"]["data"] == {"g": {"edited": True}} and len(ovh_runs) == 1
             assert sched.submitted == before_ov_sub, "%s: 人工覆盖步骤不应提交 job" % eng
+            # 混血模式动态 fan-out（Python 步骤内并发 map）
+            hsteps_f = [Step("seed", lambda p: StepResult(data=[1, 2, 3]), needs=[]),
+                        Step("map", lambda p: StepResult(data=p["item"] + 1), needs=["seed"],
+                             fanout=lambda p: p["prior"]["seed"], fanout_workers=2),
+                        Step("join", lambda p: StepResult(data=p["prior"]["map"]), needs=["map"])]
+            st_fh = Runner(hsteps_f, tmp_path / ("w_fanout_h_" + eng), scheduler=sched,
+                           max_workers=2, fsync=False).run()
+            assert st_fh.status == STATUS_DONE, (eng, st_fh.error)
+            assert st_fh.steps["map"]["data"] == [2, 3, 4] and st_fh.steps["join"]["data"] == [2, 3, 4]
 
 
 # --------------------------------------------------------------------------

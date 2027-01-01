@@ -16,6 +16,7 @@
 """
 import hashlib
 import json
+import os
 import queue
 import random
 import threading
@@ -165,7 +166,8 @@ class Step:
     def __init__(self, name, fn=None, retries=1, fallback=None, description="", cache=False,
                  needs=None, job=None, timeout=None, retry_delay=0.0, retry_backoff=2.0,
                  retry_max_delay=30.0, retry_jitter=0.0, version=None,
-                 token_budget=None, cost_budget_si=None, when=None):
+                 token_budget=None, cost_budget_si=None, when=None,
+                 fanout=None, fanout_workers=None):
         self.name = name
         self.fn = fn
         # 混血步骤：fn=None + job={kind: cpp|go|sleep, ...}，由 Runner 提交给 Go 并发池执行；
@@ -222,6 +224,18 @@ class Step:
         if when is not None and not callable(when):
             raise ValueError("Step.when 必须是可调用对象或 None：%r" % (when,))
         self.when = when
+        # 动态 fan-out：fanout(payload) 在运行时返回 list/tuple items，fn 并发处理每个 item
+        # （payload 额外带 item/index/total），聚合为按顺序的 data 列表（单步幂等/重试/缓存仍原子覆盖整批）。
+        if fanout is not None:
+            if not callable(fanout):
+                raise ValueError("Step.fanout 必须是可调用对象或 None：%r" % (fanout,))
+            if job is not None:
+                raise ValueError("Step 不能同时提供 fanout 和 job（fanout 目前只支持 Python 步骤）")
+        if fanout_workers is not None:
+            if isinstance(fanout_workers, bool) or not isinstance(fanout_workers, int) or fanout_workers <= 0:
+                raise ValueError("Step.fanout_workers 必须是正整数或 None：%r" % (fanout_workers,))
+        self.fanout = fanout
+        self.fanout_workers = fanout_workers
 
     def __repr__(self):
         return "Step(%r)" % self.name
@@ -1797,7 +1811,10 @@ class Runner:
             try:
                 if when is not None and not when(payload):
                     return SKIPPED
-                out = _call_with_timeout(step.fn, payload, getattr(step, "timeout", None))
+                if getattr(step, "fanout", None) is not None:
+                    out = self._execute_fanout(step, payload)
+                else:
+                    out = _call_with_timeout(step.fn, payload, getattr(step, "timeout", None))
                 if out is WAITING:
                     return WAITING
                 sr = out if isinstance(out, StepResult) else StepResult(data=out)
@@ -1820,6 +1837,63 @@ class Runner:
                     sr.attempts = attempts
                     return sr
                 raise
+
+    @staticmethod
+    def _execute_fanout(step, payload):
+        """执行动态 fan-out：items = step.fanout(payload)，并发对每个 item 调 step.fn。
+
+        item 级 payload = 原 payload + {"item": item, "index": i, "total": n}；
+        结果按 items 顺序聚合为 data 列表，tokens/cost_si 求和，source="fanout"；
+        任一 item 异常即抛出（由外层重试/降级），WAITING 子项不支持（抛 RuntimeError）。
+        """
+        items = step.fanout(payload)
+        if not isinstance(items, (list, tuple)):
+            raise TypeError("Step.fanout 必须返回 list/tuple，实际 %s" % type(items).__name__)
+        n = len(items)
+        if n > 10000:
+            raise ValueError("Step.fanout items 数量超过上限 10000：%d" % n)
+        if n == 0:
+            return StepResult(data=[], tokens=0, cost_si=0, source="fanout")
+        if step.fanout_workers is not None:
+            workers = min(step.fanout_workers, n)
+        else:
+            workers = min(n, max(1, os.cpu_count() or 1))
+
+        def run_one(i, item):
+            p = dict(payload)
+            p["item"] = item
+            p["index"] = i
+            p["total"] = n
+            return _call_with_timeout(step.fn, p, getattr(step, "timeout", None))
+
+        if workers <= 1:
+            outs = [run_one(i, it) for i, it in enumerate(items)]
+        else:
+            with ThreadPoolExecutor(max_workers=workers,
+                                    thread_name_prefix="taskflow-fanout") as pool:
+                futs = [pool.submit(run_one, i, it) for i, it in enumerate(items)]
+                try:
+                    outs = [f.result() for f in futs]
+                except Exception:  # noqa: BLE001  任一 item 失败即取消排队项并交给外层重试/降级
+                    for f in futs:
+                        f.cancel()
+                    raise
+        data = []
+        tokens = 0
+        cost_si = 0
+        ok = True
+        for i, out in enumerate(outs):
+            if out is WAITING:
+                raise RuntimeError("Step.fanout 子项不支持 WAITING（index=%d）" % i)
+            if isinstance(out, StepResult):
+                data.append(out.data)
+                tokens += out.tokens
+                cost_si += out.cost_si
+                if not out.ok:
+                    ok = False
+            else:
+                data.append(out)
+        return StepResult(data=data, tokens=tokens, cost_si=cost_si, ok=ok, source="fanout")
 
     def _close(self):
         """关闭 cache/trace/store 句柄并释放 workdir 锁（可重复调用；外部 scheduler 不关闭）。"""

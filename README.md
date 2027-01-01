@@ -31,7 +31,7 @@
 
 ## 核心特性
 
-- **步骤与 DAG**：`Step(name, fn, needs=[...])`；顺序、单机并行、以及 Python 步骤 + job 混血执行；`Step(..., when=cond)` 条件为假时跳过并记录 `source="skipped"`（data=None），下游照常执行。
+- **步骤与 DAG**：`Step(name, fn, needs=[...])`；顺序、单机并行、以及 Python 步骤 + job 混血执行；`Step(..., when=cond)` 条件为假时跳过并记录 `source="skipped"`（data=None），下游照常执行；`Step(..., fanout=items_fn, fanout_workers=N)` 在运行时按 payload 展开 items 并并发 map（每个 item 的 payload 附 `item`/`index`/`total`），按序聚合为 data 列表（`source="fanout"`，整批仍是单个幂等步骤）。
 - **幂等**：步骤 key 由步骤名、context、依赖结果指纹、`Step.version` 以及（job 步骤）规范化 job 规格与 worker 身份组成；已完成步骤按 key 跳过。
 - **持久化**：`state.json` 原子写 + `steps.jsonl` 追加 journal；崩溃后从磁盘状态/键恢复；`state.json` 损坏时从 journal 重放。
 - **重试与降级**：`retries`、`retry_delay/backoff/max_delay/jitter`、`fallback`、WAITING 人工审批。
