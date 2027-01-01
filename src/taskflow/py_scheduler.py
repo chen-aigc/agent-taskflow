@@ -385,6 +385,13 @@ class _DaemonPool:
             w["proc"].wait(timeout=2.0)
         except Exception:  # noqa: BLE001
             pass
+        # 等 stderr 读取线程短暂收尾：worker 崩溃时 stdout EOF 可能先到，立即读 tail 会丢崩溃信息
+        threads = w.get("threads") or ()
+        if len(threads) > 1:
+            try:
+                threads[1].join(timeout=0.3)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             if w["proc"].stdin is not None:
                 w["proc"].stdin.close()
