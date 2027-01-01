@@ -338,14 +338,34 @@ def test_cli_inspect_approve_events_trim_compact(tmp_path):
     r = _cli(wd, "inspect", wd)
     assert r.returncode == 0 and "status=waiting" in r.stdout and "gate" in r.stdout
 
-    # approve --note
-    r = _cli(wd, "approve", wd, "--note", "可以")
+    # approve --note --by：审批人记录进 waiting_input 与事件
+    r = _cli(wd, "approve", wd, "--note", "可以", "--by", "alice")
     assert r.returncode == 0 and "已批准步骤 gate" in r.stdout
     raw = json.loads((wd / "state.json").read_text(encoding="utf-8"))
     assert raw["status"] == "running" and raw["approved_step"] == "gate"
+    assert raw["waiting_input"]["approved_by"] == "alice" and raw["waiting_input"]["note"] == "可以"
+    evs_ap = [e for e in RunStore(wd).events() if e.get("event") == "approve"]
+    assert evs_ap and evs_ap[-1]["by"] == "alice" and evs_ap[-1]["note"] == "可以"
     # 再次 approve：不在 waiting → 1
     r = _cli(wd, "approve", wd)
     assert r.returncode == 1
+
+    # reject waiting：置 failed（错误 人工拒绝：note）；事件/trace 记录 step/note/by
+    wd_rej = tmp_path / "w_reject_cli"
+    assert Runner([Step("gate", lambda p: WAITING, needs=[])], wd_rej, fsync=False).run().status == STATUS_WAITING
+    r = _cli(tmp_path, "reject", wd_rej, "--note", "不行", "--by", "bob")
+    assert r.returncode == 0 and "已拒绝步骤 gate" in r.stdout
+    raw_rej = json.loads((wd_rej / "state.json").read_text(encoding="utf-8"))
+    assert raw_rej["status"] == "failed" and raw_rej["error"] == "人工拒绝：不行"
+    assert raw_rej["waiting_step"] == "" and raw_rej["approved_step"] == "" and raw_rej["waiting_input"] == {}
+    evs_rej = RunStore(wd_rej).events()
+    rej = [e for e in evs_rej if e.get("event") == "rejected"]
+    assert rej and rej[-1]["step"] == "gate" and rej[-1]["by"] == "bob" and rej[-1]["note"] == "不行"
+    assert evs_rej[-1]["event"] == "failed" and evs_rej[-1]["error"] == "人工拒绝：不行"
+    r = _cli(tmp_path, "reject", wd_rej)
+    assert r.returncode == 1
+    # 拒绝后重新 run()：该步再次执行并回到 waiting
+    assert Runner([Step("gate", lambda p: WAITING, needs=[])], wd_rej, fsync=False).run().status == STATUS_WAITING
 
     # 用新 Runner 续跑：gate 收到批准标记与 note
     r2 = Runner(steps, wd, fsync=False)

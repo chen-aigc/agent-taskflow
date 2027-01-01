@@ -48,7 +48,7 @@
 | `cursor` | int ≥0 | 当前执行游标；`key_scheme=2` 的 `run()` 会从 0 重扫并靠 key 跳过，不依赖它跳过步骤 |
 | `waiting_step` | str | 正在等待人工确认的步骤名 |
 | `approved_step` | str | 最近被批准、尚待执行的步骤名（批准只对该步生效） |
-| `waiting_input` | object | 等待/批准时保存的附加输入；`approve()` 写入 `approved=True`、`note` |
+| `waiting_input` | object | 等待时保存的附加输入；`approve()` 写入 `approved=True`、`note`、`approved_by`（审批人）；`reject()` 清空该字段 |
 | `tokens` / `cost_si` | int | 任务级累计；`RunStore.save()` 在 `key_scheme=2` 时从步骤重新汇总写入（与步骤条目一致）；逐步骤权威记录仍在步骤条目中；汇总时损坏的非数值字段按 0 跳过（不会因一条坏记录让收尾/预算检查崩溃） |
 | `error` | str | 任务失败/超时/预算错误信息 |
 | `created` / `updated` | float | Unix 时间戳 |
@@ -129,7 +129,7 @@
 ### 轨迹（`trace_path`）
 
 - `Trace(path, max_rows=None)` 可无文件（只保留内存 `rows`）；有路径时 JSONL 追加。`max_rows` 限制内存只保留最近 N 条（文件仍完整；`summary()` 基于保留的 rows）。
-- 事件：`step_ok`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`cancel`、`paused`、`wait_timeout`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等；CLI `resume` 写 `resumed` 事件。
+- 事件：`step_ok`、`retry`、`fallback`、`cache_hit`、`cache_error`、`skip_done`、`step_fail`、`wait`、`still_waiting`、`approve`、`rejected`、`cancel`、`paused`、`wait_timeout`、`done`、`compact`、`compact_error`、`event_callback_error`、`go_unexpected_result` 等；`approve`/`rejected` 事件含 step/note/by（审批人记录）；CLI `resume` 写 `resumed` 事件。
 - `Trace.summary()` 汇总 events/steps/retries/fallbacks/cache_hits/waits/failures。
 - 轨迹不是恢复依据；`trace.rows` 默认随进程内存增长，长任务可用 `Trace(max_rows=...)` / `Runner(trace_max_rows=...)` 限制，或关闭文件路径/控制步数。
 

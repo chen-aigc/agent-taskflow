@@ -149,11 +149,12 @@ running --pause 请求（在途收尾后）--> paused --resume 或直接 run()--
 - `run()` 从 `done` 再次调用时清空 cursor/批准状态，从 0 重扫；已完成步骤靠 key 跳过，新增步骤继续执行。
 - `waiting` 状态下未 `approve()` 直接 `run()`：只记录 `still_waiting` trace 并返回原状态，不执行。
 - `wait_timeout`（可选）：waiting 超过上限后，下一次 `run()` 或 `approve()` 会将任务置为 `failed`（`等待人工确认超时（Ns）`），不会再批准/继续等待；超时检查不是后台定时器。
-- `approve(note="")`：先获取 workdir 单写者锁并重读磁盘状态（避免调用方持有的 Runner 状态过期），仅当磁盘上的 `status == waiting` 时生效；磁盘状态已被删除/清空时不凭内存旧状态批准（返回 `False`）。批准时把 `waiting_step` 的记录转为 `approved_step`，在 `waiting_input` 写入 `approved=True`、`note`，并把任务状态改回 `running`；不执行步骤，需要下一次 `run()`；返回后释放锁。
+- `approve(note="", by="")`：先获取 workdir 单写者锁并重读磁盘状态（避免调用方持有的 Runner 状态过期），仅当磁盘上的 `status == waiting` 时生效；磁盘状态已被删除/清空时不凭内存旧状态批准（返回 `False`）。批准时把 `waiting_step` 的记录转为 `approved_step`，在 `waiting_input` 写入 `approved=True`、`note`、`approved_by`（审批人 `by`），并把任务状态改回 `running`；事件/trace `approve` 记录 `by`；不执行步骤，需要下一次 `run()`；返回后释放锁。
+- `reject(note="", by="")`：同样持锁并重读磁盘，仅 `waiting` 生效（超时/非 waiting/磁盘状态缺失返回 `False`）：置 `failed`、`error="人工拒绝[：note]"`，清空 `waiting_step`/`approved_step`/`waiting_input`，写 `rejected` + `failed` 事件与 trace `rejected`（含 step/note/by）；不执行步骤。之后重新 `run()` 会重试该步并可能再次进入 waiting。
 - 外部取消：`CLI cancel` 对运行中任务写 `.cancel` 请求（不要求持有锁），Runner 在步骤间/调度循环轮询并尽快收尾为 `failed`、错误 `任务已取消[：note]`；对 `waiting`/`paused` 任务（锁空闲）直接置 `failed`。取消是协作式的：顺序模式在当前步结束后停止，并行/混血放弃在跑 Python 线程并取消在途 job；已完成步骤保留，消费请求后删除 `.cancel`。未运行且非 waiting/paused 返回 1。
 - 外部暂停：`CLI pause` 对运行中任务写 `.pause` 请求，Runner 停止提交新步骤/新 job，等在途步骤/在途 job 收尾后把状态置 `paused`（`error=""`）并写 `paused` 事件 + trace `paused`；失败/WAITING 优先于 `paused`，`cancel` 优先于 `pause`。`CLI resume` 把 `paused` 置回 `running`（不执行步骤）；之后脚本 `run()` 续跑（`paused` 直接 `run()` 也可）。
 - 批准只对下一步中被批准的那个步骤生效；该步骤完成/失败/再次 WAITING 后清除。
-- CLI `approve` 与 `Runner.approve` 同信任边界（workdir 写权限），只是多了单写者锁和状态检查。
+- CLI `approve`/`reject` 与 `Runner.approve`/`reject` 同信任边界（workdir 写权限），只是多了单写者锁和状态检查；`--by` 仅是审批人记录，不是鉴权。
 
 ## 8. 运行级控制
 

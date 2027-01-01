@@ -1423,8 +1423,10 @@ class Runner:
         return st
 
     # ---------------- 人工介入 ----------------
-    def approve(self, note=""):
-        """人工确认：清掉 waiting，让下一次 run() 从该步继续。"""
+    def approve(self, note="", by=""):
+        """人工确认：清掉 waiting 并写批准状态（含 note/approved_by），下一次 run() 从该步继续。"""
+        if not isinstance(by, str):
+            raise ValueError("approve(by=) 必须是字符串：%r" % (by,))
         # 与 CLI approve 一样先拿单写者锁并重读磁盘：调用方手里的 Runner 可能是在
         # 任务进入 waiting 之前构造的（state 已过期）；外部进程也可能刚更新过状态。
         self.store.acquire_lock(self.lock_timeout)
@@ -1446,10 +1448,42 @@ class Runner:
             st.status = STATUS_RUNNING
             st.waiting_step = ""
             st.approved_step = step_name
-            st.waiting_input = {**st.waiting_input, "approved": True, "note": note}
+            st.waiting_input = {**st.waiting_input, "approved": True, "note": note, "approved_by": by}
             self.store.save(st)
-            self._emit("approve", task=st.task_id, step=step_name, note=note)
-            self.trace.log("approve", step=step_name, note=note)
+            self._emit("approve", task=st.task_id, step=step_name, note=note, by=by)
+            self.trace.log("approve", step=step_name, note=note, by=by)
+            return True
+        finally:
+            self.store.release_lock()
+
+    def reject(self, note="", by=""):
+        """人工拒绝/退回：仅 waiting 生效；置 failed（error=人工拒绝[：note]）并清空审批字段。"""
+        if not isinstance(by, str):
+            raise ValueError("reject(by=) 必须是字符串：%r" % (by,))
+        self.store.acquire_lock(self.lock_timeout)
+        try:
+            loaded = self.store.load()
+            if loaded is not None:
+                if not getattr(loaded, "task_id", ""):
+                    loaded.task_id = self.task_id
+                self.state = loaded
+            elif self.state.status == STATUS_WAITING:
+                return False
+            st = self.state
+            if st.status != STATUS_WAITING:
+                return False
+            if self._wait_timeout_error(st) is not None:
+                return False
+            step_name = st.waiting_step
+            st.status = STATUS_FAILED
+            st.error = "人工拒绝" + ("：" + note if note else "")
+            st.waiting_step = ""
+            st.approved_step = ""
+            st.waiting_input = {}
+            self.store.save(st)
+            self._emit("rejected", task=st.task_id, step=step_name, note=note, by=by)
+            self._emit("failed", task=st.task_id, step=step_name, error=st.error)
+            self.trace.log("rejected", step=step_name, note=note, by=by)
             return True
         finally:
             self.store.release_lock()

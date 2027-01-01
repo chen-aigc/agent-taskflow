@@ -97,7 +97,8 @@ Runner(
 | 方法 | 行为 |
 |---|---|
 | `run(timeout=None) -> TaskState` | 获取 workdir 锁、重读状态、执行/继续任务；成功/等待/失败均返回 `TaskState`；锁与文件句柄在结束时释放/关闭。`timeout` 覆盖构造参数 |
-| `approve(note="") -> bool` | 获取 workdir 锁并重读磁盘状态；仅磁盘上的 `status == "waiting"` 时返回 True：写 `approved_step`、`waiting_input={"approved": True, "note": note}`、状态改 `running`；否则返回 False（磁盘状态不存在时也不凭内存旧状态批准）。不执行步骤。workdir 被占用时抛 `RuntimeError` |
+| `approve(note="", by="") -> bool` | 获取 workdir 锁并重读磁盘状态；仅磁盘上的 `status == "waiting"` 时返回 True：写 `approved_step`、`waiting_input={"approved": True, "note": note, "approved_by": by}`、状态改 `running`；否则返回 False（磁盘状态不存在时也不凭内存旧状态批准）。`by` 必须是字符串；`approve` 事件/trace 记录 `by`。不执行步骤。workdir 被占用时抛 `RuntimeError` |
+| `reject(note="", by="") -> bool` | 获取 workdir 锁并重读磁盘状态；仅 `status == "waiting"` 时返回 True：置 `failed`、`error="人工拒绝[：note]"`，清空 `waiting_step`/`approved_step`/`waiting_input`，写 `rejected` + `failed` 事件与 trace `rejected`（含 step/note/by）；否则返回 False。不执行步骤；之后重新 `run()` 该步会再次执行并可能重新进入 waiting |
 | `result_of(name)` | 返回该步骤 `data`；不存在返回 `None` |
 | `cost_summary() -> dict` | `{"tokens": int, "cost_si": int, "steps": int, "status": str}` |
 | `metrics() -> dict` | JSON 可序列化指标快照：`task_id/status/steps_planned/steps_recorded/steps_ok/tokens/cost_si/duration_s/trace`（`trace` 为 `Trace.summary()`，受 `trace_max_rows` 影响） |
@@ -219,7 +220,8 @@ Trace(path=None, max_rows=None)
 | 命令 | 说明 |
 |---|---|
 | `inspect <workdir> [--json]` | 只读查看状态、步骤、成本 |
-| `approve <workdir> --note "..."` | 批准 waiting 步骤（持 workdir 锁）；非 waiting 返回 1 |
+| `approve <workdir> --note "..." [--by "..."]` | 批准 waiting 步骤（持 workdir 锁）；写 `approved_by`、事件/trace 记录 `by`；非 waiting 返回 1 |
+| `reject <workdir> --note "..." [--by "..."]` | 拒绝 waiting 步骤（持 workdir 锁）：置 `failed`（错误 `人工拒绝[：note]`）并清空审批字段；写 `rejected`+`failed` 事件；非 waiting 返回 1 |
 | `cancel <workdir> [--note "..."]` | 运行中任务写 `.cancel` 请求并返回 0；waiting 或 paused 任务直接置 `failed` 并返回 0；未运行且非 waiting/paused 返回 1；工作目录被其他写者占用且非运行场景不返回 3（运行中写请求即成功） |
 | `pause <workdir> [--note "..."]` | 运行中任务写 `.pause` 请求并返回 0（在途收尾后置 `paused`）；已 paused 返回 0；未运行/等待返回 1 |
 | `resume <workdir>` | 把 `paused` 改回 `running` 并写 `resumed` 事件（不执行步骤，之后脚本 `run()` 续跑）；非 paused 返回 1；workdir 被占用返回 3 |

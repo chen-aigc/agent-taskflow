@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""taskflow 运维 CLI：inspect / approve / cancel / pause / resume / list / cache-stats / gc / events / trim-events / compact。
+"""taskflow 运维 CLI：inspect / approve / reject / cancel / pause / resume / list / cache-stats / gc / events / trim-events / compact。
 
 只读写 workdir 的状态/事件文件，不执行步骤（步骤函数在用户脚本里；继续执行用你自己的脚本再 run()）。
 用法：
     python -m taskflow inspect runs/task-1 [--json]
-    python -m taskflow approve runs/task-1 --note "可以"
+    python -m taskflow approve runs/task-1 --note "可以" --by "alice"
+    python -m taskflow reject runs/task-1 --note "退回修改" --by "alice"
     python -m taskflow cancel runs/task-1 --note "不要了"
     python -m taskflow pause runs/task-1 --note "暂停一下"
     python -m taskflow resume runs/task-1
@@ -142,10 +143,46 @@ def cmd_approve(args):
         st.status = "running"
         st.waiting_step = ""
         st.approved_step = step_name
-        st.waiting_input = {**st.waiting_input, "approved": True, "note": args.note}
+        st.waiting_input = {**st.waiting_input, "approved": True, "note": args.note, "approved_by": args.by}
         store.save(st)
-        store.event("approve", task=st.task_id, step=step_name, note=args.note)
-        print("已批准步骤 %s（note=%r）；用你的脚本再 run() 即可继续" % (step_name, args.note))
+        store.event("approve", task=st.task_id, step=step_name, note=args.note, by=args.by)
+        print("已批准步骤 %s（note=%r, by=%r）；用你的脚本再 run() 即可继续" % (step_name, args.note, args.by))
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_reject(args):
+    """reject：持 workdir 锁拒绝 waiting 步骤（置 failed、错误=人工拒绝[：note]），不执行步骤。"""
+    try:
+        wd = _need_workdir(args.workdir)
+    except FileNotFoundError as exc:
+        _err(str(exc))
+        return 2
+    store = RunStore(wd)
+    try:
+        try:
+            store.acquire_lock(0.0)
+        except RuntimeError as exc:
+            _err("workdir 正被另一个 Runner 占用：%s" % exc)
+            return 3
+        st = store.load()
+        if st is None:
+            _err("state.json 不存在或无法解析：%s" % wd)
+            return 2
+        if st.status != STATUS_WAITING:
+            print("任务不在 waiting 状态（当前 %s），无需 reject" % st.status)
+            return 1
+        step_name = st.waiting_step
+        st.status = "failed"
+        st.error = "人工拒绝" + ("：" + args.note if args.note else "")
+        st.waiting_step = ""
+        st.approved_step = ""
+        st.waiting_input = {}
+        store.save(st)
+        store.event("rejected", task=st.task_id, step=step_name, note=args.note, by=args.by)
+        store.event("failed", task=st.task_id, step=step_name, error=st.error)
+        print("已拒绝步骤 %s（note=%r, by=%r）；可修改后重新 run() 再次进入等待" % (step_name, args.note, args.by))
         return 0
     finally:
         store.close()
@@ -523,7 +560,7 @@ def cmd_compact(args):
 
 def build_parser():
     """构建 argparse 子命令解析器。"""
-    ap = argparse.ArgumentParser(prog="taskflow", description="taskflow 运维 CLI（inspect / approve / cancel / pause / resume / list / cache-stats / gc / events / trim-events / compact）")
+    ap = argparse.ArgumentParser(prog="taskflow", description="taskflow 运维 CLI（inspect / approve / reject / cancel / pause / resume / list / cache-stats / gc / events / trim-events / compact）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("inspect", help="查看任务状态、步骤、成本（read-only）")
     p.add_argument("workdir")
@@ -532,7 +569,13 @@ def build_parser():
     p = sub.add_parser("approve", help="批准处于 waiting 的人工确认步骤")
     p.add_argument("workdir")
     p.add_argument("--note", default="", help="批准备注")
+    p.add_argument("--by", default="", help="审批人标识（记录到 waiting_input.approved_by 与事件）")
     p.set_defaults(func=cmd_approve)
+    p = sub.add_parser("reject", help="拒绝处于 waiting 的人工确认步骤（置 failed）")
+    p.add_argument("workdir")
+    p.add_argument("--note", default="", help="拒绝原因")
+    p.add_argument("--by", default="", help="审批人标识（记录到事件/trace）")
+    p.set_defaults(func=cmd_reject)
     p = sub.add_parser("cancel", help="取消运行中的任务（写取消请求）或直接取消 waiting 任务")
     p.add_argument("workdir")
     p.add_argument("--note", default="", help="取消原因/备注")

@@ -166,7 +166,8 @@ r.run(timeout=30)      # 覆盖 task_timeout；到点停止提交并取消在途
 
 ```bash
 python -m taskflow inspect runs/task-1 [--json]
-python -m taskflow approve runs/task-1 --note "可以"
+python -m taskflow approve runs/task-1 --note "可以" --by "alice"
+python -m taskflow reject  runs/task-1 --note "退回修改" --by "alice"
 python -m taskflow cancel  runs/task-1 --note "不需要了"
 python -m taskflow pause   runs/task-1 --note "稍后再继续"
 python -m taskflow resume  runs/task-1
@@ -178,7 +179,7 @@ python -m taskflow trim-events runs/task-1 --keep 1000
 python -m taskflow compact runs/task-1
 ```
 
-CLI 只读写 workdir 文件，不执行步骤；`approve`/`cancel`/`trim-events`/`compact` 获取 workdir 锁；`gc` 默认只预览候选，只有显式 `--apply` 才删除符合条件的已结束任务（默认 `done,failed` 且最后更新超过 N 天；busy/unreadable 跳过；删除不可恢复）。`cancel` 对运行中任务写 `.cancel` 请求（Runner 在步骤间/调度循环检查，Python 在跑线程为软放弃；无法强制终止）；对 waiting 任务直接置 `failed`（错误 `任务已取消`）；未运行且非 waiting 返回 1。`pause` 对运行中任务写 `.pause` 请求：Runner 停止提交新步骤，等在途步骤收尾后把状态置 `paused`；`resume` 把 `paused` 置回 `running`（再用脚本 `run()` 续跑；`paused` 状态直接 `run()` 也会续跑）。`list` 只读扫描目录，不影响任务。
+CLI 只读写 workdir 文件，不执行步骤；`approve`/`cancel`/`trim-events`/`compact` 获取 workdir 锁；`gc` 默认只预览候选，只有显式 `--apply` 才删除符合条件的已结束任务（默认 `done,failed` 且最后更新超过 N 天；busy/unreadable 跳过；删除不可恢复）。`cancel` 对运行中任务写 `.cancel` 请求（Runner 在步骤间/调度循环检查，Python 在跑线程为软放弃；无法强制终止）；对 waiting 任务直接置 `failed`（错误 `任务已取消`）；未运行且非 waiting 返回 1。`pause` 对运行中任务写 `.pause` 请求：Runner 停止提交新步骤，等在途步骤收尾后把状态置 `paused`；`resume` 把 `paused` 置回 `running`（再用脚本 `run()` 续跑；`paused` 状态直接 `run()` 也会续跑）。`approve`/`reject` 支持 `--by` 记录审批人（`approve` 写入 `waiting_input.approved_by` 与事件/trace；`reject` 写入事件/trace）；`reject` 把 waiting 置 `failed`（错误 `人工拒绝[：note]`）并清空审批字段，之后可修改再 `run()` 重新进入等待。`list` 只读扫描目录，不影响任务。
 
 ## 边界
 

@@ -195,6 +195,24 @@ def test_runner_human_in_the_loop(tmp_path):
         with pytest.raises(ValueError):
             Runner([], tmp_path / "w_to_bad", wait_timeout=bad)
 
+    # reject/退回 + 审批人 by：reject 置 failed 清空审批字段；重新 run 可再次等待；approve 记录 approved_by
+    rej_dir = tmp_path / "runner_reject"
+    r_rej = Runner([Step("confirm", needs_approval)], rej_dir)
+    assert r_rej.run().status == STATUS_WAITING
+    assert r_rej.reject("退回修改", by="bob") is True
+    raw_rej = json.loads((rej_dir / "state.json").read_text(encoding="utf-8"))
+    assert raw_rej["status"] == "failed" and raw_rej["error"] == "人工拒绝：退回修改"
+    assert raw_rej["waiting_step"] == "" and raw_rej["approved_step"] == "" and raw_rej["waiting_input"] == {}
+    assert r_rej.reject("x") is False
+    assert Runner([Step("confirm", needs_approval)], rej_dir).run().status == STATUS_WAITING
+    r_by = Runner([Step("confirm", needs_approval)], rej_dir)
+    assert r_by.approve("同意", by="alice") is True
+    raw_by = json.loads((rej_dir / "state.json").read_text(encoding="utf-8"))
+    assert raw_by["status"] == "running" and raw_by["waiting_input"]["approved_by"] == "alice"
+    assert raw_by["waiting_input"]["note"] == "同意"
+    with pytest.raises(ValueError):
+        r_by.reject("x", by=123)
+
 
 def test_runner_crash_then_resume(tmp_path):
     """模拟「第一步完成后进程崩溃」：新 Runner 应从第二步继续，不重跑第一步。"""

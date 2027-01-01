@@ -45,7 +45,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | `GoScheduler` | Go 并发 worker 池 | 内置 `primes/hash/sleep`（Go 原生）+ 自定义 native worker（argv + JSON，硬超时/输出上限）；由调用方 `with`/`close()` 管理 |
 | `PyScheduler` / `open_scheduler` | 纯 Python 保底 / 自动选择 | 没有 Go 也能跑 job 步骤（内置同输出/同校验/同超时，GIL 慢；native worker 子进程可并行）；`open_scheduler` 优先 Go，缺失或启动失败回退 Python |
 | `JobKind` / `register_job_kind` | 行业扩展点 | 代码级注册自定义 kind：`normalize(job)` 校验白名单 + oneshot `argv(spec)` 或 daemon `worker/worker_args` + `env`/`version`/`startup_timeout_ms`；受信配置，不是运行期插件；worker 身份进 key |
-| `python -m taskflow` CLI | 运维入口 | `inspect`（只读，JSON/文本）、`approve --note`（持单写者锁）、`cancel --note`（运行中写 `.cancel` 请求；waiting/paused 直接 failed）、`pause --note`（运行中写 `.pause` 请求）、`resume`（paused→running，再用脚本 run()）、`list`（只读扫描 runs 目录）、`cache-stats`、`gc`、`events --tail/--follow`、`trim-events --keep`、`compact`；不执行步骤，继续跑用你的脚本 |
+| `python -m taskflow` CLI | 运维入口 | `inspect`（只读，JSON/文本）、`approve --note --by`（持单写者锁；写 `approved_by`）、`reject --note --by`（waiting→failed，清空审批字段）、`cancel --note`（运行中写 `.cancel` 请求；waiting/paused 直接 failed）、`pause --note`（运行中写 `.pause` 请求）、`resume`（paused→running，再用脚本 run()）、`list`（只读扫描 runs 目录）、`cache-stats`、`gc`、`events --tail/--follow`、`trim-events --keep`、`compact`；不执行步骤，继续跑用你的脚本 |
 
 ## 四、最小用法
 
@@ -122,9 +122,10 @@ worker 身份           version 或 worker 二进制 sha256 前 16 位进入 key
 成本预算              token_budget / cost_budget_si；run 开始前与步骤落盘后检查累计，超限 → failed（成本超预算：…），不再提交新步骤；在途 job 不追溯取消；预算失败粘性，同预算重跑仍 failed
 事件回调              on_event(name, fields) 默认同步；on_event_async=True 在 run() 内后台线程按序派发（结束前排空）；异常被吞并写 trace（event_callback_error）；不改变 task 结果
 等待超时              wait_timeout：waiting 超过上限后，下一次 run()/approve() 收尾为 failed（等待人工确认超时（Ns））；基于进入 waiting 的 state.updated；非后台定时器
+审批拒绝              reject(note, by)：waiting → failed（error=人工拒绝[：note]），清空 waiting/审批字段并写 rejected+failed 事件/trace；之后重新 run() 可再次进入 waiting；approve/reject 的 by 记入事件/trace（approve 写 waiting_input.approved_by）
 指标与缓存查看        Runner.metrics() 返回 JSON 指标快照；CLI cache-stats 只读查看缓存条目/字节数
 可观测性保留          events_max 自动裁剪 events.jsonl（每 N 条触发，最多约 2×）；trace_max_rows 限制内存 trace.rows 最近 N 条（文件仍完整）
-运维 CLI              inspect（只读）/ approve（持锁写批准；非 waiting 返回 1）/ cancel（运行中写 .cancel；waiting/paused 直接 failed；未运行返回 1）/ pause（运行中写 .pause；已 paused 返回 0）/ resume（paused→running）/ list（只读扫描 runs 目录）/ cache-stats（只读）/ gc（默认预览；--apply 删除符合状态/年龄的旧任务，busy 跳过）/ events --tail/--follow / trim-events / compact；错误目录返回码 2
+运维 CLI              inspect（只读）/ approve（持锁写批准+approved_by；非 waiting 返回 1）/ reject（持锁拒绝 waiting→failed；非 waiting 返回 1）/ cancel（运行中写 .cancel；waiting/paused 直接 failed；未运行返回 1）/ pause（运行中写 .pause；已 paused 返回 0）/ resume（paused→running）/ list（只读扫描 runs 目录）/ cache-stats（只读）/ gc（默认预览；--apply 删除符合状态/年龄的旧任务，busy 跳过）/ events --tail/--follow / trim-events / compact；错误目录返回码 2
 故障恢复              state.json 损坏/删除 → 从 steps.jsonl 重放已完成步骤并按 key 跳过（不重复执行/扣费）；journal 坏行/半行/非法 UTF-8 跳过；写失败 fail-fast 抛 OSError；崩溃 worker 重起；kill Go 后新调度器续跑 native daemon 作业
 daemon 热池          ok=false 后复用；超时/坏 JSON/崩溃/洪泛丢弃重起；4 并发各占一个 worker；启动超时/坏 ready → 失败；进程树回收（Windows taskkill /T /F，POSIX 进程组）
 Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间占在途名额）→ fallback → failed；queued 步不再提交
@@ -141,7 +142,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 4,386 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 4,463 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
 
@@ -168,8 +169,8 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 
 ```
 src/taskflow/__init__.py             导出
-src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,571 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
-src/taskflow/cli.py                  运维 CLI（约 591 行；inspect/approve/cancel/pause/resume/list/cache-stats/gc/events/trim-events/compact；非 UTF-8 代码页输出不崩）
+src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,605 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
+src/taskflow/cli.py                  运维 CLI（约 634 行；inspect/approve/reject/cancel/pause/resume/list/cache-stats/gc/events/trim-events/compact；非 UTF-8 代码页输出不崩）
 src/taskflow/__main__.py             `python -m taskflow` 入口（8 行）
 src/taskflow/state.py                TaskState / RunStore（state.json 原子写 + steps.jsonl journal + events；坏行跳过；state.json 损坏/缺失时从 journal 重放已完成步骤）
 src/taskflow/cache.py                Cache（上限/淘汰/墓碑/compact）
