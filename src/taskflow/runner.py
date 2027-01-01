@@ -34,6 +34,8 @@ from .trace import Trace
 
 # 步骤要求人工确认时返回这个哨兵值
 WAITING = object()
+# 条件步骤（Step.when 返回假）时的内部哨兵（仅 Runner 内部使用）
+SKIPPED = object()
 
 
 def _check_utf8_text(value, label):
@@ -161,7 +163,7 @@ class Step:
     def __init__(self, name, fn=None, retries=1, fallback=None, description="", cache=False,
                  needs=None, job=None, timeout=None, retry_delay=0.0, retry_backoff=2.0,
                  retry_max_delay=30.0, retry_jitter=0.0, version=None,
-                 token_budget=None, cost_budget_si=None):
+                 token_budget=None, cost_budget_si=None, when=None):
         self.name = name
         self.fn = fn
         # 混血步骤：fn=None + job={kind: cpp|go|sleep, ...}，由 Runner 提交给 Go 并发池执行；
@@ -214,6 +216,10 @@ class Step:
                 raise ValueError("Step.%s 必须是非负整数或 None：%r" % (label, value))
         self.token_budget = token_budget
         self.cost_budget_si = cost_budget_si
+        # 条件分支：when(payload) 返回假时本步不执行，记录为 source="skipped"、data=None 的已完成条目
+        if when is not None and not callable(when):
+            raise ValueError("Step.when 必须是可调用对象或 None：%r" % (when,))
+        self.when = when
 
     def __repr__(self):
         return "Step(%r)" % self.name
@@ -650,6 +656,14 @@ class Runner:
             """处理一个已完成步骤；WAITING 记录到 waiting；返回错误字符串（序列化失败）或 None。"""
             nonlocal waiting
             step = steps[idx]
+            if result is SKIPPED:
+                entry, data_text = self._skipped_entry(step, key)
+                self.store.append_step(step.name, entry, data_text=data_text)
+                st.steps[step.name] = entry
+                self._clear_approval(st, step.name)
+                self._emit("step_skipped", task=st.task_id, step=step.name, reason="when_false")
+                trace.log("step_skipped", step=step.name)
+                return None
             if result is WAITING:
                 if waiting is None:
                     waiting = (idx, payload)
@@ -956,6 +970,14 @@ class Runner:
             """处理一个已完成步骤；WAITING 记录到 waiting；返回错误字符串（序列化失败）或 None。"""
             nonlocal waiting
             step = steps[idx]
+            if result is SKIPPED:
+                entry, data_text = self._skipped_entry(step, key)
+                self.store.append_step(step.name, entry, data_text=data_text)
+                st.steps[step.name] = entry
+                self._clear_approval(st, step.name)
+                self._emit("step_skipped", task=st.task_id, step=step.name, reason="when_false")
+                trace.log("step_skipped", step=step.name)
+                return None
             if result is WAITING:
                 if waiting is None:
                     waiting = (idx, payload)
@@ -1083,6 +1105,23 @@ class Runner:
                 mark_done(idx)
                 return
             if step.job is not None:
+                when = getattr(step, "when", None)
+                if when is not None:
+                    try:
+                        chosen = bool(when(payload))
+                    except Exception as exc:  # noqa: BLE001  条件异常按 job 失败（重试/降级）处理
+                        finish_job_failure(step, idx, key, payload, 1,
+                                           "when 条件异常: %s" % str(exc)[:200])
+                        return
+                    if not chosen:
+                        entry, data_text = self._skipped_entry(step, key)
+                        self.store.append_step(step.name, entry, data_text=data_text)
+                        st.steps[step.name] = entry
+                        self._clear_approval(st, step.name)
+                        self._emit("step_skipped", task=st.task_id, step=step.name, reason="when_false")
+                        trace.log("step_skipped", step=step.name)
+                        mark_done(idx)
+                        return
                 submit_job(idx, key, payload, 1)
                 return
             pending_py[idx] = None
@@ -1419,6 +1458,21 @@ class Runner:
                 self._close()
                 return st
 
+            if result is SKIPPED:
+                entry, data_text = self._skipped_entry(step, key)
+                if scheme == 2:
+                    data_fp = entry["data_fp"]
+                    chain = chain_fingerprint(chain, step.name, data_fp)
+                    self.store.append_step(step.name, entry, data_text=data_text)
+                st.steps[step.name] = entry
+                st.cursor += 1
+                self._clear_approval(st, step.name)
+                if scheme != 2:
+                    self.store.save(st)
+                self._emit("step_skipped", task=st.task_id, step=step.name, reason="when_false")
+                self.trace.log("step_skipped", step=step.name)
+                continue
+
             if result is WAITING:
                 st.status = STATUS_WAITING
                 st.waiting_step = step.name
@@ -1590,6 +1644,16 @@ class Runner:
         fp = (entry or {}).get("data_fp")
         return fp if fp else fingerprint((entry or {}).get("data"))
 
+    @staticmethod
+    def _skipped_entry(step, key):
+        """构造条件为假的步骤条目（ok=True, source='skipped', data=None, 成本 0）。"""
+        data_fp, data_text = _data_fp_and_text(None)
+        entry = StepState(key=key, ok=True, data=None, attempts=0, tokens=0,
+                          cost_si=0, error="", ts=time.time(), source="skipped").__dict__
+        entry["data_fp"] = data_fp
+        entry["skipped"] = True
+        return entry, data_text
+
     def _chain_before(self, st, ctx_fp):
         """恢复执行位置之前所有步骤的结果指纹链（每个已有结果一次 sha1，不序列化数据）。"""
         chain = ctx_fp
@@ -1632,9 +1696,12 @@ class Runner:
     def _execute(self, step, payload, key):
         """执行一次步骤：重试 → 降级；返回 StepResult / WAITING。"""
         attempts = 0
+        when = getattr(step, "when", None)
         while attempts <= step.retries:
             attempts += 1
             try:
+                if when is not None and not when(payload):
+                    return SKIPPED
                 out = _call_with_timeout(step.fn, payload, getattr(step, "timeout", None))
                 if out is WAITING:
                     return WAITING

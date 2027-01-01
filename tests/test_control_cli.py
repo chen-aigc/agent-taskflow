@@ -312,6 +312,13 @@ def test_task_timeout_sequential_and_parallel(tmp_path):
     stp2 = Runner(psteps_par, pwd, max_workers=2, fsync=False).run()
     assert stp2.status == STATUS_DONE and len(pcalls) == 4 and len(stp2.steps) == 4
 
+    # 并行模式条件跳过（walk handle_done 的 SKIPPED 分支）
+    st_pw = Runner([Step("s", lambda p: StepResult(data=1), needs=[], when=lambda p: False),
+                    Step("t", lambda p: StepResult(data=2), needs=[])],
+                   tmp_path / "w_when_par", max_workers=2, fsync=False).run()
+    assert st_pw.status == STATUS_DONE and st_pw.steps["s"]["source"] == "skipped"
+    assert st_pw.steps["t"]["data"] == 2
+
 
 # --------------------------------------------------------------------------
 # 4) 任务级超时 + job 步骤：取消在途 Go/Python job，快速失败；调度器仍可复用
@@ -389,6 +396,20 @@ def test_task_timeout_hybrid_cancels_inflight_jobs(built, tmp_path):
                          tmp_path / ("w_after_budget_" + eng), scheduler=sched,
                          max_workers=1, fsync=False).run()
             assert stq.status == STATUS_DONE, (eng, stq.error)
+            # 条件 job 步骤：when=False 不提交（source=skipped、data=None），when=True 正常执行
+            wd_when_h = tmp_path / ("w_when_" + eng)
+            before_sub = sched.submitted
+            wsteps = [Step("skip_job", None, needs=[], job={"kind": "sleep", "ms": 5}, when=lambda p: False),
+                      Step("run_job", None, needs=[], job={"kind": "sleep", "ms": 5}, when=lambda p: True),
+                      Step("join_w", lambda p: StepResult(data={"skip": p["prior"].get("skip_job"),
+                                                                "run": p["prior"].get("run_job")}),
+                           needs=["skip_job", "run_job"])]
+            stw = Runner(wsteps, wd_when_h, scheduler=sched, max_workers=2, fsync=False).run()
+            assert stw.status == STATUS_DONE, (eng, stw.error)
+            assert stw.steps["skip_job"]["source"] == "skipped" and stw.steps["skip_job"]["data"] is None
+            assert stw.steps["run_job"]["source"].startswith(("hybrid:", "python:"))
+            assert sched.submitted == before_sub + 1, "%s: when=False 的 job 不应提交" % eng
+            assert stw.steps["join_w"]["data"]["skip"] is None and stw.steps["join_w"]["data"]["run"] is not None
 
 
 # --------------------------------------------------------------------------

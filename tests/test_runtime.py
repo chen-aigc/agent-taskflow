@@ -80,6 +80,46 @@ def test_runner_runs_steps_in_order(tmp_path):
     st = r.run()
     assert st.status == STATUS_DONE
     assert calls == ["a", "b"]
+
+    # 条件分支 when：False 的步骤跳过并记录 skipped（data=None），下游可读到 None；复跑幂等不求值 when
+    ran = []
+    when_calls = []
+
+    def branch_a(p):
+        ran.append("a")
+        return StepResult(data="A")
+
+    def branch_b(p):
+        ran.append("b")
+        return StepResult(data="B")
+
+    def join_c(p):
+        ran.append("c")
+        return StepResult(data={"a": p["prior"].get("a"), "b": p["prior"].get("b")})
+
+    wd_when = tmp_path / "w_when"
+    steps_w = [
+        Step("a", branch_a, needs=[], when=lambda p: when_calls.append("a") or False),
+        Step("b", branch_b, needs=[], when=lambda p: when_calls.append("b") or True),
+        Step("join", join_c, needs=["a", "b"]),
+    ]
+    st_w = Runner(steps_w, wd_when, fsync=False).run()
+    assert st_w.status == STATUS_DONE and ran == ["b", "c"]
+    assert st_w.steps["a"]["source"] == "skipped" and st_w.steps["a"]["skipped"] is True
+    assert st_w.steps["a"]["data"] is None and st_w.steps["join"]["data"] == {"a": None, "b": "B"}
+    when_calls.clear()
+    ran.clear()
+    st_w2 = Runner(steps_w, wd_when, fsync=False).run()
+    assert st_w2.status == STATUS_DONE and ran == [] and when_calls == []
+    # 条件求值异常：按步骤异常进入重试/失败
+    def boom_when(p):
+        raise RuntimeError("条件坏了")
+
+    st_we = Runner([Step("x", lambda p: StepResult(data=1), needs=[], when=boom_when, retries=1)],
+                   tmp_path / "w_when_err", fsync=False).run()
+    assert st_we.status == STATUS_FAILED and "条件坏了" in st_we.error
+    with pytest.raises(ValueError):
+        Step("bad", lambda p: StepResult(data=1), when="not-callable")
     assert st.total_tokens() == 20
 
 

@@ -99,6 +99,7 @@ taskflow 的目标是把“多步任务”的重复基础设施从业务代码�
 - 返回普通 dict/list/标量时：作为 `data`，`tokens=cost_si=0`。
 - 返回 `WAITING`：步骤暂停，不落为完成；`Runner.run()` 返回 `status="waiting"`，`waiting_step` 记录步骤名。
 - `StepResult(ok=False)` 只是把 `ok=false` 写入状态，**不会**触发重试/降级，也不会自动终止任务；下一次 `run()` 会因 `prev["ok"]` 为假而重新执行该步骤。需要重试/降级/失败时应抛异常。
+- `Step(when=cond)`：`cond(payload)` 为假时步骤**不执行**，记录一条 `ok=True`、`skipped=True`、`source="skipped"`、`data=None`、成本 0 的已完成条目（下游 `prior` 取到 None，依赖关系照常推进）；条件为真正常执行；条件抛异常按普通步骤异常进入重试/降级/失败；`when` 不参与 key（幂等复跑时已完成/已跳过的步骤按 key 直接跳过，不再求值 `when`；条件若依赖外部状态应把它纳入 `version`/`context`），缓存命中时不求值 `when`。
 
 ## 5. 幂等 key
 

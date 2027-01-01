@@ -20,7 +20,7 @@ Step(
     name, fn=None, retries=1, fallback=None, description="", cache=False,
     needs=None, job=None, timeout=None,
     retry_delay=0.0, retry_backoff=2.0, retry_max_delay=30.0, retry_jitter=0.0,
-    version=None, token_budget=None, cost_budget_si=None,
+    version=None, token_budget=None, cost_budget_si=None, when=None,
 )
 ```
 
@@ -40,6 +40,7 @@ Step(
 | `version` | `str/int/float` 或 `None`；非 `None` 时进步骤 key（变更即重跑/缓存失效） |
 | `token_budget` | 非负整数或 `None`；单步结果 `tokens` 超限 → 任务 `failed`（错误 `步骤 <name> 超预算：tokens X > Y`）；具有粘性（同预算重跑仍 failed），不进入 key |
 | `cost_budget_si` | 非负整数或 `None`；单步 `cost_si` 超限同理（错误 `步骤 <name> 超预算：cost_si X > Y`） |
+| `when` | 可调用 `cond(payload) -> bool` 或 `None`；为假时本步不执行，记录 `ok=True`、`skipped=True`、`source="skipped"`、`data=None`、成本 0 的已完成条目（下游 prior 取到 `None`）；条件异常按普通步骤异常进入重试/降级/失败；**不参与 key**（条件应由 payload 确定，否则放进 `version`/`context`）；缓存命中时不再求值 |
 | `description` | 字符串说明（不参与 key） |
 
 ### `WAITING`
@@ -55,7 +56,7 @@ StepResult(data=None, tokens=0, cost_si=0, ok=True, error="", source="")
 - `data`：任意可 JSON 序列化值；二进制/大结果存路径。
 - `tokens` / `cost_si`：整数成本；`cost_si` 单位为 10^-6 元。
 - `ok=False`：记录失败标记，不触发重试/降级/失败；下次 run 因 `ok=false` 重跑该步。
-- `source`：结果来源（`llm` / `manual` / `cache` / `fallback` / `hybrid:<kind>` / `python:<kind>` / `native:<kind>`）；不填时内置默认为空或 `fallback`。
+- `source`：结果来源（`llm` / `manual` / `cache` / `fallback` / `skipped` / `hybrid:<kind>` / `python:<kind>` / `native:<kind>`）；不填时内置默认为空或 `fallback`。
 - `attempts`：由 Runner 在完成时写入（尝试次数）。
 
 ## Runner
