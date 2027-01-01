@@ -2,6 +2,14 @@
 
 适用版本：`0.15.x`。代码是最终事实来源；文档若与源码不一致，以 `src/taskflow/` 与 `tests/` 为准。
 
+## 快速上手
+
+| 文档 | 面向 | 内容 |
+|---|---|---|
+| [quickstart.md](quickstart.md) | 首次使用 | 5 分钟上手：安装 → 最小任务 → 人工审批/修改结果 → 指标与 CLI |
+| [recipes.md](recipes.md) | 首次使用 | 场景模板：LLM 多步、批量文件 fan-out、子流程 + 通知 + 指标、Go job |
+| [README.en.md](../README.en.md) | English readers | Concise English overview and quick start |
+
 ## 技术参考（规范性文档）
 
 | 文档 | 面向 | 内容 |
@@ -12,6 +20,9 @@
 | [worker-protocol.md](worker-protocol.md) | 扩展开发 | 内置 job 规格、oneshot/daemon 契约、报文格式、生命周期、超时与输出上限 |
 | [api-reference.md](api-reference.md) | 调用方 | 公开 API 签名、参数约束、返回值与异常 |
 | [development.md](development.md) | 贡献者 | 本地构建、测试、CI、代码约定、发布与清理 |
+| [compatibility.md](compatibility.md) | 集成/升级 | 版本策略、公共 API 范围、兼容与 Breaking 规则 |
+| [CONTRIBUTING.md](../CONTRIBUTING.md) | 贡献者 | 如何报告问题、开发检查、提交 PR 与文档贡献 |
+| [SECURITY.md](../SECURITY.md) | 部署/安全 | 漏洞报告渠道与信任边界摘要 |
 
 ## 专题文档
 
@@ -29,7 +40,9 @@
 
 ## 按任务阅读
 
+- **第一次使用**：README → [quickstart.md](quickstart.md) → [recipes.md](recipes.md)
 - **接入 taskflow**：README → `api-reference.md` → `architecture.md`
+- **升级版本**：`CHANGELOG.md` → [compatibility.md](compatibility.md) → `state-and-recovery.md`
 - **写 native worker / GPU worker**：`worker-protocol.md` → `examples/`、`hybrid/cpp/`
 - **排查恢复/状态损坏**：`state-and-recovery.md` → `security.md`
 - **看性能/容量**：`performance.md` → `verification.md`

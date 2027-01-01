@@ -105,6 +105,8 @@ python scripts/prepush_check.py
 
 ## 6. 发布流程
 
+兼容性分级、公共 API 范围与 Breaking 标注规则见 [compatibility.md](compatibility.md)；安全漏洞按 [SECURITY.md](../SECURITY.md) 私下报告。
+
 1. 更新 `pyproject.toml` 版本、`CHANGELOG.md`（主题/新增/边界/验证）。
 2. 更新文档中版本号与验证数据（不要保留过期“当前版本”）。
 3. 本地全量测试 + 可选 GPU/Go/C++ 验证；记录环境与结果到 `docs/verification.md`（如适用）。

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞报告（请勿公开）
+    url: https://github.com/chen-aigc/agent-taskflow/security/advisories/new
+    about: 安全边界/漏洞请通过私密 Security Advisory 报告，不要在公开 issue 贴利用细节。
+  - name: 先看快速上手
+    url: https://github.com/chen-aigc/agent-taskflow/blob/main/docs/quickstart.md
+    about: 安装、最小示例、审批与常用 CLI。

@@ -2,12 +2,22 @@
 
 单机、文件持久化的通用任务运行时。用 Python 定义步骤，用可替换的执行层跑 Python 函数、Go 内置算子或 native worker（C++ / CUDA / GPU）；核心不依赖第三方 Python 库，也不需要数据库、消息队列或 Web 服务。
 
+English overview: [README.en.md](README.en.md)
+
 - 适用版本：`0.15.x`（本目录源码）
 - Python：`>= 3.9`
 - 许可：MIT
 - 验证记录：[docs/verification.md](docs/verification.md)
 
 ## 文档
+
+上手：
+
+| 文档 | 内容 |
+|---|---|
+| [docs/quickstart.md](docs/quickstart.md) | 5 分钟上手：安装 → 最小示例 → 审批/修改结果 → 指标 |
+| [docs/recipes.md](docs/recipes.md) | 场景模板：LLM 多步、批量文件、子流程 + 通知、Go job |
+| [README.en.md](README.en.md) | English overview / quick start |
 
 技术参考（先看这五篇）：
 
@@ -27,6 +37,9 @@
 - [docs/security.md](docs/security.md)：威胁模型、信任边界与安全测试
 - [docs/gpu_verification.md](docs/gpu_verification.md)：CuPy / PyTorch CUDA / CUDA C++ 真机验证
 - [docs/verification.md](docs/verification.md)：全量验证记录
+- [docs/compatibility.md](docs/compatibility.md)：版本与兼容性策略
+- [CONTRIBUTING.md](CONTRIBUTING.md)：参与贡献、开发检查与 PR 约定
+- [SECURITY.md](SECURITY.md)：漏洞报告与信任边界摘要
 - [docs/architecture.png](docs/architecture.png)、[docs/hybrid_architecture.png](docs/hybrid_architecture.png)：架构图
 
 ## 核心特性
@@ -206,7 +219,7 @@ src/taskflow/
   jobs.py          JobKind 注册、内置 job 校验、wire 转换、worker 身份
   hybrid.py        GoScheduler / open_scheduler
   py_scheduler.py  PyScheduler（纯 Python 保底）与 daemon 热池
-  cli.py           inspect / approve / reject / cancel / pause / resume / list / cache-stats / cache-prune / gc / events / trim-events / compact
+  cli.py           inspect / metrics / approve / reject / cancel / pause / resume / list / cache-stats / cache-prune / gc / events / trim-events / compact
   __main__.py      python -m taskflow
 hybrid/
   go_scheduler/    Go 并发池（内置算子 + native oneshot/daemon）
@@ -215,6 +228,9 @@ examples/          各能力可运行示例与 GPU/CUDA worker demo
 benchmarks/        基准、压力、race、fuzz、soak
 tests/             pytest 测试
 docs/              设计与技术参考、验证记录、架构图
+README.en.md       English overview / quick start
+CONTRIBUTING.md   贡献指南
+SECURITY.md       安全策略与信任边界摘要
 ```
 
 ## 开发与测试

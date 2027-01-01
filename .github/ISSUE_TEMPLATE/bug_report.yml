@@ -1,0 +1,63 @@
+name: Bug 报告
+description: 运行结果不符合文档/预期、崩溃、数据损坏或 CLI 行为异常
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请先确认不是已知的信任边界/设计限制（见 README「边界」与 docs/security.md）。
+        安全漏洞请不要公开提交，按 SECURITY.md 私下报告。
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / 提交
+      description: 例如 0.15.0 或 git commit hash
+      placeholder: "0.15.0 / 9c7eb12"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 环境
+      description: 操作系统、Python 版本、是否有 Go 调度器（及版本）
+      placeholder: "Windows 11 / Python 3.12.10 / Go 1.23.4"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 实际行为、错误信息（完整 traceback / 关键事件）
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+      description: 对应文档或你预期的结果
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 最小复现
+      description: 尽量提供最小可运行的 Step/Runner 代码（去掉密钥与生产数据）
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 额外信息
+      description: 相关 events.jsonl / trace 片段、inspect --json 输出、是否可稳定复现
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已阅读 README 的边界与 docs/security.md，确认不是已知信任边界
+          required: true
+        - label: 我已去掉密钥、隐私与生产数据
+          required: true
