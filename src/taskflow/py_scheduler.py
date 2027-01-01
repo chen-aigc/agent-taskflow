@@ -154,7 +154,7 @@ def _kill_process_tree(proc):
         pass
 
 
-def run_py_job(job_id, kind, spec, daemon_pool=None, cancel=None, progress=None):
+def run_py_job(job_id, kind, spec, daemon_pool=None, cancel=None, emit=None):
     """执行一个 job（内置 / native oneshot / native daemon），返回与 Go 同形状的 result 事件。"""
     start = time.perf_counter()
     res = {"op": "result", "id": job_id, "ok": False, "kind": kind if isinstance(kind, str) else "",
@@ -213,7 +213,7 @@ def run_py_job(job_id, kind, spec, daemon_pool=None, cancel=None, progress=None)
                 if daemon_pool is None:
                     err = "native worker daemon 需要调度器上下文"
                 else:
-                    out2, nerr = daemon_pool.run(job_id, spec, tms, cancel=cancel, progress=progress)
+                    out2, nerr = daemon_pool.run(job_id, spec, tms, cancel=cancel, emit=emit)
                     if nerr is not None:
                         err = nerr
                     else:
@@ -487,7 +487,8 @@ class _DaemonPool:
                                     **_popen_group_kwargs())
         except OSError as exc:
             return None, "无法启动 native worker: %s" % str(exc)[:300]
-        w = {"key": key, "proc": proc, "q": queue.Queue(), "tail": bytearray(), "idle_timer": None}
+        w = {"key": key, "protocol": 1, "proc": proc, "q": queue.Queue(),
+             "tail": bytearray(), "idle_timer": None}
 
         def stdout_reader():
             """daemon worker stdout 读取线程：按行入队，超长行发 too_long，EOF 发 eof。"""
@@ -549,12 +550,18 @@ class _DaemonPool:
         if not isinstance(obj, dict) or obj.get("op") != "ready":
             self._discard(w)
             return None, "native worker ready 行格式错误（期望 {\"op\":\"ready\"}）"
+        if "protocol" in obj:
+            pv = obj.get("protocol")
+            if isinstance(pv, bool) or not isinstance(pv, int) or pv not in (1, 2):
+                self._discard(w)
+                return None, "native worker 协议版本不支持：%r（支持 1/2）" % (pv,)
+            w["protocol"] = pv
         with self._lock:
             self._live.append(w)
         return w, None
 
     # ---------------- 执行一个 job ----------------
-    def run(self, job_id, spec, tms, cancel=None, progress=None):
+    def run(self, job_id, spec, tms, cancel=None, emit=None):
         """执行一个 daemon job：复用/启动 worker，发 run 等 result。
 
         成功或业务 ok:false 归还 worker；超时、取消、崩溃、坏响应或输出超限则丢弃并杀进程树。
@@ -588,7 +595,10 @@ class _DaemonPool:
             self._release(key, w)
             return None, "已取消"
         try:
-            line = json.dumps({"op": "run", "id": job_id, "spec": request},
+            req = {"op": "run", "id": job_id, "spec": request}
+            if w.get("protocol", 1) >= 2:
+                req["protocol"] = w["protocol"]
+            line = json.dumps(req,
                               ensure_ascii=False, separators=(",", ":")) + "\n"
             w["proc"].stdin.write(line.encode("utf-8"))
             w["proc"].stdin.flush()
@@ -608,20 +618,26 @@ class _DaemonPool:
             if got is None:
                 continue
             kind_, payload = got
-            # 可选流式进度行：{"op":"progress","id":<job id>,"data":...}；继续等 result
+            # 可选中间消息（v2）：progress / heartbeat / partial；heartbeat 续期当前 job 超时窗口
             if kind_ == "line":
                 try:
                     obj = json.loads(payload)
                 except Exception:  # noqa: BLE001
                     obj = None
-                if isinstance(obj, dict) and obj.get("op") == "progress":
+                if isinstance(obj, dict) and obj.get("op") in ("progress", "heartbeat", "partial"):
+                    op = obj.get("op")
                     if obj.get("id") != job_id:
                         self._discard(w)
-                        return None, "native worker progress 消息 id 不匹配"
-                    if progress is not None:
+                        return None, "native worker %s 消息 id 不匹配" % op
+                    if op == "heartbeat":
+                        deadline = time.monotonic() + tms / 1000.0
+                    elif "data" not in obj:
+                        self._discard(w)
+                        return None, "native worker %s 消息非法" % op
+                    if emit is not None:
                         try:
-                            progress(obj.get("data"))
-                        except Exception:  # noqa: BLE001  进度回调失败不影响 job
+                            emit(op, obj.get("data"))
+                        except Exception:  # noqa: BLE001  事件回调失败不影响 job
                             pass
                     continue
             item = got
@@ -734,12 +750,12 @@ class PyScheduler:
                 return
             job_id, kind, spec, cancel = item
 
-            def _on_progress(data, job_id=job_id, kind=kind):
-                self._events.put({"op": "progress", "id": job_id, "kind": kind, "data": data})
+            def _on_emit(op, data, job_id=job_id, kind=kind):
+                self._events.put({"op": op, "id": job_id, "kind": kind, "data": data})
 
             try:
                 msg = run_py_job(job_id, kind, spec, daemon_pool=self._daemon, cancel=cancel,
-                                 progress=_on_progress)
+                                 emit=_on_emit)
             except Exception as exc:  # noqa: BLE001  run_py_job 已兜底；这里再保一层
                 msg = {"op": "result", "id": job_id, "ok": False, "kind": str(kind),
                        "output": "", "error": "PyScheduler 内部错误: %s" % str(exc)[:300],

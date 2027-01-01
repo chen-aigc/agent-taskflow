@@ -1028,8 +1028,8 @@ class Runner:
                 op = msg.get("op")
                 if op == "result":
                     events.put(("go", msg))
-                elif op == "progress":
-                    events.put(("progress", msg))
+                elif op in ("progress", "heartbeat", "partial"):
+                    events.put((op, msg))
                 elif op == "eof":
                     rc = msg.get("returncode")
                     events.put(("go_eof", ("进程已退出（returncode=%s）" % rc) if rc is not None else "进程已退出"))
@@ -1304,12 +1304,14 @@ class Runner:
                             trace.log("step_fail", step=step.name, error=herr)
                             continue
                         mark_done(idx)
-                    elif etype == "progress":
+                    elif etype in ("progress", "heartbeat", "partial"):
                         msg = ev[1]
                         step_name = msg.get("id", "")
                         data = msg.get("data")
-                        self._emit("step_progress", task=st.task_id, step=step_name, data=data)
-                        trace.log("step_progress", step=step_name, data=data)
+                        evname = {"progress": "step_progress", "heartbeat": "step_heartbeat",
+                                  "partial": "step_partial"}[etype]
+                        self._emit(evname, task=st.task_id, step=step_name, data=data)
+                        trace.log(evname, step=step_name, data=data)
                     elif etype == "go":
                         msg = ev[1]
                         job_id = msg.get("id", "")

@@ -22,8 +22,15 @@ from taskflow.state import STATUS_DONE, STATUS_FAILED
 
 DAEMON_SRC = r'''
 import json, os, sys, time
+V1 = "--v1" in sys.argv
+BADPROTO = "--badproto" in sys.argv
 def main():
-    print(json.dumps({"op": "ready"}), flush=True)
+    if BADPROTO:
+        print(json.dumps({"op": "ready", "protocol": 9}), flush=True)
+    elif V1:
+        print(json.dumps({"op": "ready"}), flush=True)
+    else:
+        print(json.dumps({"op": "ready", "protocol": 2}), flush=True)
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -41,7 +48,7 @@ def main():
             continue
         spec = req.get("spec") or {}
         mode = spec.get("mode")
-        if spec.get("sleep_ms"):
+        if spec.get("sleep_ms") and mode != "heartbeat":
             time.sleep(spec["sleep_ms"] / 1000.0)
         if mode == "fail":
             print(json.dumps({"op": "result", "id": rid, "ok": False, "error": "daemon boom"}), flush=True)
@@ -59,7 +66,20 @@ def main():
         if mode == "progress":
             for i in range(2):
                 print(json.dumps({"op": "progress", "id": rid, "data": {"i": i}}), flush=True)
+        if mode == "v2":
+            print(json.dumps({"op": "progress", "id": rid, "data": {"p": 1}}), flush=True)
+            print(json.dumps({"op": "heartbeat", "id": rid, "data": {"hb": 1}}), flush=True)
+            print(json.dumps({"op": "partial", "id": rid, "data": {"part": [1, 2]}}), flush=True)
+            print(json.dumps({"op": "heartbeat", "id": rid}), flush=True)
+        if mode == "heartbeat":
+            total = (spec.get("sleep_ms") or 0) / 1000.0
+            start = time.monotonic()
+            while time.monotonic() - start < total:
+                time.sleep(0.08)
+                print(json.dumps({"op": "heartbeat", "id": rid,
+                                  "data": {"t": round(time.monotonic() - start, 2)}}), flush=True)
         data = {"pid": os.getpid(), "mode": mode, "n": spec.get("n"),
+                "protocol_seen": req.get("protocol"),
                 "env": {"TF_TEST_ENV": os.environ.get("TF_TEST_ENV"),
                         "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES")}}
         print(json.dumps({"op": "result", "id": rid, "ok": True, "data": data}), flush=True)
@@ -166,6 +186,8 @@ def _data(ev):
 def test_daemon_worker_reuse_parallel_and_env(kinds, worker, built, tmp_path):
     _register_daemon(kinds, worker, "py_daemon",
                      env={"TF_TEST_ENV": "gpu-0", "CUDA_VISIBLE_DEVICES": "0"})
+    _register_daemon(kinds, worker, "py_daemon_v1", worker_args=("--daemon", "--v1"))
+    _register_daemon(kinds, worker, "py_daemon_bad", worker_args=("--daemon", "--badproto"))
     engines = [("python", lambda: PyScheduler(workers=4))]
     engines.append(("go", lambda: GoScheduler(built["go"], workers=4)))
     for eng, make in engines:
@@ -208,6 +230,50 @@ def test_daemon_worker_reuse_parallel_and_env(kinds, worker, built, tmp_path):
             prows = [row for row in rp.trace.rows if row.get("event") == "step_progress"]
             assert [row.get("data") for row in prows] == [{"i": 0}, {"i": 1}], (eng, rp.trace.rows)
             assert all(row.get("step") == "jp" for row in prows)
+            # 协议 v2：ready 声明 protocol=2，run 收到 protocol=2；progress/heartbeat/partial 事件转发
+            sched.submit_job("v2a", {"kind": "py_daemon", "mode": "v2", "n": 1})
+            v2evs = []
+            while True:
+                ev = sched.get_event(timeout=20.0)
+                assert ev is not None
+                v2evs.append(ev)
+                if ev.get("op") == "result":
+                    break
+            assert v2evs[-1].get("ok") is True and v2evs[-1].get("id") == "v2a"
+            assert _data(v2evs[-1])["protocol_seen"] == 2
+            v2_mid = [(e.get("op"), e.get("data")) for e in v2evs
+                      if e.get("op") in ("progress", "heartbeat", "partial")]
+            assert v2_mid == [("progress", {"p": 1}), ("heartbeat", {"hb": 1}),
+                              ("partial", {"part": [1, 2]}), ("heartbeat", None)], (eng, v2evs)
+            rv2 = Runner([Step("jv2", None, needs=[], job={"kind": "py_daemon", "mode": "v2", "n": 4})],
+                         tmp_path / ("w_v2_" + eng), scheduler=sched, max_workers=1, fsync=False)
+            stv2 = rv2.run()
+            assert stv2.status == STATUS_DONE, (eng, stv2.error)
+            rows2 = [(row.get("event"), row.get("data")) for row in rv2.trace.rows
+                     if row.get("event") in ("step_progress", "step_heartbeat", "step_partial")]
+            assert rows2 == [("step_progress", {"p": 1}), ("step_heartbeat", {"hb": 1}),
+                             ("step_partial", {"part": [1, 2]}), ("step_heartbeat", None)], (eng, rv2.trace.rows)
+            assert all(row.get("step") == "jv2" for row in rv2.trace.rows
+                       if row.get("event") in ("step_progress", "step_heartbeat", "step_partial"))
+            # 心跳续期：600ms job 在 300ms 超时窗口内持续心跳 → 成功（无心跳会超时）
+            sched.submit_job("hb1", {"kind": "py_daemon", "mode": "heartbeat", "sleep_ms": 600, "n": 1},
+                             timeout_ms=300)
+            hbevs = []
+            while True:
+                ev = sched.get_event(timeout=20.0)
+                assert ev is not None
+                hbevs.append(ev)
+                if ev.get("op") == "result":
+                    break
+            assert hbevs[-1].get("ok") is True and hbevs[-1].get("id") == "hb1", (eng, hbevs[-1])
+            assert any(e.get("op") == "heartbeat" for e in hbevs), (eng, hbevs)
+            # 旧 worker（ready 无 protocol）：兼容，run 不带 protocol 字段
+            old = _one(sched, "old1", {"kind": "py_daemon_v1", "mode": "calc", "n": 2})
+            od = _data(old)
+            assert od["protocol_seen"] is None and od["n"] == 2, (eng, od)
+            # 不支持的协议版本：job 失败并给出协议版本错误
+            badp = _one(sched, "badp", {"kind": "py_daemon_bad", "mode": "calc", "n": 1})
+            assert badp["ok"] is False and "协议版本" in badp["error"], (eng, badp)
     # 空闲回收：daemon_idle_ms 超时后空闲 worker 被关闭，下一次 job 新起 PID
     for eng, make in (("python", lambda: PyScheduler(workers=1, daemon_idle_ms=120)),
                       ("go", lambda: GoScheduler(built["go"], workers=1, daemon_idle_ms=120))):

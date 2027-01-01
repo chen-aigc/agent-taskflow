@@ -187,8 +187,8 @@ func main() {
 		go func() {
 			defer wg.Done()
 			for j := range jobs {
-				res := runJob(j, func(data json.RawMessage) {
-					write(map[string]any{"op": "progress", "id": j.ID, "kind": j.Kind, "data": data})
+				res := runJob(j, func(op string, data json.RawMessage) {
+					write(map[string]any{"op": op, "id": j.ID, "kind": j.Kind, "data": data})
 				})
 				// 先摘掉取消句柄再写结果：Runner 收到结果后可能立刻用同一 id 重试提交
 				runMu.Lock()
@@ -256,10 +256,10 @@ func main() {
 	closeAllDaemons()
 }
 
-func runJob(j job, progress ...func(json.RawMessage)) result {
-	var progressFn func(json.RawMessage)
-	if len(progress) > 0 {
-		progressFn = progress[0]
+func runJob(j job, emit ...func(string, json.RawMessage)) result {
+	var emitFn func(string, json.RawMessage)
+	if len(emit) > 0 {
+		emitFn = emit[0]
 	}
 	start := time.Now()
 	res := result{Op: "result", ID: j.ID, Kind: j.Kind, ExitCode: 0}
@@ -278,7 +278,7 @@ func runJob(j job, progress ...func(json.RawMessage)) result {
 			tms = timeoutMillis(spec.TimeoutMs)
 		}
 	} else {
-		output, err = runNative(j.ID, j.Kind, j.Spec, baseCtx, progressFn)
+		output, err = runNative(j.ID, j.Kind, j.Spec, baseCtx, emitFn)
 	}
 	if err == nil && tms > 0 {
 		ctx, cancel := context.WithTimeout(baseCtx, time.Duration(tms)*time.Millisecond)
@@ -358,7 +358,7 @@ func runJob(j job, progress ...func(json.RawMessage)) result {
 // runNative：执行自定义 native worker（C++/CUDA/GPU 等行业算子）。
 //   - spec.mode == "daemon" → 常驻热池（runDaemonJob，worker 只启动一次、多 job 复用）
 //   - 否则 → 一次性 worker（runOneshotJob：每个 job 启动一次，stdout 一行 JSON）
-func runNative(jobID, kind string, raw json.RawMessage, ctx context.Context, progress func(json.RawMessage)) (string, error) {
+func runNative(jobID, kind string, raw json.RawMessage, ctx context.Context, emit func(string, json.RawMessage)) (string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", fmt.Errorf("不支持的 job kind: %q（固定内置：primes / hash / sleep）", kind)
 	}
@@ -370,7 +370,7 @@ func runNative(jobID, kind string, raw json.RawMessage, ctx context.Context, pro
 		if len(ns.Spawn) == 0 {
 			return "", errors.New("native worker 缺少 spawn")
 		}
-		return runDaemonJob(jobID, kind, &ns, ctx, progress)
+		return runDaemonJob(jobID, kind, &ns, ctx, emit)
 	}
 	if len(ns.Argv) == 0 {
 		return "", fmt.Errorf("不支持的 job kind: %q（固定内置：primes / hash / sleep）", kind)

@@ -65,6 +65,7 @@ type lineMsg struct {
 
 type daemonWorker struct {
 	key       string
+	protocol  int
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
 	stderr    *tailBuffer
@@ -211,6 +212,15 @@ func spawnDaemon(spawn []string, env map[string]string, maxOut int64, startupMs 
 		discardDaemon(w)
 		return nil, errors.New("native worker ready 行格式错误（期望 {\"op\":\"ready\"}）")
 	}
+	w.protocol = 1
+	if raw, ok := ready["protocol"]; ok {
+		f, ok := raw.(float64)
+		if !ok || (f != 1 && f != 2) {
+			discardDaemon(w)
+			return nil, fmt.Errorf("native worker 协议版本不支持：%v（支持 1/2）", raw)
+		}
+		w.protocol = int(f)
+	}
 	return w, nil
 }
 
@@ -348,7 +358,7 @@ func closeAllDaemons() {
 }
 
 // runDaemonJob 执行一个常驻 worker job（由 runNative 在 spec.mode == "daemon" 时调用）。
-func runDaemonJob(jobID, kind string, ns *nativeSpec, ctx context.Context, progress func(json.RawMessage)) (string, error) {
+func runDaemonJob(jobID, kind string, ns *nativeSpec, ctx context.Context, emit func(string, json.RawMessage)) (string, error) {
 	if ctx != nil && ctx.Err() == context.Canceled {
 		return "", errors.New("已取消")
 	}
@@ -383,10 +393,14 @@ func runDaemonJob(jobID, kind string, ns *nativeSpec, ctx context.Context, progr
 		return "", errors.New("已取消")
 	}
 	req := struct {
-		Op   string          `json:"op"`
-		ID   string          `json:"id"`
-		Spec json.RawMessage `json:"spec"`
+		Op       string          `json:"op"`
+		ID       string          `json:"id"`
+		Spec     json.RawMessage `json:"spec"`
+		Protocol int             `json:"protocol,omitempty"`
 	}{Op: "run", ID: jobID, Spec: ns.Request}
+	if w.protocol >= 2 {
+		req.Protocol = w.protocol
+	}
 	line, e := json.Marshal(req)
 	if e != nil {
 		discardDaemon(w)
@@ -420,21 +434,38 @@ func runDaemonJob(jobID, kind string, ns *nativeSpec, ctx context.Context, progr
 		if msg.err != nil {
 			break
 		}
-		// 可选流式进度：{"op":"progress","id":<job id>,"data":<任意 JSON>}；不消耗额外超时
+		// 可选中间消息（v2）：progress / heartbeat / partial；heartbeat 续期当前 job 超时窗口
 		var ev struct {
 			Op   string          `json:"op"`
 			ID   string          `json:"id"`
 			Data json.RawMessage `json:"data"`
 		}
-		if e := json.Unmarshal([]byte(msg.line), &ev); e != nil || ev.Op != "progress" {
+		if e := json.Unmarshal([]byte(msg.line), &ev); e != nil ||
+			(ev.Op != "progress" && ev.Op != "heartbeat" && ev.Op != "partial") {
 			break
 		}
-		if ev.ID != jobID || len(ev.Data) == 0 || !json.Valid(ev.Data) {
+		if ev.ID != jobID {
 			discardDaemon(w)
-			return "", errors.New("native worker progress 消息非法或 id 不匹配")
+			return "", fmt.Errorf("native worker %s 消息 id 不匹配", ev.Op)
 		}
-		if progress != nil {
-			progress(ev.Data)
+		if ev.Op == "heartbeat" {
+			if len(ev.Data) > 0 && !json.Valid(ev.Data) {
+				discardDaemon(w)
+				return "", errors.New("native worker heartbeat 消息非法")
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(time.Duration(tms) * time.Millisecond)
+		} else if len(ev.Data) == 0 || !json.Valid(ev.Data) {
+			discardDaemon(w)
+			return "", fmt.Errorf("native worker %s 消息非法", ev.Op)
+		}
+		if emit != nil {
+			emit(ev.Op, ev.Data)
 		}
 	}
 	if msg.err != nil {

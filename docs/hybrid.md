@@ -132,8 +132,8 @@ steps = [Step("g", None, needs=[], timeout=120, retries=2,
 
 - **注册是代码级、受信配置**（与业务代码同级），进程级注册表；不是运行期插件发现/不受信输入。`normalize(job) -> dict` 校验并返回白名单字段（缺 `kind` 自动补）；`argv` 仅 oneshot 使用；`worker`（可执行文件路径或命令前缀列表）+ `worker_args` 用于 daemon；`env` 为 `{str: str}`；`version` 显式身份；`max_output`、`startup_timeout_ms` 校验范围。
 - **一次性契约**：可执行文件收 `argv`，stdout 一行 JSON 作为 `StepResult.data`（退出码 0）；错误写 stderr 并非 0 退出；不经 shell；硬超时杀进程树；stdout ≤ `max_output`、stderr 尾部 ≤ 64KiB；结果必须确定。
-- **常驻契约（daemon）**：worker 启动后打印 `{"op":"ready"}`（≤ `startup_timeout_ms`，默认 30s）→ 每个 job 收一行 `{"op":"run","id":"<job id>","spec":{规范化字段}}` → 可在 result 前输出 0..N 条 `{"op":"progress","id":"<job id>","data":<任意 JSON>}` → 回 `{"op":"result","id":"<job id>","ok":true,"data":<任意 JSON>}` 或 `{"ok":false,"error":"..."}` → `{"op":"shutdown"}` 退出。同一 worker 顺序处理多个 job（同 PID 复用）；并发靠多个 worker（Go `-workers` / Python `workers`）。
-- **progress 转发**（Go 与 Python 一致）：调度器把 daemon worker 的 progress 行转发为 `{"op":"progress","id","kind","data"}` 事件（get_event 可读）；Runner 收到后写 `step_progress` 事件 + trace（带 step/data）；progress 不替代 result、不重置超时；id 不匹配/非法 data → 丢弃 worker 并报错；oneshot 不支持 progress。
+- **常驻契约（daemon）**：worker 启动后打印 `{"op":"ready"}`（v1）或 `{"op":"ready","protocol":2}`（v2；protocol 仅接受 1/2，缺省 1）；≤ `startup_timeout_ms`（默认 30s）→ 每个 job 收一行 `{"op":"run","id":"<job id>","spec":{规范化字段}}`（v2 worker 额外带 `"protocol":2`）→ 可在 result 前输出 0..N 条 `{"op":"progress","id":"<job id>","data":<任意 JSON>}`、`{"op":"heartbeat","id":"<job id>","data":<任意 JSON，可省略>}`（续期超时窗口）或 `{"op":"partial","id":"<job id>","data":<任意 JSON>}` → 回 `{"op":"result","id":"<job id>","ok":true,"data":<任意 JSON>}` 或 `{"ok":false,"error":"..."}` → `{"op":"shutdown"}` 退出。同一 worker 顺序处理多个 job（同 PID 复用）；并发靠多个 worker（Go `-workers` / Python `workers`）。
+- **progress 转发**（Go 与 Python 一致）：调度器把 daemon worker 的 progress/heartbeat/partial 行转发为同 op 的 `{"op":"...","id","kind","data"}` 事件（get_event 可读）；Runner 收到后写 `step_progress`/`step_heartbeat`/`step_partial` 事件 + trace（带 step/data）；progress/partial 不替代 result、不重置超时；heartbeat 续期当前 job 超时窗口（每次续满 tms）；id 不匹配/非法 data → 丢弃 worker 并报错；oneshot 不支持这些中间消息。
 - **热池语义**（Go 与 Python 一致）：按 `(spawn, env, max_output)` 分池；空闲 worker 复用；`ok:false` 业务错误后仍复用；超时 / 坏 JSON / 崩溃 / 输出超限 → 杀进程树并丢弃，后续 job 自动重起；启动超时/ready 非法 → 该 job 失败（不会空转）；可选 `daemon_idle_ms>0` 时，空闲超过阈值自动 graceful shutdown（先 shutdown 等 1s 再杀进程树；Go 用 AfterFunc + 池锁判定仍空闲才回收，Python 用 daemon Timer 同样判定），下次 job 自动重起。
 - **worker 版本进 key**：`version` 非空 → `native_identity="version:vN"`；否则若给了 `worker` → `sha256:<16 位>`（对命令前缀中的现存文件内容 + 路径一起 hash；如 [python.exe, worker.py] 会覆盖脚本内容）。`native_identity` 与 `Step.version` 都进 key：换 worker 二进制/模型权重但 job 字段不变 → 重新执行/缓存失效；身份未变的复跑幂等跳过。内置 `primes/hash/sleep` 与未设身份的旧式自定义 kind 的 key 不变（兼容）。
 - **env 注入**：一次性/常驻 worker 启动时合并 `os.environ` + 注册的 `env`（同名覆盖），如 `CUDA_VISIBLE_DEVICES=0`、`OMP_NUM_THREADS=4`；测试验证 worker 能读到注入值且保留其他环境变量。
@@ -348,8 +348,8 @@ hybrid/cpp/cuda_worker.cu         CUDA C++ 参考 worker（daemon；nvcc 12.4 �
 hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有 g++ 时；产物 hybrid/bin/，gitignore）
 src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 305 行）
 src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 324 行）
-src/taskflow/py_scheduler.py      PyScheduler（约 826 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
-src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event + Step.when + 审批人工覆盖 + 动态 fan-out + 子工作流（约 2,011 行）
+src/taskflow/py_scheduler.py      PyScheduler（约 842 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
+src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event + Step.when + 审批人工覆盖 + 动态 fan-out + 子工作流 + 协议 v2 事件（约 2,013 行）
 src/taskflow/state.py             状态/journal + journal 兜底恢复 + state.json.bak（约 567 行）
 src/taskflow/cli.py               运维 CLI（约 716 行；inspect/approve（--data/--data-file）/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact）
 src/taskflow/__main__.py          `python -m taskflow` 入口（8 行）
