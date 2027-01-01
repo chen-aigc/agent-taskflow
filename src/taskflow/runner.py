@@ -160,7 +160,8 @@ class Step:
 
     def __init__(self, name, fn=None, retries=1, fallback=None, description="", cache=False,
                  needs=None, job=None, timeout=None, retry_delay=0.0, retry_backoff=2.0,
-                 retry_max_delay=30.0, retry_jitter=0.0, version=None):
+                 retry_max_delay=30.0, retry_jitter=0.0, version=None,
+                 token_budget=None, cost_budget_si=None):
         self.name = name
         self.fn = fn
         # 混血步骤：fn=None + job={kind: cpp|go|sleep, ...}，由 Runner 提交给 Go 并发池执行；
@@ -207,6 +208,12 @@ class Step:
         if version is not None and (isinstance(version, bool) or not isinstance(version, (str, int, float))):
             raise ValueError("Step.version 必须是字符串/数字或 None：%r" % (version,))
         self.version = version
+        # 单步预算：本步记录的成本超过上限时任务失败（与任务级预算一样具有粘性；不进入 key）
+        for label, value in (("token_budget", token_budget), ("cost_budget_si", cost_budget_si)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                raise ValueError("Step.%s 必须是非负整数或 None：%r" % (label, value))
+        self.token_budget = token_budget
+        self.cost_budget_si = cost_budget_si
 
     def __repr__(self):
         return "Step(%r)" % self.name
@@ -338,6 +345,18 @@ class Runner:
                 self._emit("failed", task=st.task_id, error=berr)
                 self.trace.log("step_fail", error=berr)
                 return st
+            serr = self._steps_budget_error(self.state)
+            if serr is not None:
+                st = self.state
+                st.status = STATUS_FAILED
+                st.error = serr
+                st.waiting_step = ""
+                st.approved_step = ""
+                st.waiting_input = {}
+                self.store.save(st)
+                self._emit("failed", task=st.task_id, error=serr)
+                self.trace.log("step_fail", error=serr)
+                return st
             if self._wait_timeout_error(self.state) is not None:
                 return self.state
             if self._has_jobs:
@@ -436,6 +455,35 @@ class Runner:
             return "成本超预算：tokens %d > %d" % (st.total_tokens(), self._token_budget)
         if self._cost_budget_si is not None and st.total_cost_si() > self._cost_budget_si:
             return "成本超预算：cost_si %d > %d" % (st.total_cost_si(), self._cost_budget_si)
+        return None
+
+    @staticmethod
+    def _step_budget_error(step, entry):
+        """检查单步预算（Step.token_budget / cost_budget_si）；超限返回错误文案，否则 None。"""
+        tb = getattr(step, "token_budget", None)
+        cb = getattr(step, "cost_budget_si", None)
+        if tb is None and cb is None:
+            return None
+        data = entry if isinstance(entry, dict) else {}
+        try:
+            tokens = int(data.get("tokens") or 0)
+            cost = int(data.get("cost_si") or 0)
+        except (TypeError, ValueError):
+            return None
+        if tb is not None and tokens > tb:
+            return "步骤 %s 超预算：tokens %d > %d" % (step.name, tokens, tb)
+        if cb is not None and cost > cb:
+            return "步骤 %s 超预算：cost_si %d > %d" % (step.name, cost, cb)
+        return None
+
+    def _steps_budget_error(self, st):
+        """检查已记录步骤是否超过各自 Step 预算（预算失败粘性）；返回第一个错误或 None。"""
+        for step in self.steps:
+            entry = (st.steps or {}).get(step.name)
+            if isinstance(entry, dict):
+                err = self._step_budget_error(step, entry)
+                if err is not None:
+                    return err
         return None
 
     def _cancel_error(self):
@@ -615,6 +663,9 @@ class Runner:
             self._emit("step_ok", task=st.task_id, step=step.name,
                              tokens=sr.tokens, cost_si=sr.cost_si, source=sr.source)
             trace.log("step_ok", step=step.name, tokens=sr.tokens, source=sr.source)
+            sberr = self._step_budget_error(step, entry)
+            if sberr is not None:
+                return sberr
             berr = self._budget_error(st)
             if berr is not None:
                 return berr
@@ -667,6 +718,10 @@ class Runner:
                     if pnote is not None:
                         paused = True
                         pause_note = pnote
+                # 预算超限：停止等待在跑 Python 线程（软放弃），尽快落盘 failed
+                if failed_error is not None and "超预算" in failed_error:
+                    pool.abandon = True
+                    break
                 # 1) 有界提交：就绪队列最多把空位填满；能跳过/缓存命中的直接内联处理（不占 worker）
                 while (failed_error is None and waiting is None and not paused and ready
                        and len(pending) < self.max_workers and not self._deadline_hit()):
@@ -914,6 +969,9 @@ class Runner:
             self._emit("step_ok", task=st.task_id, step=step.name,
                              tokens=sr.tokens, cost_si=sr.cost_si, source=sr.source)
             trace.log("step_ok", step=step.name, tokens=sr.tokens, source=sr.source)
+            sberr = self._step_budget_error(step, entry)
+            if sberr is not None:
+                return sberr
             berr = self._budget_error(st)
             if berr is not None:
                 return berr
@@ -1046,6 +1104,13 @@ class Runner:
                         if pnote is not None:
                             paused = True
                             pause_note = pnote
+                    # 预算超限：取消在途 job、软放弃在跑 Python 线程，尽快落盘 failed
+                    if failed_error is not None and "超预算" in failed_error:
+                        self._cancel_pending_jobs(scheduler, pending_go)
+                        pending_go.clear()
+                        delayed_go.clear()
+                        pool.abandon = True
+                        break
                     if (self._deadline_hit() and failed_error is None and waiting is None):
                         failed_error = self._timeout_error()
                         self._cancel_pending_jobs(scheduler, pending_go)
@@ -1392,6 +1457,16 @@ class Runner:
                              tokens=sr.tokens, cost_si=sr.cost_si, source=sr.source)
             self.trace.log("step_ok", step=step.name, tokens=sr.tokens,
                            source=sr.source)
+            sberr = self._step_budget_error(step, entry)
+            if sberr is not None:
+                st.status = STATUS_FAILED
+                st.error = sberr
+                st.approved_step = ""
+                st.waiting_input = {}
+                self.store.save(st)
+                self._emit("failed", task=st.task_id, step=step.name, error=sberr)
+                self.trace.log("step_fail", step=step.name, error=sberr)
+                return st
             berr = self._budget_error(st)
             if berr is not None:
                 st.status = STATUS_FAILED

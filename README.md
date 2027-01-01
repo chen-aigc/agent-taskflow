@@ -36,7 +36,7 @@
 - **持久化**：`state.json` 原子写 + `steps.jsonl` 追加 journal；崩溃后从磁盘状态/键恢复；`state.json` 损坏时从 journal 重放。
 - **重试与降级**：`retries`、`retry_delay/backoff/max_delay/jitter`、`fallback`、WAITING 人工审批。
 - **执行层可替换**：Go 原生内置 `primes/hash/sleep`、native worker（oneshot / daemon 热池）；无 Go 时自动回退 `PyScheduler`。
-- **运行控制**：`task_timeout` / `run(timeout=)`、`token_budget` / `cost_budget_si`、`wait_timeout` 等待超时、`on_event` 回调（可选异步 `on_event_async`）、`events_max` / `trace_max_rows` 保留上限、`metrics()` 指标快照；`python -m taskflow` 运维 CLI（含 `cache-stats`）。
+- **运行控制**：`task_timeout` / `run(timeout=)`、任务级 `token_budget` / `cost_budget_si`（`Step` 亦支持单步预算）、`wait_timeout` 等待超时、`on_event` 回调（可选异步 `on_event_async`）、`events_max` / `trace_max_rows` 保留上限、`metrics()` 指标快照；`python -m taskflow` 运维 CLI（含 `cache-stats`）。
 - **可选 GPU/native 计算**：C++ worker、CuPy、PyTorch CUDA、CUDA C++ 参考 worker；核心不依赖这些库。
 
 ## 安装与构建

@@ -182,7 +182,7 @@ steps = [Step("g", None, needs=[], timeout=120, retries=2,
 | 每步超时 | `Step(timeout=秒)` → `spec.timeout_ms` 覆盖调度器 `job_timeout_ms`：内置 `primes/hash` 检查 context、`sleep` 到点取消；native 到点杀进程树；错误如 `primes 超时（40ms）`/`native 超时（150ms）`。Python 步骤是软超时（daemon 线程无法强杀） |
 | 任务级超时/取消 | `Runner(task_timeout=秒)` / `r.run(timeout=秒)`：到点停止提交新步骤 + 调 `scheduler.cancel(job_id)`（Go 协议 `cancel` / PyScheduler 取消事件）：内置算子协作检查、oneshot 杀进程树、daemon 取消当前 job 并丢弃 worker（后续重起）；结果 `已取消`；并行/混血在跑 Python 线程软放弃（`ThreadPoolExecutor.shutdown(wait=False, cancel_futures=True)`）；顺序模式在步骤间检查；任务 `failed`，error=`任务超时（Ns）`；同一调度器之后仍可用 |
 | 等待超时 | `Runner(wait_timeout=秒)`：waiting 超过上限后，下一次 run()/approve() 收尾 failed（错误 `等待人工确认超时（Ns）`）；基于进入 waiting 的 state.updated；非后台定时器 |
-| 成本预算 | `Runner(token_budget=..., cost_budget_si=...)`：run 开始前与步骤落盘后累计超限 → `failed`（`成本超预算：tokens X > Y` / `cost_si X > Y`），不再提交新步骤（在途不追溯取消）；预算失败粘性，同预算重跑仍 failed，提高预算后新建 Runner 可恢复；未超限正常 done |
+| 成本预算 | `Runner(token_budget=..., cost_budget_si=...)` 与 `Step(token_budget=..., cost_budget_si=...)`：run 开始前与步骤落盘后累计/单步超限 → `failed`（`成本超预算：tokens X > Y` / `cost_si X > Y` 或 `步骤 <name> 超预算：...`），不再提交新步骤；并行/混血软放弃在跑 Python 线程并取消在途 job，尽快收尾（Python 线程不可强杀）；预算失败粘性，同预算重跑仍 failed，提高预算后新建 Runner 可恢复；未超限正常 done |
 | 事件回调 | `Runner(on_event=fn)`：`fn(name, fields)` 收到 run_start/step_ok/wait/done/failed 等（与 events.jsonl 同名字段）；默认同步，`on_event_async=True` 在 run() 内后台线程按序派发并在结束前排空；回调抛异常被吞并写 trace（`event_callback_error`），不影响任务；`events_max` 自动裁剪事件、`trace_max_rows` 限制内存轨迹 |
 | 运维 CLI | `python -m taskflow inspect [--json] / approve --note --by / reject --note --by / cancel --note / pause --note / resume / list / cache-stats / gc / events --tail --follow / trim-events --keep / compact`；只读写 workdir 文件，不执行步骤；approve/trim/compact 持单写者锁（占用时退出码 3）；cancel 对运行中写 .cancel、waiting 直接 failed、非运行/等待返回 1；非 waiting 的 approve 退出码 1，错误目录退出码 2 |
 | WAITING / approve / reject | job 作业不返回 WAITING；Python 步骤 WAITING 时批准前不提交依赖它的作业；`approve(note, by)` 后已完成跳过、只补跑等待/未跑步骤；`reject(note, by)` 置 failed 并清空审批字段，之后重新 run() 可再次进入等待 |
@@ -325,7 +325,7 @@ python benchmarks/hybrid_race_check.py --go-bin /tmp/go_scheduler_race --rounds 
 - **计算后端**：内置 `primes/hash/sleep` + 代码级注册的 native worker（C++/CUDA/GPU/任意可执行；一次性或常驻热池）；worker 的 `normalize`/`argv`/`worker`/`env` 由注册方负责（受信代码）；不是运行期不受信插件；**不做** GPU 显存/多卡配额调度（env 注入 + worker/上层自管）、不做分布式/跨机器 GPU 调度。
 - **常驻 worker 边界**：worker 内一个 job 串行处理（批处理由 worker 自己做）；热池按 (spawn, env, max_output) 分组、不跨 env 复用；`ok:false` 复用、超时/崩溃/坏响应/洪泛丢弃重起；空闲 worker 数 ≤ `workers`；不保证杀故意 detached 的孙进程；**不强制** CPU/内存/磁盘配额；**CuPy、PyTorch CUDA 与 CUDA C++ 三个 GPU 后端均已在本机真机验证**（RTX 3060；见 [gpu_verification.md](gpu_verification.md) 与 [verification.md](verification.md)），**ASan/UBSan 已用 Docker Linux g++ 14.2 验证**；Windows 原生 nvcc/MSVC 未安装；`--device cpu` smoke 仍通过。
 - **Python 保底**：内置算子受 GIL 限制（性能见八）；native worker 在保底里是子进程/热池，可并行；在进程内执行内置算子、无跨进程隔离；回退只影响执行引擎与内置 `source` 前缀（`python:*`），不影响 key/结果/恢复语义。
-- 超时：Go 内置 job 硬超时（检查 context，无孤儿进程）；native 到点杀进程树（尽力而为，见七）；Python 步骤软超时（线程不能强杀）。**任务级** `task_timeout`/`run(timeout=)`：并行/混血在跑 Python 线程软放弃；顺序模式只在步骤间检查；job 取消后结果 `已取消`；预算超限不追溯取消在途 job；on_event 回调同步执行（耗时会拖慢调度，异常被吞只写 trace）；CLI approve 无鉴权（与 Runner.approve 同信任边界）。
+- 超时：Go 内置 job 硬超时（检查 context，无孤儿进程）；native 到点杀进程树（尽力而为，见七）；Python 步骤软超时（线程不能强杀）。**任务级** `task_timeout`/`run(timeout=)`：并行/混血在跑 Python 线程软放弃；顺序模式只在步骤间检查；job 取消后结果 `已取消`；预算超限会软放弃在跑 Python 线程并取消在途 job（Python 线程不可强杀）；on_event 回调同步执行（耗时会拖慢调度，异常被吞只写 trace）；CLI approve 无鉴权（与 Runner.approve 同信任边界）。
 - 持久化：默认 `fsync=True` 掉电安全（较慢），`fsync=False` 快速档掉电可能丢尾部；单写者锁（`lock_timeout` 仅重试），POSIX 删除 `.lock` 可绕过；状态/缓存无签名；workdir 必须私有；`state.json` 损坏/删除时优先从 `state.json.bak` 恢复任务级字段并叠加 `steps.jsonl` 重放已完成步骤（按 key 跳过）；备份也不可用时才退回 journal-only（任务级字段依赖 Runner 参数）；无有效 journal 行时只能重跑；写失败（只读/磁盘满/权限）fail-fast 抛 `OSError`，恢复后只补未完成步骤。
 - 大结果内联 journal/内存（GB 级请存路径）；默认 `prior` 取全部前序（用 `needs` 限制）；10 万步 RSS 约 162MB（含 trace.rows）；超大步骤名（>8MB）会让 Go scanner 退出（fail-closed）。
 - Python 侧仍纯标准库；Go 组件需 Go 1.21+ 构建（本机 1.23.4）；C++ 参考 worker 需 g++（无 g++ 自动跳过）；macOS 由 CI 覆盖（无本地实测）；12 分钟主 + 2 分钟 chaos 的 soak 不放进每次 push 的 CI（本地/夜间跑）；不装 Go 也能用（自动 Python 保底）。
@@ -344,7 +344,7 @@ hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有
 src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 304 行）
 src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 318 行）
 src/taskflow/py_scheduler.py      PyScheduler（约 738 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
-src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event（约 1,605 行）
+src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event（约 1,680 行）
 src/taskflow/state.py             状态/journal + journal 兜底恢复 + state.json.bak（约 567 行）
 src/taskflow/cli.py               运维 CLI（约 634 行；inspect/approve/reject/cancel/pause/resume/list/cache-stats/gc/events/trim-events/compact）
 src/taskflow/__main__.py          `python -m taskflow` 入口（8 行）

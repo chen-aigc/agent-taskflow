@@ -20,7 +20,7 @@ Step(
     name, fn=None, retries=1, fallback=None, description="", cache=False,
     needs=None, job=None, timeout=None,
     retry_delay=0.0, retry_backoff=2.0, retry_max_delay=30.0, retry_jitter=0.0,
-    version=None,
+    version=None, token_budget=None, cost_budget_si=None,
 )
 ```
 
@@ -38,6 +38,8 @@ Step(
 | `retry_backoff` | `>=1` 的数；默认 2.0 |
 | `retry_jitter` | `[0,1]`；在计算出的延迟上乘 `1 + U(-jitter, jitter)`，结果不小于 0 |
 | `version` | `str/int/float` 或 `None`；非 `None` 时进步骤 key（变更即重跑/缓存失效） |
+| `token_budget` | 非负整数或 `None`；单步结果 `tokens` 超限 → 任务 `failed`（错误 `步骤 <name> 超预算：tokens X > Y`）；具有粘性（同预算重跑仍 failed），不进入 key |
+| `cost_budget_si` | 非负整数或 `None`；单步 `cost_si` 超限同理（错误 `步骤 <name> 超预算：cost_si X > Y`） |
 | `description` | 字符串说明（不参与 key） |
 
 ### `WAITING`
@@ -86,7 +88,7 @@ Runner(
 | `on_event_async` | bool，默认 `False`；`True` 时 `run()` 内回调在后台线程按序派发（不阻塞步骤调度），结束/关闭前排队并排空；`run()` 外（如 `approve`）回退同步 |
 | `events_max` | 正整数或 `None`（默认不自动裁剪）；每累计 `events_max` 条新事件自动把 `events.jsonl` 裁剪到最近 `events_max` 条（两次裁剪间最多约 2× 上限）；裁剪失败只写 trace `events_trim_error` |
 | `trace_max_rows` | 正整数或 `None`（默认不限制）；只保留内存 `trace.rows` 最近 N 条（文件仍完整；`summary()` 基于保留的 rows） |
-| `cost_budget_si` / `token_budget` | 非负整数或 `None`；`run()` 开始前与每步落盘后检查累计值，超限 → failed；已超限时同一预算重跑仍 failed（不执行步骤），新建 Runner 提高预算后可恢复 |
+| `cost_budget_si` / `token_budget` | 非负整数或 `None`；`run()` 开始前与每步落盘后检查累计值，超限 → failed（`成本超预算：...`）；并行/混血超限时软放弃在跑 Python 线程并取消在途 job，尽快收尾；已超限时同一预算重跑仍 failed（不执行步骤），新建 Runner 提高预算后可恢复。规则同样适用于 `Step(token_budget=.../cost_budget_si=...)` 单步预算 |
 | `task_timeout` | 正数秒或 `None`；任务级 deadline；`run(timeout=)` 可覆盖 |
 | `wait_timeout` | 正数秒或 `None`；WAITING 等待人工确认的最长时间（以进入 waiting 时写入的 `state.updated` 计时）；超时后下一次 `run()` 或 `Runner.approve()` 把任务收尾为 `failed`，错误 `等待人工确认超时（Ns）`，清空 waiting/审批字段并写 `failed` 事件 + trace `wait_timeout` |
 

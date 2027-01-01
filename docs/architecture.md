@@ -161,7 +161,7 @@ running --pause 请求（在途收尾后）--> paused --resume 或直接 run()--
 | 机制 | 行为 |
 |---|---|
 | `Runner(task_timeout=秒)` / `run(timeout=秒)` | 到 deadline 后停止提交新步骤；取消在途 job（`scheduler.cancel(job_id)`）；结束状态 `failed`，`error="任务超时（Ns）"`；`run(timeout=)` 覆盖构造参数；同一 scheduler 之后仍可复用 |
-| `token_budget` / `cost_budget_si` | `run()` 开始前与每步落盘后都检查累计值；超限即 `failed`（`成本超预算：...`）并停止提交新步骤；不追溯取消在途步骤。预算失败具有粘性：同一预算再次 `run()` 仍直接 failed，不会把已超限任务跳过步骤后标成 done；只有新建 Runner 提高预算才可继续 |
+| `token_budget` / `cost_budget_si`（任务级与 `Step` 级） | `run()` 开始前与每步落盘后都检查累计值（以及每个已记录步骤的 `Step.token_budget`/`cost_budget_si`）；超限即 `failed`（`成本超预算：...` / `步骤 <name> 超预算：...`）并停止提交新步骤；并行/混血会软放弃在跑 Python 线程并取消在途 job（不等待其自然结束；Python 线程不可强杀仍可能继续运行）。预算失败具有粘性：同一预算再次 `run()` 仍直接 failed，不会把已超限任务跳过步骤后标成 done；只有新建 Runner 提高（任务或步骤）预算才可继续 |
 | `wait_timeout` | 状态为 `waiting` 且距进入等待（`state.updated`）超过该秒数时，下一次 `run()` 或 `Runner.approve()` 收尾为 `failed`，`error="等待人工确认超时（Ns）"`，清空 waiting/审批字段并写 `failed` 事件 + trace `wait_timeout`；未超时行为不变；不是后台定时器 |
 | `metrics()` | 返回 JSON 可序列化指标快照：`task_id/status/steps_planned/steps_recorded/steps_ok/tokens/cost_si/duration_s/trace`（trace 汇总受 `trace_max_rows` 影响） |
 | `on_event=fn` / `on_event_async` | `fn(name, fields)` 默认同步调用；`on_event_async=True` 时 `run()` 内后台线程按序派发（不阻塞调度），结束/关闭前排队并排空，`run()` 外事件回退同步；事件同时追加到 `events.jsonl`；回调异常被吞并写入 trace `event_callback_error`，不影响任务 |
@@ -184,7 +184,7 @@ running --pause 请求（在途收尾后）--> paused --resume 或直接 run()--
 | worker 崩溃/非 JSON/输出超限/超时 | 当前 job 失败，进入 retry → fallback → failed；daemon/oneshot worker 被丢弃/重起，不影响其他 kind |
 | Go 调度器意外退出 | 在途 job 失败、停止提交；任务 failed，error 提示 Go 调度器意外退出；新调度器 + 同 workdir 可恢复 |
 | on_event 回调抛异常 | 吞掉异常，trace 记录 `event_callback_error`；任务继续 |
-| 预算超限 | 当前步骤已落盘后任务 failed；在途步骤不追溯取消 |
+| 预算超限 | 当前步骤已落盘后任务 failed；并行/混血软放弃在跑 Python 线程并取消在途 job，尽快收尾（Python 线程不可强杀） |
 | `StepResult(ok=False)` | 记录 `ok=false`，不重试/不失败；下次 run 重跑该步 |
 
 ## 10. 边界与不变量

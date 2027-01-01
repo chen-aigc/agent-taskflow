@@ -119,7 +119,7 @@ Python 保底         无 Go / 不传 scheduler 时自动 PyScheduler：内置�
 Native worker       register_job_kind(name, normalize, argv|worker, mode, env, version)；oneshot argv 一行 JSON 或 daemon 热池（ready/run/result/shutdown，同 PID 复用）；硬超时杀进程树 + 输出上限 + env 注入；source=native:<kind>；缺二进制/超限/非 0 退出/非 JSON → 失败（可重试/降级）
 worker 身份           version 或 worker 二进制 sha256 前 16 位进入 key（native_identity）；换 worker/version → 重跑/缓存失效；未设身份的自定义 kind 与内置 key 不变
 任务超时/取消          task_timeout / run(timeout=)；到点停止提交新步骤 + Go 协议 cancel 取消在途 job；并行/混血在跑 Python 线程软放弃；顺序模式步骤间检查；error=任务超时（Ns）；同一调度器可继续用
-成本预算              token_budget / cost_budget_si；run 开始前与步骤落盘后检查累计，超限 → failed（成本超预算：…），不再提交新步骤；在途 job 不追溯取消；预算失败粘性，同预算重跑仍 failed
+成本预算              task 级 token_budget / cost_budget_si + Step 级单步预算；run 开始前与步骤落盘后检查累计，超限 → failed（成本超预算：… / 步骤 x 超预算：…），不再提交新步骤；并行/混血软放弃在跑 Python 线程并取消在途 job，尽快收尾；预算失败粘性，同预算重跑仍 failed
 事件回调              on_event(name, fields) 默认同步；on_event_async=True 在 run() 内后台线程按序派发（结束前排空）；异常被吞并写 trace（event_callback_error）；不改变 task 结果
 等待超时              wait_timeout：waiting 超过上限后，下一次 run()/approve() 收尾为 failed（等待人工确认超时（Ns））；基于进入 waiting 的 state.updated；非后台定时器
 审批拒绝              reject(note, by)：waiting → failed（error=人工拒绝[：note]），清空 waiting/审批字段并写 rejected+failed 事件/trace；之后重新 run() 可再次进入 waiting；approve/reject 的 by 记入事件/trace（approve 写 waiting_input.approved_by）
@@ -142,7 +142,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 4,473 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 4,548 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
 
@@ -154,7 +154,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 · native worker 边界：argv/spawn 直接 exec 不经 shell；硬超时杀进程树（Windows taskkill /T /F；POSIX 杀进程组；worker 故意 detached 的进程不保证回收）；stdout/常驻响应 ≤ max_output（默认 1MiB/≤64MiB）、stderr ≤64KiB，超限失败；不强制 CPU/内存/磁盘配额（容器/cgroup 或 worker 自限）；不可信输入必须经 normalize 校验后才能进 argv/request
 · daemon 热池：worker 只启动一次（ready 握手 ≤ startup_timeout_ms，默认 30s）；按 (spawn, env, max_output) 分池；空闲 ≤ workers；ok=false 复用，超时/崩溃/坏响应/洪泛丢弃重起；GPU 真机已在本机验证（CuPy、PyTorch CUDA 与 CUDA C++ 三个后端在 RTX 3060 上真实执行；见 docs/gpu_verification.md 与 docs/verification.md）；Windows 原生 nvcc/MSVC 未装，CUDA C++ 在 Docker Linux 容器编译运行；--device cpu smoke 已过
 · Python 步骤 timeout 是软超时（线程不可强杀）；要硬超时请用 job（内置 Go 算子检查 context；native worker 到点杀进程，v0.11 起杀进程树）
-· 任务级超时/外部取消/暂停是尽力而为：并行/混血在跑 Python 线程软放弃（后台可能继续跑完）；顺序模式只在步骤间检查；取消 job 后结果标记「已取消」并丢弃；预算超限不追溯取消在途 job；外部 cancel/pause 通过 .cancel/.pause 请求协作完成（≤50ms 轮询），不能强杀 Python 步骤；pause 要等在途步骤/job 收尾后才置 paused；wait_timeout 不是后台定时器，只在下次 run()/approve() 检查
+· 任务级超时/外部取消/暂停是尽力而为：并行/混血在跑 Python 线程软放弃（后台可能继续跑完）；顺序模式只在步骤间检查；取消 job 后结果标记「已取消」并丢弃；预算超限会软放弃在跑 Python 线程并取消在途 job（Python 线程不可强杀）；外部 cancel/pause 通过 .cancel/.pause 请求协作完成（≤50ms 轮询），不能强杀 Python 步骤；pause 要等在途步骤/job 收尾后才置 paused；wait_timeout 不是后台定时器，只在下次 run()/approve() 检查
 · 运维 CLI 的 approve 与 Runner.approve 同语义（无鉴权，受信本地；持 workdir 单写者锁）；cancel/budget/on_event 不是安全边界
 · Python 保底（PyScheduler）：内置算子无子进程、协作 deadline 超时、受 GIL 限制（hash 10M×10 单作业 Go 0.164s vs Py 8.14s，4 并行 0.163s vs 32.9s）；native worker 以子进程执行、可并行
 · Step.version 是主动失效：不升 version 时改实现仍会命中旧结果/缓存；默认 key 与旧版一致
@@ -169,7 +169,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 
 ```
 src/taskflow/__init__.py             导出
-src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,605 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
+src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,680 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
 src/taskflow/cli.py                  运维 CLI（约 634 行；inspect/approve/reject/cancel/pause/resume/list/cache-stats/gc/events/trim-events/compact；非 UTF-8 代码页输出不崩）
 src/taskflow/__main__.py             `python -m taskflow` 入口（8 行）
 src/taskflow/state.py                TaskState / RunStore（state.json 原子写 + steps.jsonl journal + events；坏行跳过；state.json 损坏/缺失时从 journal 重放已完成步骤）

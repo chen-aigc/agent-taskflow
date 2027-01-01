@@ -164,6 +164,52 @@ def test_cost_and_token_budget(tmp_path):
         with pytest.raises(ValueError):
             Runner([], tmp_path / "w_bad", cost_budget_si=bad)
 
+    # 单步预算：步骤自身 tokens/cost 超过 Step 预算 → failed；粘性；放宽后可继续
+    def tok_a(p):
+        return StepResult(data={"s": "a"}, tokens=30)
+
+    def tok_b(p):
+        return StepResult(data={"s": "b"}, tokens=1)
+
+    wd_step_tok = tmp_path / "w_step_tok"
+    r_st = Runner([Step("a", tok_a, needs=[], token_budget=20), Step("b", tok_b, needs=[])],
+                  wd_step_tok, fsync=False)
+    st_st = r_st.run()
+    assert st_st.status == STATUS_FAILED and "步骤 a 超预算：tokens 30 > 20" in st_st.error
+    assert "a" in st_st.steps and "b" not in st_st.steps
+    st_st2 = r_st.run()
+    assert st_st2.status == STATUS_FAILED and st_st2.error.startswith("步骤 a 超预算")
+    st_st3 = Runner([Step("a", tok_a, needs=[], token_budget=50), Step("b", tok_b, needs=[])],
+                    wd_step_tok, fsync=False).run()
+    assert st_st3.status == STATUS_DONE and "b" in st_st3.steps
+    wd_step_cost = tmp_path / "w_step_cost"
+    st_c = Runner([Step("c", lambda p: StepResult(data=1, cost_si=9), needs=[], cost_budget_si=5),
+                   Step("d", lambda p: StepResult(data=2), needs=[])], wd_step_cost, fsync=False).run()
+    assert st_c.status == STATUS_FAILED and "步骤 c 超预算：cost_si 9 > 5" in st_c.error
+    assert "d" not in st_c.steps
+    for bad in (-1, True, 1.5, "10"):
+        with pytest.raises(ValueError):
+            Step("bad", lambda p: StepResult(data=1), token_budget=bad)
+        with pytest.raises(ValueError):
+            Step("bad", lambda p: StepResult(data=1), cost_budget_si=bad)
+
+    # 并行预算超限：软放弃在跑线程，快速 failed（不等待慢步骤结束）
+    def slow_budget(p):
+        time.sleep(2.0)
+        return StepResult(data=1)
+
+    def quick_budget(p):
+        return StepResult(data=2, tokens=60)
+
+    t0 = time.perf_counter()
+    st_pc = Runner([Step("quick", quick_budget, needs=[]),
+                    Step("slow1", slow_budget, needs=[]),
+                    Step("slow2", slow_budget, needs=[])],
+                   tmp_path / "w_par_budget_cancel", max_workers=3, fsync=False, token_budget=50).run()
+    dt = time.perf_counter() - t0
+    assert st_pc.status == STATUS_FAILED and "成本超预算：tokens 60 > 50" in st_pc.error
+    assert dt < 1.2, "预算超限应软放弃在跑线程并快速返回，实际 %.3fs" % dt
+
 
 # --------------------------------------------------------------------------
 # 3) 任务级超时：顺序（步骤间检查）/ 并行（放弃在跑 Python 线程，快速返回）
@@ -309,6 +355,22 @@ def test_task_timeout_hybrid_cancels_inflight_jobs(built, tmp_path):
             assert stp.status == STATUS_PAUSED and "sleep1" not in stp.steps, (eng, stp.status, stp.error)
             stp2 = Runner(psteps_h, wd_pause_h, scheduler=sched, max_workers=2, fsync=False).run()
             assert stp2.status == STATUS_DONE and "sleep1" in stp2.steps, (eng, stp2.error)
+            # 预算超限：取消在途 job 并快速 failed，不再提交后续步骤；同一调度器仍可复用
+            wd_budget_h = tmp_path / ("w_budget_" + eng)
+            bsteps = [Step("tok", lambda p: StepResult(data=1, tokens=60), needs=[]),
+                      Step("longj", None, needs=[], job={"kind": "sleep", "ms": 5000}),
+                      Step("after", lambda p: StepResult(data=2), needs=[])]
+            t0 = time.perf_counter()
+            stb = Runner(bsteps, wd_budget_h, scheduler=sched, max_workers=2,
+                         token_budget=50, fsync=False).run()
+            dtb = time.perf_counter() - t0
+            assert stb.status == STATUS_FAILED and "成本超预算：tokens 60 > 50" in stb.error, (eng, stb.error)
+            assert dtb < 2.0, "%s: 预算超限应取消在途 job 并快速返回，实际 %.3fs" % (eng, dtb)
+            assert "after" not in stb.steps
+            stq = Runner([Step("quick_ok3", None, needs=[], job={"kind": "sleep", "ms": 5})],
+                         tmp_path / ("w_after_budget_" + eng), scheduler=sched,
+                         max_workers=1, fsync=False).run()
+            assert stq.status == STATUS_DONE, (eng, stq.error)
 
 
 # --------------------------------------------------------------------------
