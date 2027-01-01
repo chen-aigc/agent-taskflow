@@ -150,7 +150,7 @@ with GoScheduler(go_bin, workers=4) as sched:
 └── trace.jsonl     # 可选轨迹文件；由 Runner(trace_path=...) 指定
 ```
 
-`state.json` / `steps.jsonl` 的字段与恢复规则见 [docs/state-and-recovery.md](docs/state-and-recovery.md)。
+`state.json` / `steps.jsonl` 的字段与恢复规则见 [docs/state-and-recovery.md](docs/state-and-recovery.md)。旧任务（`key_scheme=1`）可用 `scripts/migrate_state_v1_to_v2.py` 离线迁移到新格式（用法与安全校验见该文档 §6）。
 
 ## 运行控制与运维
 

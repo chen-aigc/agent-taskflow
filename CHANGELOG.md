@@ -12,6 +12,7 @@
 - **损坏数据容错补强**：`Cache._load()` 跳过合法 JSON 但非对象/不可哈希 key 的行（原会在 `TypeError` 处让 Runner 初始化失败）；`TaskState.total_tokens()/total_cost_si()` 对损坏的非数值字段按 0 跳过（原会在任务收尾/预算检查时抛 `ValueError`）；`RunStore.events()`/`trim_events()` 只接受 JSON 对象事件行；`Runner.approve()` 在磁盘状态已被删除/清空时不再凭内存旧 waiting 状态批准并重建 `state.json`。回归断言并入 `test_runtime.py::test_state_atomic_roundtrip`、`test_runner_human_in_the_loop` 与 `test_hybrid_security.py::test_security_invalid_utf8_events_and_cache_are_skipped`。
 - **推送前检查脚本完善**：`scripts/prepush_check.py` 的摘要单列 `SKIPPED`（未运行的 pytest/Go 不再看起来像全过）；文档链接检查跳过围栏/行内代码，支持 `<路径>` 与带标题链接，忽略 `mailto:`/`tel:`。
 - **运维控制面补全（P0）**：新增 CLI `cancel`（运行中任务写 `.cancel` 请求，Runner 在顺序步骤间、并行/混血调度循环以 ≤50ms 轮询检测并收尾为 `failed`、错误 `任务已取消[：note]`；`waiting` 任务在锁空闲时直接置 `failed`；未运行且非 waiting 返回 1）与 `list`（只读扫描 runs 目录，`--json` 或文本输出）；`RunStore` 新增 `cancel_path`/`request_cancel()`/`cancel_requested()`/`clear_cancel()`；外部取消写 `cancelled` + `failed` 事件并清理 `.cancel`；回归断言并入 `test_control_cli.py` 现有 5 个用例（测试函数数仍 121）。
+- **旧任务离线迁移（P0）**：新增 `scripts/migrate_state_v1_to_v2.py`，把 `key_scheme=1` 任务迁移为 `state.json` + `steps.jsonl` 的 scheme=2 格式并按需重算已完成步骤的新 key；支持 `--spec`（Step 定义）/`--context-json`/`--dry-run`，先按旧算法校验旧 key（错配拒绝），默认备份 `*.v1.bak`，写入后重新加载校验；迁移后同 context/步骤定义可全部跳过、改 context 会重跑；回归断言并入 `test_runtime.py::test_legacy_state_scheme1_still_skips_and_runs_new_step`。
 - 文档同步：architecture / api-reference / state-and-recovery / design / hybrid / security 更新相应语义。
 
 ## v0.15.0（2026-12-31）CUDA C++ worker 真机验证 + ASan/UBSan 补验证

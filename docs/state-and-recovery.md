@@ -172,9 +172,26 @@
 - 备份/迁移：复制 workdir（state.json + steps.jsonl ± 可选 cache/trace）即可；不要同时运行两个 Runner 复制同一个正在写入的目录。
 - 版本兼容：`key_scheme=1` 旧任务保持旧格式；新任务默认 `2`。修改步骤/任务规格前请评估 key 变化与重跑成本。
 
+### 旧任务离线迁移（`key_scheme=1` → `2`）
+
+`scripts/migrate_state_v1_to_v2.py` 把旧任务的内联 state 迁移为 `state.json`（任务级字段）+ `steps.jsonl`（journal），
+并按 scheme=2 重算已完成步骤的 key，迁移后新 Runner 在同 context/步骤定义下仍可直接跳过已完成步骤（不重跑）。
+
+```bash
+python scripts/migrate_state_v1_to_v2.py runs/old-task --context-json '{"v": 1}' --dry-run
+python scripts/migrate_state_v1_to_v2.py runs/old-task --context-json '{"v": 1}'
+# 旧任务带 needs / version / job 时，提供与任务一致的 Step 定义：
+python scripts/migrate_state_v1_to_v2.py runs/old-task --spec task_spec.py
+```
+
+- `--spec task_spec.py`：文件需定义 `steps`（`Step` 列表，含 `needs`/`version`/`job`），可选定义 `context`；不给 `--spec` 时按旧 `state.steps` 顺序构造等价的无 needs 步骤，context 用 `--context-json`（默认 `{}`）。
+- 安全性：脚本获取 workdir 锁（运行中返回 3）；迁移前按旧算法重算每个已记录步骤的 key 并与 `state.json` 里的旧 key 比对，错配（context/步骤定义不符）默认拒绝（返回 4，可用 `--allow-legacy-key-mismatch` 强制）；`--dry-run` 只输出旧/新 key 与步骤计划；正式迁移先备份 `state.json`/`steps.jsonl` 为 `*.v1.bak`（已存在加时间戳），再原子写 journal 与 `state.json`，最后重新加载校验 key/tokens。
+- 退出码：0 成功（已是 scheme=2 时输出 `migrated=false`）；2 workdir/state/参数错误；3 workdir 被占用；4 旧 key 校验失败/不可迁移。
+- 限制：迁移只处理已记录的步骤；迁移后新增步骤应追加在原步骤之后。若旧任务实际使用了与提供 spec/context 不同的定义，请修正输入后再迁移（否则会按新 key 重跑）。
+
 ## 7. 与其它模块的交互
 
 - Runner 在状态切换时调用 `store.save()`；每步完成调用 `store.append_step()`；结束时 `store.close()`（关闭 journal/events 句柄并释放锁）。
-- `cli.py` 只读写 workdir 文件，不执行步骤；`inspect` 只读；`approve`/`trim-events`/`compact` 获取 workdir 锁。
+- `cli.py` 只读写 workdir 文件，不执行步骤；`inspect`/`list` 只读；`approve`/`cancel`/`trim-events`/`compact` 获取 workdir 锁（`cancel` 遇到占用会写 `.cancel` 请求）。
 - 缓存不参与 `steps.jsonl` 恢复判断；缓存命中只发生在步骤被判定为需要执行后、真正调用 `fn`/job 之前。
 - 任何并发/写入修改（外部脚本直接改 state/journal）都不在支持范围内；违反单写者锁可能导致状态不一致。

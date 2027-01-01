@@ -7,6 +7,8 @@
     就是重复扣费或数据错乱，必须用测试钉死。
 """
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -520,6 +522,62 @@ def test_legacy_state_scheme1_still_skips_and_runs_new_step(tmp_path):
     st2 = Runner([Step("a", mk("a")), Step("b", mk("b")), Step("c", mk("c"))], tmp_path,
                  context=ctx).run()
     assert st2.status == STATUS_DONE and calls == ["c"], "旧任务新增步骤照常执行"
+
+    # 离线迁移脚本：scheme1 → scheme2；迁移后同 context 新 Runner 全部按新 key 跳过
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONUTF8"] = "1"
+    script = str(ROOT / "scripts" / "migrate_state_v1_to_v2.py")
+    # 错配 context：旧 key 校验失败，拒绝迁移（返回 4）
+    r = subprocess.run([sys.executable, script, str(tmp_path), "--context-json", '{"v": 99}'],
+                       capture_output=True, text=True, encoding="utf-8", env=env)
+    assert r.returncode == 4
+    # dry-run 不改文件
+    r = subprocess.run([sys.executable, script, str(tmp_path), "--context-json", json.dumps(ctx), "--dry-run"],
+                       capture_output=True, text=True, encoding="utf-8", env=env)
+    assert r.returncode == 0 and json.loads(r.stdout)["dry_run"] is True
+    assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8")).get("key_scheme", 1) == 1
+    # 正式迁移
+    r = subprocess.run([sys.executable, script, str(tmp_path), "--context-json", json.dumps(ctx)],
+                       capture_output=True, text=True, encoding="utf-8", env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = json.loads(r.stdout)
+    assert out["migrated"] is True and out["count"] == 3
+    raw2 = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert raw2["key_scheme"] == 2 and "steps" not in raw2
+    assert (tmp_path / "state.json.v1.bak").is_file() and (tmp_path / "steps.jsonl").is_file()
+    # 再次迁移：无需迁移
+    r = subprocess.run([sys.executable, script, str(tmp_path), "--context-json", json.dumps(ctx)],
+                       capture_output=True, text=True, encoding="utf-8", env=env)
+    assert r.returncode == 0 and json.loads(r.stdout)["migrated"] is False
+    calls.clear()
+    st3 = Runner([Step("a", mk("a")), Step("b", mk("b")), Step("c", mk("c"))], tmp_path,
+                 context=ctx, fsync=False).run()
+    assert st3.status == STATUS_DONE and calls == [], "迁移后同 context 应全部按新 key 跳过"
+    # --spec 模式：带 version 的旧任务也能迁移并保持幂等跳过
+    from taskflow.runner import _add_step_version
+
+    spec_dir = tmp_path / "legacy_spec"
+    spec_dir.mkdir()
+    k_spec = fingerprint(_add_step_version({"step": "a", "context": ctx, "prior": {}},
+                                           Step("a", mk("a"), version="v2")))
+    (spec_dir / "state.json").write_text(json.dumps({
+        "task_id": "legacy-spec", "status": "done", "cursor": 1,
+        "steps": {"a": {"key": k_spec, "ok": True, "data": "A", "attempts": 1, "tokens": 1,
+                        "cost_si": 2, "error": "", "ts": 0.0, "source": ""}},
+        "waiting_step": "", "waiting_input": {}, "tokens": 1, "cost_si": 2, "error": "",
+    }, ensure_ascii=False), encoding="utf-8")
+    spec_file = tmp_path / "legacy_spec.py"
+    spec_file.write_text(
+        "from taskflow import Step\n"
+        "steps = [Step('a', lambda p: None, needs=[], version='v2')]\n"
+        "context = {'v': 1}\n", encoding="utf-8")
+    r = subprocess.run([sys.executable, script, str(spec_dir), "--spec", str(spec_file)],
+                       capture_output=True, text=True, encoding="utf-8", env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls.clear()
+    st4 = Runner([Step("a", mk("a"), needs=[], version="v2")], spec_dir, context=ctx, fsync=False).run()
+    assert st4.status == STATUS_DONE and calls == [], "spec 迁移后同 version/context 应跳过"
 
 
 def test_journal_partial_tail_line_is_ignored(tmp_path):

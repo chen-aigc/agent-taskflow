@@ -43,7 +43,7 @@
 2. **`steps.jsonl` 追加式 journal**：每完成一步追加一行 `{"name": 步骤名, "state": {key, ok, data, data_fp, tokens, cost_si, attempts, source, ts, error}}`；只追加不重写，单步成本 = 该步数据量；同一步重跑会再追加一行，加载时「最后一行生效」。
 3. **增量指纹链**：`data_fp = fingerprint(该步结果)`；`chain = H(chain, step_name, data_fp)`；当前步 key = `fingerprint({step, ctx_fp, prior_chain})`。前序结果/输入变化 → 链变 → 后续 key 全变，语义与旧「全量 prior 指纹」一致，但每步 O(1)。
 4. **恢复**：scheme=2 的任务每次 `run()` 从 0 重扫——journal 里已有且 key 一致的步骤直接跳过（不执行、不写盘），所以 `state.json` 不必每步更新 cursor；journal 尾部半行被忽略，被杀时正在执行的那一步最多重跑一次（at-least-once）。
-5. **旧任务不强制迁移**：`state.json` 没有 `key_scheme` 的旧任务按 scheme=1 处理（旧 key 算法 + 内联数据格式），升级后照常跳过已完成步骤；只有新任务用新格式。
+5. **旧任务不强制迁移**：`state.json` 没有 `key_scheme` 的旧任务按 scheme=1 处理（旧 key 算法 + 内联数据格式），升级后照常跳过已完成步骤；只有新任务用新格式。需要新格式性能/并行能力时可用 `scripts/migrate_state_v1_to_v2.py` 离线迁移（见 state-and-recovery.md §6）。
 6. **DONE 自动 compact（v0.2.1）**：任务完成时把 journal 压成「每步只留最后一行」；如果本来就没有重复行（首次完成 / 幂等复跑）则跳过重写，所以 50MB 大结果不会每次 DONE 都重写整份数据。也可手动 `RunStore(workdir).compact()`。
 
 ## 三·五、极致档（v0.2.2/v0.2.3；v0.3.0 增加 needs/锁）
@@ -83,7 +83,7 @@
 | 溢出风险 | 计数用 Python 整数（无上限）；data_fp 为 80-bit 截断哈希；超深嵌套 JSON 的 `RecursionError` 已捕获 → 步骤 failed / context 初始化 ValueError | 不需要额外防溢出；注意 Python 默认递归深度与内存上限 |
 | events/cache 增长 | 只追加不淘汰（steps.jsonl 已由 DONE compact 压住）；单步结果无大小上限 | 长期高频重跑归档 events；大结果不要放 data；需要时可加轮转/上限 |
 | 缓存 | 仅 `Step(cache=True)` + `cache_dir`；按键命中不含代码版本；fallback/manual 不缓存；`cache_max_entries=N` 启用 FIFO 淘汰（墓碑 + 自动/手动 compact），默认无上限 | 改步骤实现时清缓存/换 cache_dir；长期运行设上限 |
-| 旧任务（scheme=1） | 仍用旧格式（O(N²) 慢），兼容优先 | 如需变快可新建任务目录重跑，或后续写离线迁移脚本 |
+| 旧任务（scheme=1） | 仍用旧格式（O(N²) 慢），兼容优先 | 如需变快可新建任务目录重跑，或用 `scripts/migrate_state_v1_to_v2.py` 离线迁移到 scheme=2 |
 | journal 重复行 | DONE 自动 compact；运行中途手动 `RunStore.compact()`；events.jsonl 仍随每次运行追加（很小） | 长期高频重跑可定期归档 events |
 
 ## 五·五、分支 feat/needs-and-lock 极限测试（v0.3.1）
