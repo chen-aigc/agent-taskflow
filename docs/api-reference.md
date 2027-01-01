@@ -119,7 +119,7 @@ Runner(
 ### `GoScheduler`
 
 ```python
-GoScheduler(go_bin, workers=None, cwd=None, env=None, startup_timeout=10.0, job_timeout_ms=600_000)
+GoScheduler(go_bin, workers=None, cwd=None, env=None, startup_timeout=10.0, job_timeout_ms=600_000, daemon_idle_ms=0)
 ```
 
 - `go_bin`：Go 调度器可执行文件（`hybrid/bin/go_scheduler(.exe)`）；不存在抛 `FileNotFoundError`。
@@ -127,29 +127,31 @@ GoScheduler(go_bin, workers=None, cwd=None, env=None, startup_timeout=10.0, job_
 - `cwd`/`env`：Go 进程工作目录/额外环境（合并到继承环境）。
 - `startup_timeout`：启动 `ping/pong` 握手超时秒数。
 - `job_timeout_ms`：默认 job 超时毫秒；`Step.timeout` 可覆盖。
+- `daemon_idle_ms`：非负整数，默认 `0`（关闭）；常驻 worker 空闲超过该毫秒数时自动 graceful shutdown（下次 job 新起 worker）；>0 时通过 `-daemon-idle-ms` 传给 Go 调度器。
 - 属性：`backend="go"`、`workers`、`submitted`（已提交 job 数）。
 - 方法：`submit(job_id, kind, spec)`（阻塞背压）、`get_event(timeout=None)`、`cancel(job_id)`、`close(timeout=5.0)`；支持 `with`。
 
 ### `PyScheduler`
 
 ```python
-PyScheduler(workers=None, job_timeout_ms=600_000)
+PyScheduler(workers=None, job_timeout_ms=600_000, daemon_idle_ms=0)
 ```
 
 - 属性：`backend="python"`、`workers`、`submitted`。
 - 方法同 `GoScheduler`：`submit(job_id, kind, spec)`、`get_event(timeout=None)`、`cancel(job_id)`、`close(timeout=5.0)`；支持 `with`。
 - 内置 `primes/hash/sleep` 为 Python 实现（受 GIL 限制）；native worker 以子进程/daemon 热池运行，可并行。
+- `daemon_idle_ms`：非负整数，默认 `0`；空闲超时后空闲 worker 被 shutdown（等待 1s 未退再杀进程树），下次 job 自动重起。
 - `Runner` 未传 scheduler 且有 job 步骤时自动使用本类（本次 run 结束自动关闭）。
 
 ### `open_scheduler`
 
 ```python
-open_scheduler(go_bin=None, workers=None, job_timeout_ms=600_000, python_fallback=True, **go_kwargs)
+open_scheduler(go_bin=None, workers=None, job_timeout_ms=600_000, python_fallback=True, daemon_idle_ms=0, **go_kwargs)
 ```
 
 - `go_bin` 指向存在文件 → 尝试 `GoScheduler`；启动失败且 `python_fallback=True` → 回退 `PyScheduler`（`fallback_reason` 保存原因）。
 - `go_bin` 为 `None`/不存在 → `PyScheduler`；`python_fallback=False` 时抛 `FileNotFoundError`/启动异常。
-- 返回对象有 `backend`（`"go"`/`"python"`）、`workers`、`submit`/`get_event`/`cancel`/`close`；回退时有 `fallback_reason`。
+- 返回对象有 `backend`（`"go"`/`"python"`）、`workers`、`submit`/`get_event`/`cancel`/`close`；回退时有 `fallback_reason`；`daemon_idle_ms` 同时传给 Go/Python 调度器。
 
 ## Job kind 注册
 

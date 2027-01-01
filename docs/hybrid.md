@@ -95,6 +95,7 @@ with GoScheduler("hybrid/bin/go_scheduler.exe", workers=4) as sched:
 
 - 普通步骤 `Step(name, fn, ...)`；job 步骤 `Step(name, None, job={...}, needs=[...])`（`fn` 与 `job` 不能同时给）。
 - 传 `scheduler=GoScheduler(...)` 用 Go 池（`max_workers` 省略时默认取 `scheduler.workers`）；不传 scheduler 自动 `PyScheduler` 保底（`workers=max_workers`，默认 1）。
+- 空闲回收：`GoScheduler(..., daemon_idle_ms=N)` / `PyScheduler(..., daemon_idle_ms=N)` / `open_scheduler(..., daemon_idle_ms=N)`（默认 0=关闭）；常驻 worker 空闲超时后自动 shutdown，下次 job 新起（Go 侧通过 `-daemon-idle-ms` 启动参数）。Runner 自动创建的 PyScheduler 使用默认 0；需要空闲回收时显式传 scheduler。
 - `open_scheduler(go_bin="hybrid/bin/go_scheduler.exe", workers=4)`：Go 二进制可用就用 Go，缺失/启动失败自动回退 Python（`backend`、`fallback_reason`；`python_fallback=False` 则不回退）。
 - 生命周期：`GoScheduler`/`PyScheduler` 由调用方 `with`/`close()` 管理；Runner 不关闭外部传入的 scheduler；同一 scheduler 同一时刻只给一个 Runner 用。
 - 示例：`examples/hybrid_demo.py`（Go 内置）、`examples/native_worker_demo.py`（C++ oneshot 注册）、`examples/gpu_worker_demo.py`（GPU daemon 模板）。
@@ -132,7 +133,7 @@ steps = [Step("g", None, needs=[], timeout=120, retries=2,
 - **注册是代码级、受信配置**（与业务代码同级），进程级注册表；不是运行期插件发现/不受信输入。`normalize(job) -> dict` 校验并返回白名单字段（缺 `kind` 自动补）；`argv` 仅 oneshot 使用；`worker`（可执行文件路径或命令前缀列表）+ `worker_args` 用于 daemon；`env` 为 `{str: str}`；`version` 显式身份；`max_output`、`startup_timeout_ms` 校验范围。
 - **一次性契约**：可执行文件收 `argv`，stdout 一行 JSON 作为 `StepResult.data`（退出码 0）；错误写 stderr 并非 0 退出；不经 shell；硬超时杀进程树；stdout ≤ `max_output`、stderr 尾部 ≤ 64KiB；结果必须确定。
 - **常驻契约（daemon）**：worker 启动后打印 `{"op":"ready"}`（≤ `startup_timeout_ms`，默认 30s）→ 每个 job 收一行 `{"op":"run","id":"<job id>","spec":{规范化字段}}` → 回 `{"op":"result","id":"<job id>","ok":true,"data":<任意 JSON>}` 或 `{"ok":false,"error":"..."}` → `{"op":"shutdown"}` 退出。同一 worker 顺序处理多个 job（同 PID 复用）；并发靠多个 worker（Go `-workers` / Python `workers`）。
-- **热池语义**（Go 与 Python 一致）：按 `(spawn, env, max_output)` 分池；空闲 worker 复用；`ok:false` 业务错误后仍复用；超时 / 坏 JSON / 崩溃 / 输出超限 → 杀进程树并丢弃，后续 job 自动重起；启动超时/ready 非法 → 该 job 失败（不会空转）。
+- **热池语义**（Go 与 Python 一致）：按 `(spawn, env, max_output)` 分池；空闲 worker 复用；`ok:false` 业务错误后仍复用；超时 / 坏 JSON / 崩溃 / 输出超限 → 杀进程树并丢弃，后续 job 自动重起；启动超时/ready 非法 → 该 job 失败（不会空转）；可选 `daemon_idle_ms>0` 时，空闲超过阈值自动 graceful shutdown（先 shutdown 等 1s 再杀进程树；Go 用 AfterFunc + 池锁判定仍空闲才回收，Python 用 daemon Timer 同样判定），下次 job 自动重起。
 - **worker 版本进 key**：`version` 非空 → `native_identity="version:vN"`；否则若给了 `worker` → `sha256:<16 位>`（对命令前缀中的现存文件内容 + 路径一起 hash；如 [python.exe, worker.py] 会覆盖脚本内容）。`native_identity` 与 `Step.version` 都进 key：换 worker 二进制/模型权重但 job 字段不变 → 重新执行/缓存失效；身份未变的复跑幂等跳过。内置 `primes/hash/sleep` 与未设身份的旧式自定义 kind 的 key 不变（兼容）。
 - **env 注入**：一次性/常驻 worker 启动时合并 `os.environ` + 注册的 `env`（同名覆盖），如 `CUDA_VISIBLE_DEVICES=0`、`OMP_NUM_THREADS=4`；测试验证 worker 能读到注入值且保留其他环境变量。
 - **进程树回收**：超时/输出超限/丢弃 worker 时杀整棵进程树——Windows 用 `taskkill /PID <pid> /T /F`（worker 启动带 `CREATE_NEW_PROCESS_GROUP`），POSIX 用 `Setpgid`/`start_new_session` + `kill(-pid, SIGKILL)`。测试用「worker 派生子进程持续写心跳文件」验证超时后心跳停止（Go 与 Python 引擎都验证）。
@@ -166,7 +167,7 @@ steps = [Step("g", None, needs=[], timeout=120, retries=2,
 - **来源与续跑**：key 不含 source/引擎，可在 Go 与 Python 之间互相续跑/命中缓存（含 `native_identity`）。
 - **超时**：内置 `primes` 外循环/每 1M 计数检查 deadline；`hash` 每 64KiB 块检查；`sleep` 到点取消；native 到点杀进程树；随后走 retries → fallback → failed。
 - **性能边界**（本机 16 核，单作业）：primes 1M Go 0.084s / Py 0.110s；hash 1M×2 0.087 / 0.237s；primes 40M 0.125 / 1.378s；hash 10M×10 0.164 / 8.137s；4 × hash 10M×10（workers=4）0.163 / 32.913s（GIL 串行化）；200 × sleep(0)（workers=8）0.102 / 0.091s。native worker 在保底里是子进程/热池，可并行。
-- **边界**：`close()` 等队列跑完（daemon 线程，超时后收尾）；`close_all` 先 shutdown 1s 未退再杀进程树；native daemon 需要调度器上下文（`run_py_job(..., daemon_pool=None)` 直接调用不支持 daemon）。
+- **边界**：`close()` 等队列跑完（daemon 线程，超时后收尾）；`close_all` 先 shutdown 1s 未退再杀进程树；native daemon 需要调度器上下文（`run_py_job(..., daemon_pool=None)` 直接调用不支持 daemon）；`daemon_idle_ms` 默认 0（不主动回收，空闲 worker 会保留到调度器关闭）。
 
 ## 五、调度语义
 
@@ -343,8 +344,8 @@ hybrid/cpp/cpu_worker.cpp         C++ 参考 native worker（一次性 primes/ha
 hybrid/cpp/cuda_worker.cu         CUDA C++ 参考 worker（daemon；nvcc 12.4 编译；int64 GPU kernel sum_sq；ready 前预热）
 hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有 g++ 时；产物 hybrid/bin/，gitignore）
 src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 304 行）
-src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 318 行）
-src/taskflow/py_scheduler.py      PyScheduler（约 738 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
+src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 324 行）
+src/taskflow/py_scheduler.py      PyScheduler（约 802 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
 src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event + Step.when（约 1,760 行）
 src/taskflow/state.py             状态/journal + journal 兜底恢复 + state.json.bak（约 567 行）
 src/taskflow/cli.py               运维 CLI（约 694 行；inspect/approve/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact）

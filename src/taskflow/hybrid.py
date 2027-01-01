@@ -52,7 +52,7 @@ class GoScheduler:
     backend = "go"
 
     def __init__(self, go_bin, workers=None, cwd=None, env=None,
-                 startup_timeout=10.0, job_timeout_ms=600_000):
+                 startup_timeout=10.0, job_timeout_ms=600_000, daemon_idle_ms=0):
         go_bin = str(go_bin)
         if not Path(go_bin).is_file():
             raise FileNotFoundError("Go 调度器不存在：%s（先运行 hybrid/build.ps1 或 hybrid/build.sh）" % go_bin)
@@ -66,6 +66,9 @@ class GoScheduler:
         self.job_timeout_ms = int(job_timeout_ms)
         if self.job_timeout_ms <= 0:
             raise ValueError("job_timeout_ms 必须为正整数")
+        if isinstance(daemon_idle_ms, bool) or not isinstance(daemon_idle_ms, int) or daemon_idle_ms < 0:
+            raise ValueError("daemon_idle_ms 必须是非负整数：%r" % (daemon_idle_ms,))
+        self.daemon_idle_ms = daemon_idle_ms
         self._proc = None
         self._send_lock = threading.Lock()
         self._events = queue.Queue()
@@ -84,6 +87,8 @@ class GoScheduler:
             run_env = dict(os.environ)
             run_env.update({str(k): str(v) for k, v in self.env.items()})
         cmd = [self.go_bin, "-workers", str(self.workers)]
+        if self.daemon_idle_ms > 0:
+            cmd += ["-daemon-idle-ms", str(self.daemon_idle_ms)]
         try:
             self._proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -283,7 +288,7 @@ class GoScheduler:
 
 
 def open_scheduler(go_bin=None, workers=None, job_timeout_ms=DEFAULT_JOB_TIMEOUT_MS,
-                   python_fallback=True, **go_kwargs):
+                   python_fallback=True, daemon_idle_ms=0, **go_kwargs):
     """选择 job 执行器：Go 二进制可用就用 Go 池，否则退回纯 Python 保底。
 
     · go_bin 指向存在的文件 → 启动 GoScheduler；启动失败时若 python_fallback=True 则退回 PyScheduler
@@ -297,7 +302,8 @@ def open_scheduler(go_bin=None, workers=None, job_timeout_ms=DEFAULT_JOB_TIMEOUT
         if path.is_file():
             try:
                 sched = GoScheduler(str(path), workers=workers,
-                                    job_timeout_ms=job_timeout_ms, **go_kwargs)
+                                    job_timeout_ms=job_timeout_ms,
+                                    daemon_idle_ms=daemon_idle_ms, **go_kwargs)
             except Exception as exc:  # noqa: BLE001  启动失败（无法执行/握手超时/立刻退出）
                 if not python_fallback:
                     raise
@@ -312,7 +318,7 @@ def open_scheduler(go_bin=None, workers=None, job_timeout_ms=DEFAULT_JOB_TIMEOUT
             reason = "Go 调度器不存在：%s" % path
     elif not python_fallback:
         raise FileNotFoundError("未提供 go_bin（python_fallback=False）")
-    sched = PyScheduler(workers=workers, job_timeout_ms=job_timeout_ms)
+    sched = PyScheduler(workers=workers, job_timeout_ms=job_timeout_ms, daemon_idle_ms=daemon_idle_ms)
     sched.requested_go_bin = str(go_bin) if go_bin is not None else None
     sched.fallback_reason = reason or "未提供 go_bin"
     return sched

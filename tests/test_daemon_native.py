@@ -186,6 +186,21 @@ def test_daemon_worker_reuse_parallel_and_env(kinds, worker, built, tmp_path):
             pids = {st.steps["s%d" % i]["data"]["pid"] for i in range(4)}
             assert len(pids) == 4, "%s 并发应使用 4 个 worker：%r" % (eng, pids)
             assert all(st.steps["s%d" % i]["source"] == "native:py_daemon" for i in range(4))
+    # 空闲回收：daemon_idle_ms 超时后空闲 worker 被关闭，下一次 job 新起 PID
+    for eng, make in (("python", lambda: PyScheduler(workers=1, daemon_idle_ms=120)),
+                      ("go", lambda: GoScheduler(built["go"], workers=1, daemon_idle_ms=120))):
+        with make() as sched:
+            e1 = _one(sched, "idle1", {"kind": "py_daemon", "mode": "calc", "n": 1})
+            pid1 = _data(e1)["pid"]
+            time.sleep(0.6)
+            e2 = _one(sched, "idle2", {"kind": "py_daemon", "mode": "calc", "n": 2})
+            pid2 = _data(e2)["pid"]
+            assert pid2 != pid1, "%s 引擎空闲超时后应回收并重起 worker（pid=%r）" % (eng, pid1)
+    for bad in (-1, True, 1.5, "100"):
+        with pytest.raises(ValueError):
+            PyScheduler(workers=1, daemon_idle_ms=bad)
+        with pytest.raises(ValueError):
+            GoScheduler(built["go"], workers=1, daemon_idle_ms=bad)
     # Runner（不传 scheduler）走 Python 保底同样可用
     r = Runner([Step("s", None, needs=[], job={"kind": "py_daemon", "mode": "calc", "n": 9})],
                tmp_path / "w_auto", fsync=False)

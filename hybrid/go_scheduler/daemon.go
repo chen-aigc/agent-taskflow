@@ -64,12 +64,13 @@ type lineMsg struct {
 }
 
 type daemonWorker struct {
-	key    string
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stderr *tailBuffer
-	lines  chan lineMsg
-	done   chan error
+	key       string
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	stderr    *tailBuffer
+	lines     chan lineMsg
+	done      chan error
+	idleTimer *time.Timer
 }
 
 func clampNativeMaxOutput(v int64) int64 {
@@ -122,9 +123,10 @@ func truncateTail(s string, n int) string {
 }
 
 var (
-	daemonMu      sync.Mutex
-	daemonIdle    = map[string][]*daemonWorker{}
-	daemonMaxIdle = 8
+	daemonMu            sync.Mutex
+	daemonIdle          = map[string][]*daemonWorker{}
+	daemonMaxIdle       = 8
+	daemonIdleTimeoutMs int64
 )
 
 func daemonWorkerKey(spawn []string, env map[string]string, maxOut int64) string {
@@ -254,6 +256,10 @@ func acquireDaemon(key string, spawn []string, env map[string]string, maxOut, st
 		if n := len(lst); n > 0 {
 			w = lst[n-1]
 			daemonIdle[key] = lst[:n-1]
+			if w.idleTimer != nil {
+				w.idleTimer.Stop()
+				w.idleTimer = nil
+			}
 		}
 		daemonMu.Unlock()
 		if w == nil {
@@ -284,7 +290,35 @@ func releaseDaemon(key string, w *daemonWorker) {
 		return
 	}
 	daemonIdle[key] = append(lst, w)
+	if daemonIdleTimeoutMs > 0 {
+		ms := daemonIdleTimeoutMs
+		w.idleTimer = time.AfterFunc(time.Duration(ms)*time.Millisecond, func() {
+			reapIdleDaemon(key, w)
+		})
+	}
 	daemonMu.Unlock()
+}
+
+// reapIdleDaemon：空闲超过阈值时，仅当 worker 仍在空闲表中才移出并 graceful shutdown。
+func reapIdleDaemon(key string, w *daemonWorker) {
+	daemonMu.Lock()
+	lst := daemonIdle[key]
+	found := false
+	for i, x := range lst {
+		if x == w {
+			daemonIdle[key] = append(lst[:i], lst[i+1:]...)
+			found = true
+			break
+		}
+	}
+	if found {
+		w.idleTimer = nil
+	}
+	daemonMu.Unlock()
+	if !found {
+		return
+	}
+	shutdownDaemon(w)
 }
 
 // closeAllDaemons：调度器退出时关停全部空闲常驻 worker。
@@ -292,6 +326,12 @@ func closeAllDaemons() {
 	daemonMu.Lock()
 	var all []*daemonWorker
 	for k, lst := range daemonIdle {
+		for _, w := range lst {
+			if w.idleTimer != nil {
+				w.idleTimer.Stop()
+				w.idleTimer = nil
+			}
+		}
 		all = append(all, lst...)
 		delete(daemonIdle, k)
 	}

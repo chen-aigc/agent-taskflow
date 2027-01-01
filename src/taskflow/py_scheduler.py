@@ -354,15 +354,22 @@ class _DaemonPool:
     超时/输出超限/崩溃 → 杀整棵进程树并丢弃该 worker；正常响应（含 ok=false）→ 放回池中复用。
     """
 
-    def __init__(self):
+    def __init__(self, idle_timeout_ms=0):
+        if isinstance(idle_timeout_ms, bool) or not isinstance(idle_timeout_ms, int) or idle_timeout_ms < 0:
+            raise ValueError("idle_timeout_ms 必须是非负整数：%r" % (idle_timeout_ms,))
         self._lock = threading.Lock()
         self._idle = {}
         self._live = []
+        self._idle_timeout = idle_timeout_ms / 1000.0 if idle_timeout_ms > 0 else 0.0
 
     # ---------------- 池管理 ----------------
     def _forget(self, w):
         """从 _live 与所有空闲表中移除 worker 引用（不杀进程）。"""
         with self._lock:
+            timer = w.get("idle_timer")
+            if timer is not None:
+                timer.cancel()
+                w["idle_timer"] = None
             self._live = [x for x in self._live if x is not w]
             for lst in self._idle.values():
                 if w in lst:
@@ -393,6 +400,10 @@ class _DaemonPool:
             while lst:
                 w = lst.pop()
                 if w["proc"].poll() is None:
+                    timer = w.get("idle_timer")
+                    if timer is not None:
+                        timer.cancel()
+                        w["idle_timer"] = None
                     return w
                 dead.append(w)
         for w in dead:
@@ -404,6 +415,53 @@ class _DaemonPool:
         with self._lock:
             if w in self._live:
                 self._idle.setdefault(key, []).append(w)
+                if self._idle_timeout > 0:
+                    timer = threading.Timer(self._idle_timeout, self._reap_idle, args=(key, w))
+                    timer.daemon = True
+                    w["idle_timer"] = timer
+                    timer.start()
+
+    def _reap_idle(self, key, w):
+        """空闲超时回收：仅当 worker 仍在空闲表中时移出并 graceful shutdown。"""
+        with self._lock:
+            lst = self._idle.get(key)
+            if not lst or w not in lst:
+                return
+            lst.remove(w)
+            w["idle_timer"] = None
+        self._shutdown_worker(w)
+
+    def _shutdown_worker(self, w):
+        """优雅关闭空闲 worker（shutdown → 等待 1s → 杀进程树），并回收引用。"""
+        proc = w.get("proc")
+        if proc is None:
+            self._forget(w)
+            return
+        try:
+            if proc.poll() is None:
+                try:
+                    proc.stdin.write(b'{"op":"shutdown"}\n')
+                    proc.stdin.flush()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    proc.stdin.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            if proc.poll() is None:
+                _kill_process_tree(proc)
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:  # noqa: BLE001
+                    pass
+            for t in w.get("threads", ()):
+                t.join(timeout=1.0)
+            self._forget(w)
 
     @staticmethod
     def _tail(w):
@@ -429,7 +487,7 @@ class _DaemonPool:
                                     **_popen_group_kwargs())
         except OSError as exc:
             return None, "无法启动 native worker: %s" % str(exc)[:300]
-        w = {"key": key, "proc": proc, "q": queue.Queue(), "tail": bytearray()}
+        w = {"key": key, "proc": proc, "q": queue.Queue(), "tail": bytearray(), "idle_timer": None}
 
         def stdout_reader():
             """daemon worker stdout 读取线程：按行入队，超长行发 too_long，EOF 发 eof。"""
@@ -580,6 +638,11 @@ class _DaemonPool:
             workers = list(self._live)
             self._live = []
             self._idle = {}
+            for w in workers:
+                timer = w.get("idle_timer")
+                if timer is not None:
+                    timer.cancel()
+                    w["idle_timer"] = None
         for w in workers:
             proc = w["proc"]
             try:
@@ -621,7 +684,7 @@ class PyScheduler:
 
     backend = "python"
 
-    def __init__(self, workers=None, job_timeout_ms=DEFAULT_JOB_TIMEOUT_MS):
+    def __init__(self, workers=None, job_timeout_ms=DEFAULT_JOB_TIMEOUT_MS, daemon_idle_ms=0):
         self.workers = int(workers) if workers is not None else (os.cpu_count() or 1)
         if self.workers < 1:
             raise ValueError("workers 必须 ≥ 1")
@@ -633,7 +696,8 @@ class PyScheduler:
         self._stop = object()
         self._jobs = queue.Queue(maxsize=QUEUE_MAX)
         self._events = queue.Queue()
-        self._daemon = _DaemonPool()
+        self.daemon_idle_ms = daemon_idle_ms
+        self._daemon = _DaemonPool(idle_timeout_ms=daemon_idle_ms)
         self._cancels = {}
         self._cancel_lock = threading.Lock()
         self._threads = []

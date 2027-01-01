@@ -155,11 +155,17 @@ func ctxErr(ctx context.Context) error {
 
 func main() {
 	workers := flag.Int("workers", runtime.NumCPU(), "并发 worker 数量")
+	daemonIdleMs := flag.Int64("daemon-idle-ms", 0, "常驻 worker 空闲回收阈值（毫秒；0 关闭）")
 	flag.Parse()
 	if *workers < 1 {
 		fmt.Fprintln(os.Stderr, "workers 必须 ≥ 1")
 		os.Exit(2)
 	}
+	if *daemonIdleMs < 0 {
+		fmt.Fprintln(os.Stderr, "daemon-idle-ms 必须 ≥ 0")
+		os.Exit(2)
+	}
+	daemonIdleTimeoutMs = *daemonIdleMs
 	daemonMaxIdle = *workers
 
 	jobs := make(chan job, 1024)
