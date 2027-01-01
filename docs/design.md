@@ -1,4 +1,4 @@
-# taskflow 设计说明（单机版，v0.16.0）
+# taskflow 设计说明（单机版，v0.16.1）
 
 > 代码在 `src/taskflow/`；运维 CLI：`python -m taskflow inspect/approve/cancel/events/trim-events/compact <workdir>`、`list <runs_dir>`；普通演示 `python examples/demo.py`；Go 内置 job 演示 `python examples/hybrid_demo.py`；C++ worker 注册成 job kind 的演示 `python examples/native_worker_demo.py`（`--no-go` 走 Python 保底）；GPU 常驻 worker 演示 `python examples/gpu_worker_demo.py --device cuda --backend cupy`（本机 RTX 3060 已验证；需 CuPy + NVIDIA 驱动；无 GPU 可 `--device cpu --backend torch`）；没有 Go 时 job 步骤自动走纯 Python 保底（`PyScheduler`）。
 > 定位：**本地优先的单机运行时**，不做多用户/多机/UI/平台能力。

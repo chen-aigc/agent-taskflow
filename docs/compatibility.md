@@ -4,7 +4,7 @@
 
 ## 版本号
 
-- 项目目前处于 **0.x（pre-1.0）** 阶段：`pyproject.toml` 的 `version` 是当前源码版本（当前为 `0.16.0`；P0–P3 的增量已归入 `CHANGELOG.md` 的 v0.16.0 段）。
+- 项目目前处于 **0.x（pre-1.0）** 阶段：`pyproject.toml` 的 `version` 是当前源码版本（当前为 `0.16.1`；P0–P3 与 Windows 原生 CUDA 补验见 `CHANGELOG.md`）。
 - 1.0 之前：**minor 版本可能包含带说明的不兼容变更**；patch 版本只做向后兼容的修复/文档。
 - 每个发布版本必须在 `CHANGELOG.md` 中记录；破坏性变更会显式标注 **Breaking**（或“不兼容变更”）并给出迁移方式。
 - 1.0 之后遵循语义化版本：公共 API 的破坏性变更只在 major 版本发生。
@@ -52,7 +52,7 @@
 
 ## 当前状态说明
 
-- 当前源码版本：`0.16.0`；P0–P3 的变更见 `CHANGELOG.md` v0.16.0 段。
+- 当前源码版本：`0.16.1`；P0–P3 的变更见 `CHANGELOG.md` v0.16.0 段，Windows 原生 CUDA 补验见 v0.16.1 段。
 - 当前状态格式：新任务默认 `key_scheme=2`；`key_scheme=1` 旧任务保留读取与迁移脚本。
 - 当前 Python 最低版本：`3.9`（见 `pyproject.toml`）；Go 调度器可选，构建需要 Go `>= 1.21`。
 - 发布前检查与版本号/tag 操作见 [development.md](development.md) §6。

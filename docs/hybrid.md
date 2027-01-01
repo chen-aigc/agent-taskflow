@@ -1,6 +1,6 @@
 # 通用并发执行：Go 池 + native worker（一次性 / 常驻热池）+ Python 保底
 
-> 2026-12-31 · 基于旧特性分支 `feat/hybrid-go-cpp`（已并入 `main` 并清理；当前版本 v0.16.0）
+> 2026-12-31 · 基于旧特性分支 `feat/hybrid-go-cpp`（已并入 `main` 并清理；当前版本 v0.16.1）
 >
 > 分层：**Python 编排（行业无关）→ Go 并发池 / Python 保底（行业无关）→ 计算后端（可替换）**。
 > 计算后端 = 内置 `primes/hash/sleep`（Go 原生，轻量默认）+ 代码级注册的 native worker（C++ / CUDA / GPU / 任意可执行；一次性 argv 或常驻 daemon 热池）。
