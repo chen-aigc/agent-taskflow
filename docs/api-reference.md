@@ -21,7 +21,7 @@ Step(
     needs=None, job=None, timeout=None,
     retry_delay=0.0, retry_backoff=2.0, retry_max_delay=30.0, retry_jitter=0.0,
     version=None, token_budget=None, cost_budget_si=None, when=None,
-    fanout=None, fanout_workers=None,
+    fanout=None, fanout_workers=None, subflow=None,
 )
 ```
 
@@ -44,6 +44,7 @@ Step(
 | `when` | 可调用 `cond(payload) -> bool` 或 `None`；为假时本步不执行，记录 `ok=True`、`skipped=True`、`source="skipped"`、`data=None`、成本 0 的已完成条目（下游 prior 取到 `None`）；条件异常按普通步骤异常进入重试/降级/失败；**不参与 key**（条件应由 payload 确定，否则放进 `version`/`context`）；缓存命中时不再求值 |
 | `fanout` | 可调用 `items_fn(payload) -> list/tuple` 或 `None`；运行时按原 payload 计算 items，并对每个 item 并发调用 `fn`（item 级 payload = 原 payload + `item`/`index`/`total`）；结果按 items 顺序聚合为 `data` 列表，`tokens`/`cost_si` 求和，`source="fanout"`；空 items → `data=[]`；items 超过 10000 抛 `ValueError`；任一 item 异常/`WAITING` 使整个步骤按 `retries` 重试、再走 `fallback`/失败（整批仍是单个幂等步骤，key/journal/cache 原子覆盖，重试会重跑全部 items）；不能与 `job` 同用 |
 | `fanout_workers` | 正整数或 `None`；fan-out 内并发线程数，默认 `min(len(items), max(1, os.cpu_count()))`；`fn` 需线程安全 |
+| `subflow` | `Step` 列表或可调用 `spec(payload) -> list[Step]`；列表须非空、≤1000 个、名称唯一；不能与 `fn`/`job`/`fanout` 同用。父步骤内运行嵌套 `Runner`（目录 `<workdir>/subflows/wf-<sha1(step.name)[:12]>/`，独立 state/journal/trace/cache/锁）；子 Runner 的 context = 父 payload 去掉 `approved`/`note`/`override`（即父 context + prior），子步骤用 `q["context"]["prior"]` 读取父依赖结果；结果 `data={子步骤名: data}`、`tokens`/`cost_si` 为子任务累计、`source="subflow"`；子工作流 `WAITING` 向上传播，父步骤 `approve(note, by)` 后重入时把审批（note/by）转发给子 Runner；子失败抛异常按父步骤 `retries`/`fallback`/失败处理；父步骤幂等复跑不再执行子工作流；子 job 步骤由子 Runner 自动 PyScheduler 运行；`Step.timeout` 作为子任务 `task_timeout` |
 | `description` | 字符串说明（不参与 key） |
 
 ### `WAITING`

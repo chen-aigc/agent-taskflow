@@ -192,6 +192,58 @@ def test_runner_runs_steps_in_order(tmp_path):
         Step("bad", lambda p: 1, fanout=lambda p: [], fanout_workers=True)
     with pytest.raises(ValueError):
         Step("bad", None, job={"kind": "sleep", "ms": 1}, fanout=lambda p: [])
+
+    # 子工作流 subflow：父步骤内运行嵌套 Runner（独立 subflows/wf-<hash>/ 状态、trace、cache），
+    # 结果聚合为 {子步骤名: data}、成本求和、source="subflow"；父步骤幂等复跑不重建子工作流
+    sub_calls = []
+
+    def sub_spec(p):
+        sub_calls.append(p["prior"]["seed"])
+        return [Step("s1", lambda q: StepResult(data=q["context"]["prior"]["seed"] + 1, tokens=2, cost_si=3), needs=[]),
+                Step("s2", lambda q: StepResult(data=q["context"]["prior"]["seed"] * 10), needs=[])]
+
+    wd_sub = tmp_path / "w_subflow"
+    ssteps = [Step("seed", lambda p: StepResult(data=5), needs=[]),
+              Step("wf", subflow=sub_spec, needs=["seed"]),
+              Step("after", lambda p: StepResult(data=p["prior"]["wf"]), needs=["wf"])]
+    st_sub = Runner(ssteps, wd_sub, fsync=False).run()
+    assert st_sub.status == STATUS_DONE, st_sub.error
+    assert st_sub.steps["wf"]["data"] == {"s1": 6, "s2": 50}
+    assert st_sub.steps["wf"]["source"] == "subflow"
+    assert st_sub.steps["wf"]["tokens"] == 2 and st_sub.steps["wf"]["cost_si"] == 3
+    assert st_sub.steps["after"]["data"] == {"s1": 6, "s2": 50}
+    wf_dirs = list((wd_sub / "subflows").iterdir())
+    assert len(wf_dirs) == 1 and (wf_dirs[0] / "state.json").is_file() and (wf_dirs[0] / "trace.jsonl").is_file()
+    assert json.loads((wf_dirs[0] / "state.json").read_text(encoding="utf-8"))["status"] == "done"
+    sub_calls.clear()
+    st_sub2 = Runner(ssteps, wd_sub, fsync=False).run()
+    assert st_sub2.status == STATUS_DONE and sub_calls == []   # 父步骤幂等跳过，不再构造子工作流
+    # 静态 Step 列表 subflow 与参数/边界校验
+    st_static = Runner([Step("wf", subflow=[Step("a", lambda p: StepResult(data=1))], needs=[])],
+                       tmp_path / "w_sub_static", fsync=False).run()
+    assert st_static.status == STATUS_DONE and st_static.steps["wf"]["data"] == {"a": 1}
+    with pytest.raises(ValueError):
+        Step("bad", subflow=[])
+    with pytest.raises(ValueError):
+        Step("bad", subflow=[Step("a", lambda p: 1), Step("a", lambda p: 2)])
+    with pytest.raises(ValueError):
+        Step("bad", lambda p: 1, subflow=[Step("a", lambda p: 1)])
+    with pytest.raises(ValueError):
+        Step("bad", None, job={"kind": "sleep", "ms": 1}, subflow=[Step("a", lambda p: 1)])
+    with pytest.raises(ValueError):
+        Step("bad", subflow=[Step("a", lambda p: 1)], fanout=lambda p: [1])
+    # 子工作流失败 → 父步骤按 retries 重试/fallback；非法子工作流定义按普通步骤异常处理
+    def boom_sub(q):
+        raise RuntimeError("子失败")
+
+    st_sf = Runner([Step("wf", subflow=lambda p: [Step("boom", boom_sub, retries=0)],
+                         fallback=lambda p: StepResult(data="fb"), retries=0, needs=[])],
+                   tmp_path / "w_sub_fail", fsync=False).run()
+    assert st_sf.status == STATUS_DONE and st_sf.steps["wf"]["data"] == "fb"
+    assert st_sf.steps["wf"]["source"] == "fallback"
+    st_sbad = Runner([Step("wf", subflow=lambda p: "nope", retries=0, needs=[])],
+                     tmp_path / "w_sub_bad", fsync=False).run()
+    assert st_sbad.status == STATUS_FAILED and "Step 的 list/tuple" in st_sbad.error
     assert st.total_tokens() == 20
 
 
@@ -377,6 +429,39 @@ def test_runner_human_in_the_loop(tmp_path):
     assert all(not c.get("approved") for c in ov_calls)
     # 非 waiting 状态 approve(data=...) 返回 False
     assert r_ov.approve("x", data="y") is False
+
+    # 子工作流审批：子 gate WAITING → 父步骤 WAITING；父 approve(note, by) 后重跑把审批转发给子 Runner
+    wd_subw = tmp_path / "subflow_wait"
+    sub_gate_payloads = []
+
+    def sub_gate(q):
+        sub_gate_payloads.append({"approved": q.get("approved"), "note": q.get("note")})
+        if not q.get("approved"):
+            return WAITING
+        return StepResult(data="child-ok")
+
+    def sub_wait_spec(p):
+        return [Step("cg", sub_gate, needs=[]),
+                Step("cg2", lambda q: StepResult(data=q["prior"]["cg"] + "!"), needs=["cg"])]
+
+    r_sw = Runner([Step("parent0", lambda p: StepResult(data="P0"), needs=[]),
+                   Step("wf", subflow=sub_wait_spec, needs=["parent0"])],
+                  wd_subw, fsync=False)
+    st_sw = r_sw.run()
+    assert st_sw.status == STATUS_WAITING and st_sw.waiting_step == "wf"
+    wf_dir_sw = next((wd_subw / "subflows").iterdir())
+    child_raw = json.loads((wf_dir_sw / "state.json").read_text(encoding="utf-8"))
+    assert child_raw["status"] == "waiting" and child_raw["waiting_step"] == "cg"
+    assert r_sw.approve("子审批通过", by="alice") is True
+    st_sw2 = r_sw.run()
+    assert st_sw2.status == STATUS_DONE, st_sw2.error
+    assert st_sw2.steps["wf"]["data"] == {"cg": "child-ok", "cg2": "child-ok!"}
+    assert st_sw2.steps["wf"]["source"] == "subflow"
+    child_state = RunStore(wf_dir_sw).load()
+    assert child_state.status == STATUS_DONE and child_state.steps["cg"]["data"] == "child-ok"
+    assert any(r.get("approved") and r.get("note") == "子审批通过" for r in sub_gate_payloads)
+    child_trace = [json.loads(line) for line in (wf_dir_sw / "trace.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(row.get("event") == "approve" and row.get("by") == "alice" for row in child_trace)
 
 
 def test_runner_crash_then_resume(tmp_path):

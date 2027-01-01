@@ -111,6 +111,7 @@ worker 契约：argv 入口、stdout 一行 JSON、退出码 0；错误写 stder
 返回 WAITING        状态落盘并退出；approve() 后继续；批准只对当步生效、不传染
 条件分支              Step(when=cond)：False 时跳过并记 ok=True/skipped=True/source=skipped/data=None 的已完成条目；下游取 None；when 异常走重试/降级；不参与 key（复跑不再求值）；缓存命中不求值
 动态 fan-out          Step(fanout=items_fn, fanout_workers=N)：运行时按 payload 展开 items，并发调用 fn（payload 附 item/index/total），按序聚合 data 列表（source=fanout，tokens/cost 求和）；空 items→[]；任一 item 异常/WAITING 外层重试/降级；整批是单个幂等/缓存单元；仅 Python 步骤
+子工作流              Step(subflow=Step 列表或 spec(payload)->list[Step])：嵌套 Runner 在 <workdir>/subflows/wf-<sha1(name)[:12]>/ 独立 state/journal/trace/cache；子 context=父 context+prior（不含审批字段）；data={子步骤名: data}、成本累加、source=subflow；子 WAITING 向上传播、父 approve 转发 note/by；子失败走父重试/降级；父幂等复跑不再执行子工作流
 缓存                Step(cache=True)+cache_dir：同 key 跨 workdir 命中（source=cache, tokens=0）；fallback 不缓存；cache_max_entries 按 cache_policy（fifo 默认/lru）淘汰、墓碑/compact；可选 cache_ttl_seconds 过期、cache_max_entry_bytes 单条上限；CLI cache-prune 清理
 按需依赖            Step(needs)：只取声明前序结果；needs=[] 不取、None 全部；key 只依赖 needs+context(+version)
 崩溃恢复            journal 追加 + state 原子写；坏行/半行/非法 UTF-8 行跳过；DONE 自动 compact；在途步骤最多重跑一次
@@ -145,7 +146,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 | 跨机调度 | ✅ | ❌ | ❌（明确不做） |
 | 成本核算 | 需自己接 | 需自己接 | ✅ 每步 tokens/cost 内建 |
 | 人工介入 | signal | interrupt | ✅ WAITING + approve |
-| 学习/维护成本 | 高 | 中 | 低（约 5,031 行 + 可选 Go/C++） |
+| 学习/维护成本 | 高 | 中 | 低（约 5,113 行 + 可选 Go/C++） |
 
 **判断标准**：单机、一个人维护、成本敏感 → 这个够用；团队 >2 人、要跨机、要可视化编排 → 换 Temporal，接口已经隔离在 Runner 后面。
 
@@ -172,7 +173,7 @@ Go 失败/退避        参数错误/超时/坏输出 → retries（退避期间
 
 ```
 src/taskflow/__init__.py             导出
-src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 1,929 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
+src/taskflow/runner.py               Step / Runner / StepResult / WAITING（约 2,011 行；顺序/并行/job 调度，timeout/retry_*/version/native_identity、task_timeout/cancel、预算、on_event；state 丢失时补回 task_id）
 src/taskflow/cli.py                  运维 CLI（约 716 行；inspect/approve/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact；非 UTF-8 代码页输出不崩）
 src/taskflow/__main__.py             `python -m taskflow` 入口（8 行）
 src/taskflow/state.py                TaskState / RunStore（state.json 原子写 + steps.jsonl journal + events；坏行跳过；state.json 损坏/缺失时从 journal 重放已完成步骤）

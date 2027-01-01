@@ -347,6 +347,17 @@ def test_task_timeout_sequential_and_parallel(tmp_path):
     assert st_fp.status == STATUS_DONE, st_fp.error
     assert st_fp.steps["map"]["data"] == [30, 10, 20] and st_fp.steps["join"]["data"] == [30, 10, 20]
 
+    # 并行模式子工作流：父步骤内嵌套 Runner（独立子目录），结果聚合、下游可读
+    ssteps_p = [Step("seed", lambda p: StepResult(data=7), needs=[]),
+                Step("wf", needs=["seed"], subflow=lambda p: [
+                    Step("s1", lambda q: StepResult(data=q["context"]["prior"]["seed"] + 1), needs=[]),
+                    Step("s2", lambda q: StepResult(data=q["context"]["prior"]["seed"] * 2), needs=[])]),
+                Step("join", lambda p: StepResult(data=p["prior"]["wf"]), needs=["wf"])]
+    st_sp = Runner(ssteps_p, tmp_path / "w_subflow_par", max_workers=2, fsync=False).run()
+    assert st_sp.status == STATUS_DONE, st_sp.error
+    assert st_sp.steps["wf"]["data"] == {"s1": 8, "s2": 14}
+    assert st_sp.steps["wf"]["source"] == "subflow" and st_sp.steps["join"]["data"] == {"s1": 8, "s2": 14}
+
 
 # --------------------------------------------------------------------------
 # 4) 任务级超时 + job 步骤：取消在途 Go/Python job，快速失败；调度器仍可复用
@@ -467,6 +478,19 @@ def test_task_timeout_hybrid_cancels_inflight_jobs(built, tmp_path):
                            max_workers=2, fsync=False).run()
             assert st_fh.status == STATUS_DONE, (eng, st_fh.error)
             assert st_fh.steps["map"]["data"] == [2, 3, 4] and st_fh.steps["join"]["data"] == [2, 3, 4]
+            # 混血模式子工作流：子 Runner 自动管理自己的调度器（子 job 步骤可运行）
+            hsteps_s = [Step("seed", lambda p: StepResult(data=7), needs=[]),
+                        Step("wf", needs=["seed"], subflow=lambda p: [
+                            Step("a", lambda q: StepResult(data=q["context"]["prior"]["seed"] + 1), needs=[]),
+                            Step("j", None, needs=[], job={"kind": "sleep", "ms": 5}),
+                            Step("mix", lambda q: StepResult(data={"a": q["prior"]["a"], "j": q["prior"]["j"]}),
+                                 needs=["a", "j"])]),
+                        Step("join", lambda p: StepResult(data=p["prior"]["wf"]), needs=["wf"])]
+            st_sh = Runner(hsteps_s, tmp_path / ("w_subflow_h_" + eng), scheduler=sched,
+                           max_workers=2, fsync=False).run()
+            assert st_sh.status == STATUS_DONE, (eng, st_sh.error)
+            assert st_sh.steps["wf"]["data"]["a"] == 8 and st_sh.steps["join"]["data"]["mix"]["a"] == 8
+            assert st_sh.steps["wf"]["data"]["mix"]["j"]["mode"] == "sleep"
 
 
 # --------------------------------------------------------------------------

@@ -86,6 +86,7 @@
 | `state.ts` | 步骤完成时间戳 |
 
 - 动态 fan-out（`Step(fanout=...)`）的整批 item 结果写在单个步骤条目的 `data` 列表中（按 items 顺序）；`tokens`/`cost_si` 为各 item 之和，`source="fanout"`；条目数量不随 item 展开，因此整批是一个幂等/缓存/重试单元。
+- 子工作流（`Step(subflow=...)`）：子任务状态位于 `<workdir>/subflows/wf-<sha1(step.name)[:12]>/`，有独立的 `state.json`、`state.json.bak`、`steps.jsonl`、`events.jsonl`、`trace.jsonl`、`cache.jsonl`、`.lock`；父步骤条目 `source="subflow"`，`data` 为 `{子步骤名: data}`，`tokens`/`cost_si` 为子任务累计；子审批状态保存在子 `state.json`，父审批转发写入子 `waiting_input` 与子 trace。
 
 写入规则：
 

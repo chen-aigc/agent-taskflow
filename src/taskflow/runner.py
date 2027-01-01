@@ -167,7 +167,7 @@ class Step:
                  needs=None, job=None, timeout=None, retry_delay=0.0, retry_backoff=2.0,
                  retry_max_delay=30.0, retry_jitter=0.0, version=None,
                  token_budget=None, cost_budget_si=None, when=None,
-                 fanout=None, fanout_workers=None):
+                 fanout=None, fanout_workers=None, subflow=None):
         self.name = name
         self.fn = fn
         # 混血步骤：fn=None + job={kind: cpp|go|sleep, ...}，由 Runner 提交给 Go 并发池执行；
@@ -176,6 +176,12 @@ class Step:
             job = normalize_job(job)
             if fn is not None:
                 raise ValueError("Step 不能同时提供 fn 和 job（job 步骤由 Go 原生计算执行）")
+            if subflow is not None:
+                raise ValueError("Step 不能同时提供 subflow 和 job（子工作流只支持 Python 步骤）")
+            self.fn = None
+        elif subflow is not None:
+            if fn is not None:
+                raise ValueError("Step 不能同时提供 fn 和 subflow（子工作流结果由子步骤自动聚合）")
             self.fn = None
         elif not callable(fn):
             raise ValueError("Step 需要可调用的 fn，或提供 job（Go 原生并发步骤）")
@@ -231,14 +237,42 @@ class Step:
                 raise ValueError("Step.fanout 必须是可调用对象或 None：%r" % (fanout,))
             if job is not None:
                 raise ValueError("Step 不能同时提供 fanout 和 job（fanout 目前只支持 Python 步骤）")
+            if subflow is not None:
+                raise ValueError("Step 不能同时提供 fanout 和 subflow")
         if fanout_workers is not None:
             if isinstance(fanout_workers, bool) or not isinstance(fanout_workers, int) or fanout_workers <= 0:
                 raise ValueError("Step.fanout_workers 必须是正整数或 None：%r" % (fanout_workers,))
         self.fanout = fanout
         self.fanout_workers = fanout_workers
+        # 子工作流：subflow 为 Step 列表或 subflow(payload) -> list[Step]；在独立子目录运行嵌套 Runner
+        if subflow is not None:
+            if not callable(subflow):
+                _normalize_subflow_steps(subflow)
+        self.subflow = subflow
 
     def __repr__(self):
         return "Step(%r)" % self.name
+
+
+def _normalize_subflow_steps(spec):
+    """校验子工作流步骤列表：非空 list/tuple[Step]、≤1000、名称非空且唯一；返回 list。"""
+    if not isinstance(spec, (list, tuple)):
+        raise ValueError("Step.subflow 必须返回 Step 的 list/tuple，实际 %s" % type(spec).__name__)
+    if not spec:
+        raise ValueError("Step.subflow 步骤列表不能为空")
+    if len(spec) > 1000:
+        raise ValueError("Step.subflow 步骤数超过上限 1000：%d" % len(spec))
+    seen = set()
+    for s in spec:
+        if not isinstance(s, Step):
+            raise ValueError("Step.subflow 只能包含 Step 对象：%r" % (s,))
+        if not isinstance(s.name, str) or not s.name.strip():
+            raise ValueError("子工作流步骤名必须是非空字符串：%r" % (s.name,))
+        _check_utf8_text(s.name, "Step.name")
+        if s.name in seen:
+            raise ValueError("子工作流步骤名称重复：%s" % s.name)
+        seen.add(s.name)
+    return list(spec)
 
 
 class Runner:
@@ -1811,7 +1845,9 @@ class Runner:
             try:
                 if when is not None and not when(payload):
                     return SKIPPED
-                if getattr(step, "fanout", None) is not None:
+                if getattr(step, "subflow", None) is not None:
+                    out = self._execute_subflow(step, payload)
+                elif getattr(step, "fanout", None) is not None:
                     out = self._execute_fanout(step, payload)
                 else:
                     out = _call_with_timeout(step.fn, payload, getattr(step, "timeout", None))
@@ -1837,6 +1873,52 @@ class Runner:
                     sr.attempts = attempts
                     return sr
                 raise
+
+    def _execute_subflow(self, step, payload):
+        """执行子工作流：在 <workdir>/subflows/wf-<hash>/ 下跑嵌套 Runner，聚合子步骤结果。
+
+        子 Runner 的 context = 父 payload 去掉 approved/note/override（父 context + prior），
+        保证父审批状态变化不会让子工作流已完成步骤重跑；子工作流 WAITING 时向上返回 WAITING，
+        父步骤 approve 后重入时把审批（note/by）转发给子 Runner；子失败抛出由外层重试/降级。
+        子结果 data = {子步骤名: data}（按子步骤顺序），tokens/cost_si 为子任务累计，source="subflow"。
+        """
+        spec = step.subflow(payload) if callable(step.subflow) else step.subflow
+        sub_steps = _normalize_subflow_steps(spec)
+        wf_name = "wf-" + hashlib.sha1(step.name.encode("utf-8")).hexdigest()[:12]
+        wf_dir = self.store.root / "subflows" / wf_name
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        child_context = {k: v for k, v in payload.items()
+                         if k not in ("approved", "note", "override")}
+        child = Runner(
+            sub_steps, wf_dir, task_id=self.task_id + ":" + step.name,
+            cache_dir=str(wf_dir / "cache.jsonl"),
+            trace_path=str(wf_dir / "trace.jsonl"),
+            context=child_context, fsync=self.store.fsync,
+            max_workers=self.max_workers,
+            task_timeout=getattr(step, "timeout", None),
+        )
+        try:
+            if payload.get("approved"):
+                wi = (self.state.waiting_input or {}) if self.state is not None else {}
+                by = (wi.get("approved_by", "")
+                      if self.state is not None and self.state.approved_step == step.name else "")
+                child.approve(payload.get("note") or "", by=by)
+            child_st = child.run()
+            child_error = child_st.error
+        finally:
+            child._close()
+        if child_st.status == STATUS_WAITING:
+            return WAITING
+        if child_st.status == STATUS_FAILED:
+            raise RuntimeError("子工作流失败：%s" % (child_error or child_st.error or "未知错误"))
+        if child_st.status != STATUS_DONE:
+            raise RuntimeError("子工作流未正常完成（status=%s）" % child_st.status)
+        data = {}
+        for s in sub_steps:
+            entry = child_st.steps.get(s.name) or {}
+            data[s.name] = entry.get("data")
+        return StepResult(data=data, tokens=child_st.total_tokens(),
+                          cost_si=child_st.total_cost_si(), source="subflow")
 
     @staticmethod
     def _execute_fanout(step, payload):

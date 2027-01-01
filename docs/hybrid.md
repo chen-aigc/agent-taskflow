@@ -189,6 +189,7 @@ steps = [Step("g", None, needs=[], timeout=120, retries=2,
 | 运维 CLI | `python -m taskflow inspect [--json] / approve --note --by / reject --note --by / cancel --note / pause --note / resume / list / cache-stats / cache-prune / gc / events --tail --follow / trim-events --keep / compact`；只读写 workdir 文件，不执行步骤；approve/trim/compact 持单写者锁（占用时退出码 3）；cancel 对运行中写 .cancel、waiting 直接 failed、非运行/等待返回 1；非 waiting 的 approve 退出码 1，错误目录退出码 2 |
 | 条件跳过 | `Step(..., when=cond)`：`cond(payload)` 为假时不执行/不提交 job，记录 `ok=True`/`skipped=True`/`source="skipped"`/`data=None` 的已完成条目（下游 prior 取 None）；条件异常按 job 失败走 retry/fallback；不参与 key；幂等复跑按 key 跳过不再求值 |
 | 动态 fan-out | `Step(..., fanout=items_fn, fanout_workers=N)`：运行时按 payload 展开 items 并发 map（Python 步骤，payload 附 `item`/`index`/`total`），按序聚合 data 列表（`source="fanout"`，tokens/cost 求和）；整批是单个幂等/缓存单元；job 步骤暂不支持 fanout |
+| 子工作流 | `Step(subflow=Step 列表或 spec(payload)->list[Step])`：父步骤内运行嵌套 Runner（`<workdir>/subflows/wf-<sha1(name)[:12]>/` 独立状态/trace/cache）；子步骤可用 `q["context"]["prior"]` 读父依赖结果；结果 `{子步骤名: data}`、成本累加、`source="subflow"`；子 WAITING 向上传播、父 approve 转发 note/by；子 job 步骤由子 Runner 自动 PyScheduler 运行（不复用父 scheduler） |
 | WAITING / approve / reject | job 作业不返回 WAITING；Python 步骤 WAITING 时批准前不提交依赖它的作业；`approve(note, by)` 后已完成跳过、只补跑等待/未跑步骤；`reject(note, by)` 置 failed 并清空审批字段，之后重新 run() 可再次进入等待 |
 | 缓存 | `Step(cache=True)` + `Runner(cache_dir=...)`：按 key 跨 workdir 命中；命中 `tokens=0, source="cache"`；fallback 不缓存；key 含 `native_identity`（换 worker 版本缓存失效）；治理：`cache_max_entries`+`cache_policy`（FIFO/LRU）、`cache_ttl_seconds`、`cache_max_entry_bytes`、`cache-prune` CLI |
 | 结果来源 | 内置 Go `hybrid:primes|hash|sleep`；内置 Python `python:primes|hash|sleep`；自定义 native worker `native:<kind>` |
@@ -348,7 +349,7 @@ hybrid/build.ps1 / build.sh       构建 Go（必需）+ C++ 参考 worker（有
 src/taskflow/jobs.py              内置 job 校验 + JobKind 注册表（normalize/argv/worker/env/version/job_to_wire）（约 305 行）
 src/taskflow/hybrid.py            GoScheduler（submit/cancel/get_event）/ open_scheduler / 协议翻译（约 324 行）
 src/taskflow/py_scheduler.py      PyScheduler（约 826 行；内置算子 + native oneshot + daemon 热池 + 进程树回收 + 取消）
-src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event + Step.when + 审批人工覆盖 + 动态 fan-out（约 1,929 行）
+src/taskflow/runner.py            Step(job/timeout/retry_*/version) + 调度 + native_identity + deadline/预算/on_event + Step.when + 审批人工覆盖 + 动态 fan-out + 子工作流（约 2,011 行）
 src/taskflow/state.py             状态/journal + journal 兜底恢复 + state.json.bak（约 567 行）
 src/taskflow/cli.py               运维 CLI（约 716 行；inspect/approve（--data/--data-file）/reject/cancel/pause/resume/list/cache-stats/cache-prune/gc/events/trim-events/compact）
 src/taskflow/__main__.py          `python -m taskflow` 入口（8 行）
