@@ -277,6 +277,42 @@ def test_cache_and_trace(tmp_path):
     assert s["steps"] == 1 and s["retries"] == 1 and s["cache_hits"] == 1
     t.close()
 
+    # 缓存治理：FIFO（默认）/ LRU 淘汰、TTL 过期、单条大小上限、Runner 参数校验
+    cf = Cache(tmp_path / "c_fifo.jsonl", max_entries=2)
+    cf.put("a", 1)
+    cf.put("b", 2)
+    assert cf.get("a") == 1
+    cf.put("c", 3)
+    assert cf.has("b") and cf.has("c") and not cf.has("a")
+    cf.close()
+    cl = Cache(tmp_path / "c_lru.jsonl", max_entries=2, policy="lru")
+    cl.put("a", 1)
+    cl.put("b", 2)
+    assert cl.get("a") == 1
+    cl.put("c", 3)
+    assert cl.has("a") and cl.has("c") and not cl.has("b")
+    cl.close()
+    ct = Cache(tmp_path / "c_ttl.jsonl", ttl_seconds=0.2)
+    ct.put("k", {"v": 1})
+    assert ct.get("k") == {"v": 1}
+    time.sleep(0.25)
+    assert ct.get("k") is None and ct.expirations >= 1
+    ct.close()
+    cb = Cache(tmp_path / "c_size.jsonl", max_entry_bytes=60)
+    with pytest.raises(ValueError):
+        cb.put("big", "x" * 100)
+    cb.put("ok", 1)
+    assert cb.get("ok") == 1 and not cb.has("big")
+    cb.close()
+    for bad in (0, -1, True, "10"):
+        with pytest.raises(ValueError):
+            Runner([], tmp_path / "w_cbad", cache_dir=str(tmp_path / "c.jsonl"), cache_ttl_seconds=bad)
+    for bad in (0, -1, True, 1.5, "10"):
+        with pytest.raises(ValueError):
+            Runner([], tmp_path / "w_cbad", cache_dir=str(tmp_path / "c.jsonl"), cache_max_entry_bytes=bad)
+    with pytest.raises(ValueError):
+        Runner([], tmp_path / "w_cbad", cache_dir=str(tmp_path / "c.jsonl"), cache_policy="random")
+
     # Trace(max_rows) 只保留最近 rows（内存有界），文件仍完整
     t2 = Trace(tmp_path / "t_cap.jsonl", max_rows=2)
     for i in range(4):

@@ -68,6 +68,7 @@ Runner(
     cost_budget_si=None, token_budget=None, task_timeout=None,
     events_max=None, trace_max_rows=None, on_event_async=False,
     wait_timeout=None,
+    cache_max_entry_bytes=None, cache_ttl_seconds=None, cache_policy="fifo",
 )
 ```
 
@@ -80,7 +81,10 @@ Runner(
 | `trace_path` | 可选轨迹文件路径；`None` 仅内存轨迹 |
 | `context` | dict；必须可 JSON 序列化且 UTF-8；进入 payload 与步骤 key |
 | `fsync` | 默认 `True`；False 仅原子替换/flush，掉电可能丢尾部（更快） |
-| `cache_max_entries` | 正整数或 `None`；缓存 FIFO 上限 |
+| `cache_max_entries` | 正整数或 `None`；缓存条目上限（默认按 `cache_policy` 淘汰） |
+| `cache_policy` | `"fifo"`（默认，最早插入先淘汰）或 `"lru"`（`get` 命中移到最近使用，淘汰最久未使用） |
+| `cache_ttl_seconds` | 正数或 `None`；缓存条目按 `ts` 过期（过期后 `get`/`has` 不命中、加载时跳过；写入时清理过期并写墓碑） |
+| `cache_max_entry_bytes` | 正整数或 `None`；单条缓存写入（序列化行含换行）超过该字节数时拒绝（`Cache.put` 抛 `ValueError`；Runner 捕获并写 trace `cache_error`，任务继续） |
 | `lock_timeout` | 获取 workdir 锁的最长等待秒数；0 立即失败 |
 | `max_workers` | 在途上限（Python + job）；`None` 时：有 job 步骤且传了 scheduler 用其 `workers`，否则 1 |
 | `scheduler` | `GoScheduler`/`PyScheduler` 或兼容对象；有 job 步骤且为 `None` 时自动创建 `PyScheduler` |
@@ -198,11 +202,11 @@ RunStore(root, fsync=True)
 ### `Cache`
 
 ```python
-Cache(path, max_entries=None)
+Cache(path, max_entries=None, ttl_seconds=None, policy="fifo", max_entry_bytes=None)
 ```
 
-- `get(key)`（未命中返回 `None`）、`has(key)`、`put(key, value, tokens=0)`、`compact() -> dict`、`close()`、`stats() -> dict`。
-- JSONL 格式、FIFO 淘汰、墓碑、坏行跳过（含合法 JSON 但非对象/不可哈希 key 的行）见 [state-and-recovery.md](state-and-recovery.md) §4。
+- `get(key)`（未命中返回 `None`）、`has(key)`、`put(key, value, tokens=0)`、`compact() -> dict`、`close()`、`stats() -> dict`（含 `expirations`）。
+- JSONL 格式、FIFO/LRU 淘汰、TTL 过期、单条大小上限、墓碑、坏行跳过（含合法 JSON 但非对象/不可哈希 key 的行）见 [state-and-recovery.md](state-and-recovery.md) §4。
 - 只有在 `Runner(cache_dir=<file>)` 且 `Step(cache=True)` 时才自动参与 Runner。
 
 ### `Trace`
@@ -229,6 +233,7 @@ Trace(path=None, max_rows=None)
 | `resume <workdir>` | 把 `paused` 改回 `running` 并写 `resumed` 事件（不执行步骤，之后脚本 `run()` 续跑）；非 paused 返回 1；workdir 被占用返回 3 |
 | `list <runs_dir> [--json]` | 只读扫描目录下的任务子目录，输出 workdir/task_id/status/steps/tokens/cost_si/waiting_step/error；目录不存在返回 2 |
 | `cache-stats <cache_file> [--json]` | 只读加载缓存 JSONL，输出 entries/bytes/max_entries（不修改文件、不写锁）；文件不存在/无法读取返回 2 |
+| `cache-prune <cache_file> [--max-entries N] [--ttl-seconds S] [--apply]` | 按 TTL/最大条目数清理缓存：默认 dry-run 输出 before_entries/kept/dropped_expired/dropped_max_entries/bytes_before（不写文件）；显式 `--apply` 才原子重写（保留最近写入的 N 条）；参数错误/文件不存在返回 2；不要在 Runner 正在写同一缓存文件时执行 |
 | `gc <runs_dir> [--older-than-days N] [--status done,failed] [--apply]` | 清理旧任务目录：默认 dry-run 只输出 `candidates`；显式 `--apply` 才删除符合状态（可为 paused 等任意合法状态）与年龄（按 state.updated）的任务目录。逐目录尝试加锁，busy/unreadable/不安全路径跳过并写入 `skipped`；输出 JSON（scanned/candidates/deleted/skipped）；参数错误/目录不存在返回 2 |
 | `events <workdir> [--tail N] [--follow]` | 打印/跟踪事件；`--tail 0` 为全部，默认 20 |
 | `trim-events <workdir> --keep N` | 只保留最近 N 条事件（持锁） |

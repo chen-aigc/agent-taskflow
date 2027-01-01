@@ -112,17 +112,20 @@
 
 ### 动作缓存（`cache_dir` 指定的 JSONL 文件）
 
-由 `Cache(path, max_entries=None)` 管理；只有 `Runner(cache_dir=<file>)` 且 `Step(cache=True)` 时参与。
+由 `Cache(path, max_entries=None, ttl_seconds=None, policy="fifo", max_entry_bytes=None)` 管理；只有 `Runner(cache_dir=<file>)` 且 `Step(cache=True)` 时参与。
 
 ```json
 {"k": "<key>", "v": {"text": "草稿"}, "t": 1200, "ts": 1798700000}
 {"k": "<旧 key>", "d": 1, "ts": 1798700001}
 ```
 
-- `k` = 步骤 key；`v` = 缓存结果；`t` = 记录时的 tokens；`d:1` = 淘汰墓碑。
+- `k` = 步骤 key；`v` = 缓存结果；`t` = 记录时的 tokens；`ts` = 写入 epoch 秒（新行使用浮点时间以支持亚秒 TTL）；`d:1` = 淘汰/过期墓碑。
 - 命中：返回 `v`；Runner 把结果作为 `source="cache"` 的步骤落盘，`tokens=cost_si=0`，不重新执行。
 - 写入：`Step.cache=True`、`StepResult.ok=True` 且 `source != "fallback"`。先序列化/写盘成功，再更新内存。
-- `max_entries`：达到上限后按插入顺序淘汰最旧 key（FIFO，不是 LRU），写墓碑；墓碑数 > `max(64, len(data))` 时自动 `compact()`。
+- `max_entries`：达到上限后按 `policy` 淘汰（默认 `fifo` = 最早插入；`lru` = 最久未使用，`get` 命中会把 key 移到末尾），写墓碑；墓碑数 > `max(64, len(data))` 时自动 `compact()`。
+- `ttl_seconds`：条目 `ts` 距今超过 TTL 即视为过期（`get`/`has` 返回未命中，且加载时跳过；写入时清理过期条目并写墓碑防止回退 TTL 后复活）；`stats()["expirations"]` 计数。
+- `max_entry_bytes`：单条缓存写入序列化后超过上限时拒绝（`Cache.put` 抛 `ValueError`；Runner 捕获并写 trace `cache_error`，任务继续）。
+- `Cache.stats()` 返回 entries/hits/misses/evictions/expirations/hit_rate；CLI `cache-prune` 可按 `--ttl-seconds` / `--max-entries` 清理（默认预览，`--apply` 才原子重写；运行中的 Runner 正在写同一缓存文件时不要执行）。
 - 读取兼容旧格式 `{"h": key, "r": value, ...}`；坏行/坏 UTF-8/合法 JSON 但非对象/不可哈希 key 的行逐行跳过（缓存损坏只导致未命中，不崩）。
 - `Cache.compact()`：关闭句柄 → 原子重写只保留活跃条目；`Cache.close()` 关闭文件句柄。
 - 缓存是**优化**：损坏/缺失只导致未命中，不破坏任务正确性；缓存无签名，受 workdir/文件写权限边界保护。

@@ -47,7 +47,7 @@ taskflow 的目标是把“多步任务”的重复基础设施从业务代码�
 |---|---|
 | `runner.py` | `Step` / `StepResult` / `WAITING` / `Runner`；重试、退避、降级、幂等、并行/混血调度、任务级控制 |
 | `state.py` | `TaskState` / `StepState`；`state.json` 原子写、`steps.jsonl` 追加、`events.jsonl`、`.lock`、`.cancel` 取消请求、`.pause` 暂停请求、恢复与压缩 |
-| `cache.py` | `fingerprint` / `chain_fingerprint`；跨 workdir 的 JSONL 动作缓存 |
+| `cache.py` | `fingerprint` / `chain_fingerprint`；跨 workdir 的 JSONL 动作缓存（FIFO/LRU、TTL、单条大小上限、墓碑/compact） |
 | `trace.py` | 运行轨迹（内存 + 可选 JSONL 文件） |
 | `jobs.py` | 内置 job 校验、`JobKind` 注册、normalize / wire 转换、worker 身份指纹 |
 | `hybrid.py` | `GoScheduler`（常驻 Go 进程，JSON Lines 协议）、`open_scheduler` 选择与回退 |

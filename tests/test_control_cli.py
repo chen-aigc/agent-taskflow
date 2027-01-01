@@ -580,6 +580,31 @@ def test_cli_inspect_approve_events_trim_compact(tmp_path):
     r = _cli(tmp_path, "cache-stats", tmp_path / "nope.jsonl")
     assert r.returncode == 2
 
+    # cache-prune：默认预览（不重写）；--apply 才按 max-entries/ttl 重写
+    cp2 = tmp_path / "cache-prune.jsonl"
+    c2 = Cache(cp2)
+    c2.put("a", 1)
+    c2.put("b", 2)
+    c2.close()
+    r = _cli(tmp_path, "cache-prune", cp2, "--max-entries", "1")
+    assert r.returncode == 0, r.stderr
+    pr = json.loads(r.stdout)
+    assert pr["dry_run"] is True and pr["before_entries"] == 2 and pr["kept"] == 1
+    assert pr["dropped_max_entries"] == 1
+    c3 = Cache(cp2)
+    assert set(c3.data) == {"a", "b"}
+    c3.close()
+    r = _cli(tmp_path, "cache-prune", cp2, "--max-entries", "1", "--apply")
+    assert r.returncode == 0, r.stderr
+    pr = json.loads(r.stdout)
+    assert pr["dry_run"] is False and pr["kept"] == 1 and pr["bytes_after"] > 0
+    c4 = Cache(cp2)
+    assert set(c4.data) == {"b"}
+    c4.close()
+    assert _cli(tmp_path, "cache-prune", cp2, "--ttl-seconds", "0").returncode == 2
+    assert _cli(tmp_path, "cache-prune", cp2, "--max-entries", "0").returncode == 2
+    assert _cli(tmp_path, "cache-prune", tmp_path / "nope.jsonl").returncode == 2
+
     # gc：默认只预览（不删）；--apply 才删除；只清理指定状态/年龄的任务；busy 目录跳过
     r = _cli(tmp_path, "gc", runs_root, "--older-than-days", "0", "--status", "done")
     assert r.returncode == 0, r.stderr

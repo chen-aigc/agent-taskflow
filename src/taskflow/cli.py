@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""taskflow 运维 CLI：inspect / approve / reject / cancel / pause / resume / list / cache-stats / gc / events / trim-events / compact。
+"""taskflow 运维 CLI：inspect / approve / reject / cancel / pause / resume / list / cache-stats / cache-prune / gc / events / trim-events / compact。
 
 只读写 workdir 的状态/事件文件，不执行步骤（步骤函数在用户脚本里；继续执行用你自己的脚本再 run()）。
 用法：
@@ -11,6 +11,7 @@
     python -m taskflow resume runs/task-1
     python -m taskflow list runs/
     python -m taskflow cache-stats runs/task-1/cache.jsonl [--json]
+    python -m taskflow cache-prune runs/task-1/cache.jsonl [--max-entries N] [--ttl-seconds S] [--apply]
     python -m taskflow gc runs/ --older-than-days 7 [--status done,failed] [--apply]
     python -m taskflow events runs/task-1 --tail 20 [--follow]
     python -m taskflow trim-events runs/task-1 --keep 500
@@ -349,6 +350,59 @@ def cmd_cache_stats(args):
     return 0
 
 
+def cmd_cache_prune(args):
+    """cache-prune：按 TTL / 最大条目数清理缓存（默认只预览；--apply 才原子重写）。"""
+    p = Path(args.cache_file)
+    if not p.is_file():
+        _err("缓存文件不存在：%s" % p)
+        return 2
+    if args.max_entries is not None and args.max_entries <= 0:
+        _err("--max-entries 必须为正整数：%r" % (args.max_entries,))
+        return 2
+    if args.ttl_seconds is not None and args.ttl_seconds <= 0:
+        _err("--ttl-seconds 必须为正数：%r" % (args.ttl_seconds,))
+        return 2
+    try:
+        c = Cache(p)
+        try:
+            before = len(c.data)
+            bytes_before = p.stat().st_size
+            now = time.time()
+            kept = {}
+            dropped_expired = 0
+            for k, row in c.data.items():
+                if args.ttl_seconds is not None:
+                    try:
+                        ts = float((row or {}).get("ts") or 0)
+                    except (TypeError, ValueError):
+                        ts = 0.0
+                    if (now - ts) > args.ttl_seconds:
+                        dropped_expired += 1
+                        continue
+                kept[k] = row
+            dropped_max = 0
+            if args.max_entries is not None and len(kept) > args.max_entries:
+                items = list(kept.items())
+                kept = dict(items[-args.max_entries:])
+                dropped_max = len(items) - args.max_entries
+            info = {"path": str(p), "dry_run": not args.apply, "before_entries": before,
+                    "kept": len(kept), "dropped_expired": dropped_expired,
+                    "dropped_max_entries": dropped_max, "bytes_before": bytes_before}
+            if args.apply:
+                c.data = kept
+                info["compact"] = c.compact()
+                info["bytes_after"] = p.stat().st_size if p.exists() else 0
+            else:
+                info["bytes_after"] = bytes_before
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+            return 0
+        finally:
+            c.close()
+    except Exception as exc:  # noqa: BLE001
+        _err("缓存文件无法读取/清理：%s" % exc)
+        return 2
+
+
 def _dir_size(path):
     """尽力统计目录下普通文件总字节数（忽略无法访问的条目）。"""
     total = 0
@@ -560,7 +614,7 @@ def cmd_compact(args):
 
 def build_parser():
     """构建 argparse 子命令解析器。"""
-    ap = argparse.ArgumentParser(prog="taskflow", description="taskflow 运维 CLI（inspect / approve / reject / cancel / pause / resume / list / cache-stats / gc / events / trim-events / compact）")
+    ap = argparse.ArgumentParser(prog="taskflow", description="taskflow 运维 CLI（inspect / approve / reject / cancel / pause / resume / list / cache-stats / cache-prune / gc / events / trim-events / compact）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("inspect", help="查看任务状态、步骤、成本（read-only）")
     p.add_argument("workdir")
@@ -595,6 +649,12 @@ def build_parser():
     p.add_argument("cache_file")
     p.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON")
     p.set_defaults(func=cmd_cache_stats)
+    p = sub.add_parser("cache-prune", help="按 TTL/最大条目数清理缓存（默认预览；--apply 才重写）")
+    p.add_argument("cache_file")
+    p.add_argument("--max-entries", type=int, default=None, help="最多保留最近 N 条")
+    p.add_argument("--ttl-seconds", type=float, default=None, help="删除 ts 距今超过 N 秒的条目")
+    p.add_argument("--apply", action="store_true", help="真正重写缓存文件；不加则只预览")
+    p.set_defaults(func=cmd_cache_prune)
     p = sub.add_parser("gc", help="清理 runs 目录下的旧任务目录（默认预览；--apply 才删除）")
     p.add_argument("runs_dir")
     p.add_argument("--older-than-days", type=float, default=7.0, help="只清理最后更新超过 N 天的已结束任务（默认 7）")

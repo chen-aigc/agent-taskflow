@@ -174,6 +174,7 @@ python -m taskflow pause   runs/task-1 --note "稍后再继续"
 python -m taskflow resume  runs/task-1
 python -m taskflow list    runs/
 python -m taskflow cache-stats runs/task-1/cache.jsonl [--json]
+python -m taskflow cache-prune runs/task-1/cache.jsonl [--max-entries N] [--ttl-seconds S] [--apply]
 python -m taskflow gc runs/ --older-than-days 7 [--status done,failed] [--apply]
 python -m taskflow events  runs/task-1 --tail 20 --follow
 python -m taskflow trim-events runs/task-1 --keep 1000
@@ -202,7 +203,7 @@ src/taskflow/
   jobs.py          JobKind 注册、内置 job 校验、wire 转换、worker 身份
   hybrid.py        GoScheduler / open_scheduler
   py_scheduler.py  PyScheduler（纯 Python 保底）与 daemon 热池
-  cli.py           inspect / approve / cancel / pause / resume / list / cache-stats / gc / events / trim-events / compact
+  cli.py           inspect / approve / reject / cancel / pause / resume / list / cache-stats / cache-prune / gc / events / trim-events / compact
   __main__.py      python -m taskflow
 hybrid/
   go_scheduler/    Go 并发池（内置算子 + native oneshot/daemon）

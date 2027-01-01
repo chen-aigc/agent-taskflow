@@ -44,20 +44,42 @@ def chain_fingerprint(prev: str, step: str, data_fp: str) -> str:
 class Cache:
     """JSONL 动作缓存（键值均为字符串/可 JSON 化对象）。"""
 
-    def __init__(self, path, max_entries=None):
+    def __init__(self, path, max_entries=None, ttl_seconds=None, policy="fifo", max_entry_bytes=None):
         if max_entries is not None:
             max_entries = int(max_entries)
             if max_entries <= 0:
                 raise ValueError("max_entries 必须为正整数或 None")
+        if policy not in ("fifo", "lru"):
+            raise ValueError("policy 必须是 'fifo' 或 'lru'：%r" % (policy,))
+        if ttl_seconds is not None and (isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float))
+                                        or ttl_seconds <= 0):
+            raise ValueError("ttl_seconds 必须是正数或 None：%r" % (ttl_seconds,))
+        if max_entry_bytes is not None and (isinstance(max_entry_bytes, bool)
+                                            or not isinstance(max_entry_bytes, int) or max_entry_bytes <= 0):
+            raise ValueError("max_entry_bytes 必须是正整数或 None：%r" % (max_entry_bytes,))
         self.path = Path(path)
         self.max_entries = max_entries
+        self.ttl_seconds = float(ttl_seconds) if ttl_seconds is not None else None
+        self.policy = policy
+        self.max_entry_bytes = max_entry_bytes
         self.data = {}
         self.hits = 0
         self.misses = 0
         self.evictions = 0
+        self.expirations = 0
         self._tombstones = 0
         self._fh = None
         self._load()
+
+    def _is_expired(self, row):
+        """TTL 是否已过期（ttl_seconds=None 时永不过期；缺失/非法 ts 按过期处理）。"""
+        if self.ttl_seconds is None:
+            return False
+        try:
+            ts = float((row or {}).get("ts") or 0)
+        except (TypeError, ValueError):
+            return True
+        return (time.time() - ts) > self.ttl_seconds
 
     def _load(self):
         """从 JSONL 加载缓存：坏行/非法 UTF-8 跳过，兼容旧 {"h","r"} 格式与墓碑。"""
@@ -93,6 +115,8 @@ class Cache:
                     if row.get("d"):
                         self.data.pop(key, None)     # 墓碑：该 key 已被淘汰
                     else:
+                        if self._is_expired(row):
+                            continue
                         self.data[key] = row
                 elif "h" in row:
                     key = row.get("h")
@@ -102,8 +126,11 @@ class Cache:
                         hash(key)
                     except TypeError:
                         continue
-                    self.data[key] = {"k": key, "v": row.get("r", ""),
-                                      "t": row.get("t", 0), "ts": row.get("ts", 0)}
+                    legacy = {"k": key, "v": row.get("r", ""),
+                              "t": row.get("t", 0), "ts": row.get("ts", 0)}
+                    if self._is_expired(legacy):
+                        continue
+                    self.data[key] = legacy
 
     def get(self, key):
         """命中返回缓存值（可能是任何 JSON 值），未命中返回 None。"""
@@ -111,25 +138,51 @@ class Cache:
         if row is None:
             self.misses += 1
             return None
+        if self._is_expired(row):
+            self.data.pop(key, None)
+            self.expirations += 1
+            self.misses += 1
+            return None
+        if self.policy == "lru":
+            self.data.pop(key, None)
+            self.data[key] = row          # 命中移到末尾：dict 顺序即最近使用顺序
         self.hits += 1
         return row.get("v")
 
     def has(self, key) -> bool:
         """key 是否在活跃缓存中（不改变命中/未命中统计）。"""
-        return key in self.data
+        row = self.data.get(key)
+        if row is None:
+            return False
+        if self._is_expired(row):
+            self.data.pop(key, None)
+            self.expirations += 1
+            return False
+        return True
 
     def put(self, key, value, tokens: int = 0):
         """写入 key→value：已存在则直接返回；序列化/落盘成功后才更新内存。
 
-        配置 max_entries 时按插入顺序（FIFO）淘汰最旧 key 并写墓碑；
-        墓碑过多时自动 compact。
+        配置 max_entries 时按 policy 淘汰（FIFO=最早插入；LRU=最久未使用），写墓碑；
+        ttl_seconds 使条目过期不可读；max_entry_bytes 拒绝单条序列化后超限的写入；墓碑过多时自动 compact。
         """
         if key in self.data:
-            return
-        row = {"k": key, "v": value, "t": int(tokens or 0), "ts": int(time.time())}
+            if not self._is_expired(self.data[key]):
+                return
+            self.data.pop(key, None)
+            self.expirations += 1
+        row = {"k": key, "v": value, "t": int(tokens or 0), "ts": time.time()}
         # 先序列化/落盘，成功后再更新内存：之前先写 self.data，
         # 值不可 JSON 化时会抛异常但内存里已经留下“命中”，重启后却消失。
         line = json.dumps(row, ensure_ascii=False) + "\n"
+        if self.max_entry_bytes is not None and len(line.encode("utf-8")) > self.max_entry_bytes:
+            raise ValueError("缓存条目超过 max_entry_bytes 限制（%d > %d 字节）"
+                             % (len(line.encode("utf-8")), self.max_entry_bytes))
+        # 写入前清掉已过期条目（避免让过期条目占着容量/被当作活跃条目淘汰），并写墓碑防复活
+        expired_keys = [k for k, r in list(self.data.items()) if self._is_expired(r)]
+        for dead in expired_keys:
+            self.data.pop(dead, None)
+            self.expirations += 1
         # 序列化成功后再淘汰（避免值不合法却把旧缓存挤掉）
         evicted = []
         if self.max_entries is not None:
@@ -141,6 +194,9 @@ class Cache:
                 evicted.append(oldest)
         for oldest in evicted:
             self._write_line(json.dumps({"k": oldest, "d": 1, "ts": int(time.time())},
+                                        ensure_ascii=False) + "\n")
+        for dead in expired_keys:
+            self._write_line(json.dumps({"k": dead, "d": 1, "ts": int(time.time())},
                                         ensure_ascii=False) + "\n")
         self._write_line(line)
         self.data[key] = row
@@ -183,9 +239,10 @@ class Cache:
             self._fh = None
 
     def stats(self):
-        """返回缓存统计：entries / hits / misses / evictions / hit_rate。"""
+        """返回缓存统计：entries / hits / misses / evictions / expirations / hit_rate。"""
         total = self.hits + self.misses
         return {"entries": len(self.data), "hits": self.hits,
                 "misses": self.misses,
                 "evictions": self.evictions,
+                "expirations": self.expirations,
                 "hit_rate": round(self.hits / total, 3) if total else 0.0}

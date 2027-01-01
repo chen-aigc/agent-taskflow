@@ -226,7 +226,8 @@ class Runner:
                  context=None, fsync=True, cache_max_entries=None, lock_timeout=0.0,
                  max_workers=None, scheduler=None, on_event=None, cost_budget_si=None,
                  token_budget=None, task_timeout=None, events_max=None,
-                 trace_max_rows=None, on_event_async=False, wait_timeout=None):
+                 trace_max_rows=None, on_event_async=False, wait_timeout=None,
+                 cache_max_entry_bytes=None, cache_ttl_seconds=None, cache_policy="fifo"):
         self.steps = list(steps)
         seen = set()
         for s in self.steps:
@@ -255,7 +256,19 @@ class Runner:
         if not isinstance(self.task_id, str):
             raise ValueError("task_id 必须是字符串：%r" % (self.task_id,))
         _check_utf8_text(self.task_id, "task_id")
-        self.cache = (Cache(cache_dir, max_entries=cache_max_entries)
+        if cache_policy not in ("fifo", "lru"):
+            raise ValueError("cache_policy 必须是 'fifo' 或 'lru'：%r" % (cache_policy,))
+        if cache_ttl_seconds is not None and (isinstance(cache_ttl_seconds, bool)
+                                              or not isinstance(cache_ttl_seconds, (int, float))
+                                              or cache_ttl_seconds <= 0):
+            raise ValueError("cache_ttl_seconds 必须是正数或 None：%r" % (cache_ttl_seconds,))
+        if cache_max_entry_bytes is not None and (isinstance(cache_max_entry_bytes, bool)
+                                                  or not isinstance(cache_max_entry_bytes, int)
+                                                  or cache_max_entry_bytes <= 0):
+            raise ValueError("cache_max_entry_bytes 必须是正整数或 None：%r" % (cache_max_entry_bytes,))
+        self.cache = (Cache(cache_dir, max_entries=cache_max_entries,
+                            ttl_seconds=cache_ttl_seconds, policy=cache_policy,
+                            max_entry_bytes=cache_max_entry_bytes)
                       if cache_dir else None)
         self.lock_timeout = max(0.0, float(lock_timeout or 0.0))
         self.scheduler = scheduler
