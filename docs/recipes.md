@@ -182,6 +182,6 @@ with GoScheduler("hybrid/bin/go_scheduler.exe", workers=2) as sched:  # Linux/ma
 | 失败重试/退避 | `Step(..., retries=3, retry_delay=1.0, retry_backoff=2.0)` |
 | 失败降级 | `Step(..., fallback=fn)`（fallback 结果不写缓存） |
 | 条件执行 | `Step(..., when=lambda p: p["prior"]["flag"])`；为假时记录 `source="skipped"`、data=None |
-| 定时/外部触发 | 本运行时只负责单次任务执行；用系统计划任务/你自己的调度器按 workdir 拉起 `Runner.run()` 即可（本库不做常驻调度服务） |
+| 定时/外部触发 | 本运行时只负责单次任务执行；用系统计划任务或自定义调度器按 workdir 拉起 `Runner.run()` 即可（本库不做常驻调度服务） |
 | 长任务可观测 | `on_event=fn`、`events_max`、CLI `events --follow`、`metrics`；等待人工可用 `wait_timeout` 防无限挂起 |
 | 需要加固边界 | 工作目录设为私有；不要把不受信 worker/代码接入；边界见 [security.md](security.md) |

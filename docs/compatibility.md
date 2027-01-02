@@ -48,7 +48,7 @@
 2. 重要任务保留 workdir 备份（至少 `state.json`、`state.json.bak`、`steps.jsonl`）。
 3. 旧任务升级：`key_scheme=1` 的任务不会自动强制迁移；需要离线迁移时用 `scripts/migrate_state_v1_to_v2.py`（支持 `--spec` / `--context-json` / `--dry-run` 与备份），见 [state-and-recovery.md](state-and-recovery.md)。
 4. 缓存文件可删除/重建；不要依赖其内容跨大版本保持完全一致的内部行格式。
-5. 运行 `docs/quickstart.md` 或 `pytest -q` 验证你的环境；三平台 CI 结果记录在 `docs/verification.md`。
+5. 运行 `docs/quickstart.md` 或 `pytest -q` 验证本地环境；三平台 CI 结果记录在 `docs/verification.md`。
 
 ## 当前状态说明
 

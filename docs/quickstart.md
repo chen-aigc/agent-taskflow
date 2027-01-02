@@ -76,7 +76,7 @@ print(st.status, r.result_of("gate"))   # done original
 
 注意：
 
-- `approve()` 会把 `approved=True`、`note`、`approved_by` 写入状态；最终要由你的脚本再次调用 `run()` 才继续执行。
+- `approve()` 会把 `approved=True`、`note`、`approved_by` 写入状态；最终要由调用方脚本再次调用 `run()` 才继续执行。
 - `reject()` 把任务置为 `failed`，适合退回修改。
 
 ## 3. 批准时修改步骤结果

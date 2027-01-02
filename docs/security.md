@@ -1,6 +1,6 @@
 # 安全测试报告（taskflow 单机版，v0.15.0）
 
-> 日期：2026-12-31 · 范围：`feat/hybrid-go-cpp` 分支（Python 编排 + Go 并发池 + 内置 Go/Python 算子 + **代码级注册的 native worker（C++ / CUDA / GPU / 任意可执行）**）。测试仅在本机对本人仓库进行，未对任何外部系统做探测。
+> 日期：2026-12-31 · 范围：`feat/hybrid-go-cpp` 分支（Python 编排 + Go 并发池 + 内置 Go/Python 算子 + **代码级注册的 native worker（C++ / CUDA / GPU / 任意可执行）**）。测试仅在本机本地仓库进行，未对任何外部系统做探测。
 
 ## 一、结论摘要
 
@@ -120,7 +120,7 @@
 ## 四、建议（部署/使用时）
 
 1. **workdir 必须私有**（当前用户可写，Windows ACL / `chmod 700`）；不要在多用户共享或攻击者可写目录跑任务——这是审批/状态/缓存/硬链接风险的根因。
-2. 不要把用户输入直接作为步骤名/job 规格；内置 kind 字段全部整数范围校验；自定义 kind 的 `normalize` 必须白名单校验，`argv`/常驻 `request` 只放校验后的值（不要把原始字符串当命令/参数拼进去）；`register_job_kind` 只注册你自己的受信 worker；常驻 worker 的 ready 握手/超时/输出上限按业务调整（`startup_timeout_ms` 默认 30s、`max_output` 默认 1MiB、`env` 不放敏感凭据以免进日志/错误文本）；`GoScheduler.submit()`/Go stdin/`PyScheduler.submit()` 不要暴露给不可信输入。
+2. 不要把用户输入直接作为步骤名/job 规格；内置 kind 字段全部整数范围校验；自定义 kind 的 `normalize` 必须白名单校验，`argv`/常驻 `request` 只放校验后的值（不要把原始字符串当命令/参数拼进去）；`register_job_kind` 只注册受信任的 worker；常驻 worker 的 ready 握手/超时/输出上限按业务调整（`startup_timeout_ms` 默认 30s、`max_output` 默认 1MiB、`env` 不放敏感凭据以免进日志/错误文本）；`GoScheduler.submit()`/Go stdin/`PyScheduler.submit()` 不要暴露给不可信输入。
 3. 需要多用户/跨机/审批鉴权/审计/高可用时，用受保护存储 + 外部签名/沙箱/编排平台；当前范围是“单机单用户、一个目录就是数据库”。
 4. native worker 进程按受信业务代码管理：用专用账号/容器/权限最小化；GPU worker 的显存/并发由 worker 自己或上层配额控制（taskflow 只限制进程级并发、超时、输出上限与进程树回收）；常驻 worker 会长期持有显存/内存，空闲 worker 在调度器关闭时会被 shutdown/回收。
 5. 本地定时/长跑 soak 建议独立于 push CI（当前 8 分钟主 + 2 分钟 chaos 为本地实测；24h 长稳需按目标 OS/真实负载另跑）。

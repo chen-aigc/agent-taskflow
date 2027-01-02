@@ -45,7 +45,7 @@ pending ──run()──> running ──全部步骤完成──> done
 | `GoScheduler` | Go 并发 worker 池 | 内置 `primes/hash/sleep`（Go 原生）+ 自定义 native worker（argv + JSON，硬超时/输出上限）；由调用方 `with`/`close()` 管理 |
 | `PyScheduler` / `open_scheduler` | 纯 Python 保底 / 自动选择 | 没有 Go 也能跑 job 步骤（内置同输出/同校验/同超时，GIL 慢；native worker 子进程可并行）；`open_scheduler` 优先 Go，缺失或启动失败回退 Python |
 | `JobKind` / `register_job_kind` | 行业扩展点 | 代码级注册自定义 kind：`normalize(job)` 校验白名单 + oneshot `argv(spec)` 或 daemon `worker/worker_args` + `env`/`version`/`startup_timeout_ms`；受信配置，不是运行期插件；worker 身份进 key |
-| `python -m taskflow` CLI | 运维入口 | `inspect`（只读，JSON/文本）、`metrics [--format json|prometheus] [--out FILE]`（只读导出）、`approve --note --by [--data JSON | --data-file FILE] [--source manual]`（持单写者锁；写 `approved_by`；带 data 时人工覆盖步骤结果）、`reject --note --by`（waiting→failed，清空审批字段）、`cancel --note`（运行中写 `.cancel` 请求；waiting/paused 直接 failed）、`pause --note`（运行中写 `.pause` 请求）、`resume`（paused→running，再用脚本 run()）、`list`（只读扫描 runs 目录）、`cache-stats`、`gc`、`events --tail/--follow`、`trim-events --keep`、`compact`；不执行步骤，继续跑用你的脚本 |
+| `python -m taskflow` CLI | 运维入口 | `inspect`（只读，JSON/文本）、`metrics [--format json|prometheus] [--out FILE]`（只读导出）、`approve --note --by [--data JSON | --data-file FILE] [--source manual]`（持单写者锁；写 `approved_by`；带 data 时人工覆盖步骤结果）、`reject --note --by`（waiting→failed，清空审批字段）、`cancel --note`（运行中写 `.cancel` 请求；waiting/paused 直接 failed）、`pause --note`（运行中写 `.pause` 请求）、`resume`（paused→running，再用脚本 run()）、`list`（只读扫描 runs 目录）、`cache-stats`、`gc`、`events --tail/--follow`、`trim-events --keep`、`compact`；不执行步骤，继续跑用调用方脚本 |
 
 ## 四、最小用法
 

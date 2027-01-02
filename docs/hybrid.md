@@ -34,7 +34,7 @@
                 │ spawn argv（C++ / CUDA / GPU / 任意可执行）
 ┌───────────────▼──────────────── 计算后端（行业扩展点）────────────────────┐
 │ cpp/cpu_worker.cpp（参考：一次性 primes/hash/sleep + --daemon 常驻）      │
-│ 你的 worker：图像/视频/仿真/数值/加密/…；GPU 用 nvcc 编 CUDA worker      │
+│ 自定义 worker：图像/视频/仿真/数值/加密/…；GPU 用 nvcc 编 CUDA worker      │
 │ 契约：oneshot stdout 一行 JSON；daemon：ready → run/result → shutdown     │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
